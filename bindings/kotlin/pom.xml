@@ -8,7 +8,7 @@
   <artifactId>pbwire-kotlin</artifactId>
   <!-- Release version: kept in sync with the repo-root VERSION file by
        scripts/sync-versions.sh; never edit by hand. -->
-  <version>0.1.18</version>
+  <version>0.1.20</version>
   <packaging>jar</packaging>
 
   <name>pbwire-kotlin</name>
@@ -39,7 +39,7 @@
        the release it names. -->
   <properties>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-    <kotlin.version>2.1.0</kotlin.version>
+    <kotlin.version>2.4.21</kotlin.version>
   </properties>
 
   <dependencies>
@@ -47,7 +47,7 @@
       <groupId>io.github.jinganix</groupId>
       <artifactId>pbwire-java</artifactId>
       <!-- Same release line: the sync script keeps this aligned with VERSION. -->
-      <version>0.1.18</version>
+      <version>0.1.20</version>
     </dependency>
     <dependency>
       <groupId>org.jetbrains.kotlin</groupId>
