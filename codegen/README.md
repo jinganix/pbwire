@@ -36,7 +36,7 @@ Every language gets the same shape, spelled the way that language spells things:
 | Swift | struct, Swift-idiomatic | `var i32: Int64` + `optI32: Int64?` + `Int64` enums + `encode()` / `decode(_:)` over the embedded schema |
 | Zig | struct over the static-link runtime | `i32`/`u64` fields + `?T` presence + `enum(i32)` enums + `encode` / `decode` / `load` over the embedded schema |
 | Scala | case class over the Java runtime | `copy(name = ...)`, `Option[T]` presence, `Int` enums, `encode` / `decode` over the embedded schema |
-| Clojure | map + constructor fns over the interop runtime | `(tutorial-person :name "x")` / `encode-tutorial-person` / `decode-tutorial-person` over the embedded schema |
+| Clojure | map + constructor fns over the interop runtime, plus a Builder-mirror (`new-` / `set-!` / `add-!` / `encode-!`, zero maps) | `(tutorial-person :name "x")` / `encode-tutorial-person` / `decode-tutorial-person` over the embedded schema |
 | F# | record over the C# runtime | `{ name = ... }`, `T option` presence, `int` enums, `encode` / `decode` over the embedded schema |
 | Elixir | `elixir-protobuf` modules (the binding's schema source) | `field(:name, 1, ...)` / `%Tutorial.Person{}` + `Pbwire.encode` / `Pbwire.decode`; no embedded schema — the modules are the schema |
 | Julia | mutable struct over the ccall runtime | `field::Int64` + `Union{Nothing,T}` presence + `to_dict` / `from_dict` + `encode` / `decode` over the embedded schema |

@@ -227,7 +227,7 @@ The one-row summary is here; the detail is there.
 | [Elixir](bindings/elixir/) | NIF (shared core) | 2.98x (xlarge) / 1.91x (xlarge) | [elixir-protobuf](https://github.com/elixir-protobuf/protobuf) |
 | [Zig](bindings/zig/) | static link | 1.84x (xlarge) / 1.47x (xlarge) `shim` | [zig-protobuf](https://github.com/Arwalk/zig-protobuf) |
 | [F#](bindings/fsharp/) | C# runtime + facade | 1.85x (xlarge) / 1.21x (xlarge) `shim` | [Google.Protobuf](https://www.nuget.org/packages/Google.Protobuf) |
-| [Clojure](bindings/clojure/) | Java runtime + interop | 0.25x (xlarge) / 0.62x (xlarge) `core` (mutable-message fast path; 0.05x encode at 136 B) | [protobuf-java](https://github.com/protocolbuffers/protobuf/tree/main/java) |
+| [Clojure](bindings/clojure/) | Java runtime + interop | 0.64x (large) / 0.91x (small) `builder` (Builder-mirror zero-map shape; `core` mutable path 0.25x/0.62x at xlarge, 0.05x encode at 136 B) | [protobuf-java](https://github.com/protocolbuffers/protobuf/tree/main/java) |
 | [Julia](bindings/julia/) | `dlopen` + `ccall` | 21.40x (xlarge) / 1.09x (xlarge) `shim` | [ProtoBuf.jl](https://github.com/JuliaIO/ProtoBuf.jl) |
 | [R](bindings/r/) | C extension, named lists | 19.28x (xlarge) / 57.00x (xlarge) `shim` | [RProtoBuf](https://github.com/eddelbuettel/rprotobuf) |
 
