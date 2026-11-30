@@ -5,6 +5,8 @@ import (
 	"strings"
 
 	"pbwire-codegen/internal/model"
+
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 // clojureFiles emits one Clojure namespace: map constructors plus
@@ -26,7 +28,9 @@ func clojureFiles(f *model.File, opt Options) ([]File, error) {
 		b.WriteString("  (:require [clojure.java.io :as io]\n")
 		b.WriteString("            [pbwire.core :as pb]\n")
 		fmt.Fprintf(&b, "            [%s-meta :as meta])\n", ns)
-		b.WriteString("  (:import (java.util Base64)))\n\n")
+		// Message must resolve for the builder fns' ^Message hints: without
+		// the import every interop form silently falls back to reflection.
+		b.WriteString("  (:import (java.util Base64) Message))\n\n")
 		for _, e := range f.Enums {
 			fmt.Fprintf(&b, ";; %s\n", e.Full)
 			for _, v := range e.Values {
@@ -109,6 +113,124 @@ func writeClojureMessage(b *strings.Builder, f *model.File, m model.Message, opt
 		fmt.Fprintf(b, "(defn decode-%s [wire] (pb/decode @%s-type wire))\n\n", pre, pre)
 	}
 	_ = cls
+	writeClojureConstructor(b, f, m)
+	writeClojureBuilder(b, f, m, opt)
+}
+
+// clojureChildPre resolves a message-typed field to the generated prefix
+// of the message it points at, so nested fills call the right fns.
+func clojureChildPre(f *model.File, full string) string {
+	for _, m := range f.Messages {
+		if m.Full == full {
+			return clojureName(className(f, m.Name))
+		}
+	}
+	return ""
+}
+
+// clojureCoerce maps a scalar kind to the one-arg coercion the Message
+// set overloads take, plus the parameter hint that pins the overload at
+// compile time (an unhinted call compiles to reflection on the hot path).
+func clojureCoerce(kind protoreflect.Kind) (coerce, hint string) {
+	switch {
+	case kind == protoreflect.BoolKind:
+		return "(boolean v)", ""
+	case kind == protoreflect.StringKind:
+		return "v", "^String "
+	case kind == protoreflect.BytesKind:
+		return "v", "^bytes "
+	case kind == protoreflect.FloatKind, kind == protoreflect.DoubleKind:
+		return "(double v)", ""
+	default:
+		return "(long v)", ""
+	}
+}
+
+func clojureIsMessage(kind protoreflect.Kind) bool {
+	return kind == protoreflect.MessageKind || kind == protoreflect.GroupKind
+}
+
+// writeClojureBuilder emits the Builder-mirror shape: a mutable-message
+// constructor plus one typed set!/add! per field, all by field number so
+// no name lookup or type dispatch happens at use time. Every form returns
+// the message, so calls thread with -> exactly like a Java Builder.
+// Skipped fields get no fns; nil on a singular clears it (absent, like
+// the map API skipping nils), nil on a repeated element is an error.
+func writeClojureBuilder(b *strings.Builder, f *model.File, m model.Message, opt Options) {
+	pre := clojureName(className(f, m.Name))
+	typeExpr := pre + "-type"
+	if !opt.Register {
+		typeExpr = "@" + typeExpr
+	}
+	fmt.Fprintf(b, "(defn new-%s\n", pre)
+	fmt.Fprintf(b, "  \"A fresh mutable %s; close it after encode-! (try/finally or with-open).\"\n", m.Full)
+	fmt.Fprintf(b, "  [] (pb/new-message %s))\n\n", typeExpr)
+	for _, field := range m.Fields {
+		if field.Skip != "" {
+			continue
+		}
+		num := fmt.Sprintf("(int %d)", field.Number)
+		childFill := ""
+		if clojureIsMessage(field.Kind) {
+			if child := clojureChildPre(f, field.Full); child != "" {
+				childFill = fmt.Sprintf("(fill-%s! (.newMessage m %s) v)", child, num)
+			} else {
+				// Cross-file target: no sibling fns in this namespace,
+				// so fill through the dynamic API on the live child view.
+				childFill = fmt.Sprintf("(pb/fill-message! (.newMessage m %s) v)", num)
+			}
+		}
+		if field.Repeated {
+			if clojureIsMessage(field.Kind) {
+				fmt.Fprintf(b, "(defn add-%s-%s!\n", pre, field.Name)
+				fmt.Fprintf(b, "  [^Message m v] (cond (map? v) %s (fn? v) (v (.newMessage m %s)) :else (throw (ex-info %q {:field %q}))) m)\n\n",
+					childFill, num, "not a map or child-fn for "+field.Name, field.Name)
+			} else {
+				coerce, hint := clojureCoerce(field.Kind)
+				fmt.Fprintf(b, "(defn add-%s-%s!\n", pre, field.Name)
+				fmt.Fprintf(b, "  [^Message m %sv] (if (nil? v) (throw (ex-info %q {:field %q})) (.set m %s %s)) m)\n\n",
+					hint, "nil element for repeated "+field.Name, field.Name, num, coerce)
+			}
+			continue
+		}
+		if clojureIsMessage(field.Kind) {
+			fmt.Fprintf(b, "(defn set-%s-%s!\n", pre, field.Name)
+			fmt.Fprintf(b, "  [^Message m v] (cond (nil? v) (.clear m %s) (map? v) %s (fn? v) (v (.newMessage m %s)) :else (throw (ex-info %q {:field %q}))) m)\n\n",
+				num, childFill, num, "not a map or child-fn for "+field.Name, field.Name)
+			continue
+		}
+		coerce, hint := clojureCoerce(field.Kind)
+		fmt.Fprintf(b, "(defn set-%s-%s!\n", pre, field.Name)
+		fmt.Fprintf(b, "  [^Message m %sv] (if (nil? v) (.clear m %s) (.set m %s %s)) m)\n\n", hint, num, num, coerce)
+	}
+	fmt.Fprintf(b, "(defn fill-%s!\n", pre)
+	fmt.Fprintf(b, "  \"Fills a mutable %s from a map, schema order; nil clears.\"\n", m.Full)
+	b.WriteString("  [^Message m {:keys [")
+	for _, field := range m.Fields {
+		if field.Skip != "" {
+			continue
+		}
+		fmt.Fprintf(b, "%s ", field.Name)
+	}
+	b.WriteString("]}]\n")
+	for _, field := range m.Fields {
+		if field.Skip != "" {
+			continue
+		}
+		if field.Repeated {
+			fmt.Fprintf(b, "  (doseq [x %s] (add-%s-%s! m x))\n", field.Name, pre, field.Name)
+		} else {
+			fmt.Fprintf(b, "  (set-%s-%s! m %s)\n", pre, field.Name, field.Name)
+		}
+	}
+	b.WriteString("  m)\n\n")
+	fmt.Fprintf(b, "(defn encode-%s!\n", pre)
+	fmt.Fprintf(b, "  \"Encodes a filled mutable %s and closes it.\"\n", m.Full)
+	fmt.Fprintf(b, "  [^Message m] (try (pb/encode-message m) (finally (pb/close! m))))\n\n")
+}
+
+func writeClojureConstructor(b *strings.Builder, f *model.File, m model.Message) {
+	pre := clojureName(className(f, m.Name))
 	fmt.Fprintf(b, "(defn %s\n", pre)
 	fmt.Fprintf(b, "  \"Constructor map for %s; absent optionals stay absent.\"\n", m.Full)
 	b.WriteString("  [& {:keys [")

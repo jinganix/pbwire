@@ -5,7 +5,7 @@
   (:require [clojure.java.io :as io]
             [pbwire.core :as pb]
             [matrix3-meta :as meta])
-  (:import (java.util Base64)))
+  (:import (java.util Base64) Message))
 
 ;; structtest.Color3
 (def structtest-color3-COLOR3_UNSPECIFIED 0)
@@ -26,6 +26,27 @@
     (some? name) (assoc :name name)
     (some? value) (assoc :value value)
   ))
+
+(defn new-structtest-inner3
+  "A fresh mutable structtest.Inner3; close it after encode-! (try/finally or with-open)."
+  [] (pb/new-message structtest-inner3-type))
+
+(defn set-structtest-inner3-name!
+  [^Message m ^String v] (if (nil? v) (.clear m (int 1)) (.set m (int 1) v)) m)
+
+(defn set-structtest-inner3-value!
+  [^Message m v] (if (nil? v) (.clear m (int 2)) (.set m (int 2) (long v))) m)
+
+(defn fill-structtest-inner3!
+  "Fills a mutable structtest.Inner3 from a map, schema order; nil clears."
+  [^Message m {:keys [name value ]}]
+  (set-structtest-inner3-name! m name)
+  (set-structtest-inner3-value! m value)
+  m)
+
+(defn encode-structtest-inner3!
+  "Encodes a filled mutable structtest.Inner3 and closes it."
+  [^Message m] (try (pb/encode-message m) (finally (pb/close! m))))
 
 ;; structtest.Scalars3
 (def structtest-scalars3-type (pb/message-type meta/schema "structtest.Scalars3"))
@@ -61,4 +82,105 @@
     (some? opt_str) (assoc :opt_str opt_str)
     (some? flags) (assoc :flags flags)
   ))
+
+(defn new-structtest-scalars3
+  "A fresh mutable structtest.Scalars3; close it after encode-! (try/finally or with-open)."
+  [] (pb/new-message structtest-scalars3-type))
+
+(defn set-structtest-scalars3-i32!
+  [^Message m v] (if (nil? v) (.clear m (int 1)) (.set m (int 1) (long v))) m)
+
+(defn set-structtest-scalars3-i64!
+  [^Message m v] (if (nil? v) (.clear m (int 2)) (.set m (int 2) (long v))) m)
+
+(defn set-structtest-scalars3-u32!
+  [^Message m v] (if (nil? v) (.clear m (int 3)) (.set m (int 3) (long v))) m)
+
+(defn set-structtest-scalars3-u64!
+  [^Message m v] (if (nil? v) (.clear m (int 4)) (.set m (int 4) (long v))) m)
+
+(defn set-structtest-scalars3-s32!
+  [^Message m v] (if (nil? v) (.clear m (int 5)) (.set m (int 5) (long v))) m)
+
+(defn set-structtest-scalars3-s64!
+  [^Message m v] (if (nil? v) (.clear m (int 6)) (.set m (int 6) (long v))) m)
+
+(defn set-structtest-scalars3-fx32!
+  [^Message m v] (if (nil? v) (.clear m (int 7)) (.set m (int 7) (long v))) m)
+
+(defn set-structtest-scalars3-fx64!
+  [^Message m v] (if (nil? v) (.clear m (int 8)) (.set m (int 8) (long v))) m)
+
+(defn set-structtest-scalars3-sfx32!
+  [^Message m v] (if (nil? v) (.clear m (int 9)) (.set m (int 9) (long v))) m)
+
+(defn set-structtest-scalars3-sfx64!
+  [^Message m v] (if (nil? v) (.clear m (int 10)) (.set m (int 10) (long v))) m)
+
+(defn set-structtest-scalars3-f32!
+  [^Message m v] (if (nil? v) (.clear m (int 11)) (.set m (int 11) (double v))) m)
+
+(defn set-structtest-scalars3-f64!
+  [^Message m v] (if (nil? v) (.clear m (int 12)) (.set m (int 12) (double v))) m)
+
+(defn set-structtest-scalars3-flag!
+  [^Message m v] (if (nil? v) (.clear m (int 13)) (.set m (int 13) (boolean v))) m)
+
+(defn set-structtest-scalars3-str!
+  [^Message m ^String v] (if (nil? v) (.clear m (int 14)) (.set m (int 14) v)) m)
+
+(defn set-structtest-scalars3-color!
+  [^Message m v] (if (nil? v) (.clear m (int 15)) (.set m (int 15) (long v))) m)
+
+(defn set-structtest-scalars3-inner!
+  [^Message m v] (cond (nil? v) (.clear m (int 16)) (map? v) (fill-structtest-inner3! (.newMessage m (int 16)) v) (fn? v) (v (.newMessage m (int 16))) :else (throw (ex-info "not a map or child-fn for inner" {:field "inner"}))) m)
+
+(defn add-structtest-scalars3-nums!
+  [^Message m v] (if (nil? v) (throw (ex-info "nil element for repeated nums" {:field "nums"})) (.set m (int 17) (long v))) m)
+
+(defn add-structtest-scalars3-tags!
+  [^Message m ^String v] (if (nil? v) (throw (ex-info "nil element for repeated tags" {:field "tags"})) (.set m (int 18) v)) m)
+
+(defn add-structtest-scalars3-inners!
+  [^Message m v] (cond (map? v) (fill-structtest-inner3! (.newMessage m (int 19)) v) (fn? v) (v (.newMessage m (int 19))) :else (throw (ex-info "not a map or child-fn for inners" {:field "inners"}))) m)
+
+(defn set-structtest-scalars3-opt_i32!
+  [^Message m v] (if (nil? v) (.clear m (int 20)) (.set m (int 20) (long v))) m)
+
+(defn set-structtest-scalars3-opt_str!
+  [^Message m ^String v] (if (nil? v) (.clear m (int 21)) (.set m (int 21) v)) m)
+
+(defn add-structtest-scalars3-flags!
+  [^Message m v] (if (nil? v) (throw (ex-info "nil element for repeated flags" {:field "flags"})) (.set m (int 22) (boolean v))) m)
+
+(defn fill-structtest-scalars3!
+  "Fills a mutable structtest.Scalars3 from a map, schema order; nil clears."
+  [^Message m {:keys [i32 i64 u32 u64 s32 s64 fx32 fx64 sfx32 sfx64 f32 f64 flag str color inner nums tags inners opt_i32 opt_str flags ]}]
+  (set-structtest-scalars3-i32! m i32)
+  (set-structtest-scalars3-i64! m i64)
+  (set-structtest-scalars3-u32! m u32)
+  (set-structtest-scalars3-u64! m u64)
+  (set-structtest-scalars3-s32! m s32)
+  (set-structtest-scalars3-s64! m s64)
+  (set-structtest-scalars3-fx32! m fx32)
+  (set-structtest-scalars3-fx64! m fx64)
+  (set-structtest-scalars3-sfx32! m sfx32)
+  (set-structtest-scalars3-sfx64! m sfx64)
+  (set-structtest-scalars3-f32! m f32)
+  (set-structtest-scalars3-f64! m f64)
+  (set-structtest-scalars3-flag! m flag)
+  (set-structtest-scalars3-str! m str)
+  (set-structtest-scalars3-color! m color)
+  (set-structtest-scalars3-inner! m inner)
+  (doseq [x nums] (add-structtest-scalars3-nums! m x))
+  (doseq [x tags] (add-structtest-scalars3-tags! m x))
+  (doseq [x inners] (add-structtest-scalars3-inners! m x))
+  (set-structtest-scalars3-opt_i32! m opt_i32)
+  (set-structtest-scalars3-opt_str! m opt_str)
+  (doseq [x flags] (add-structtest-scalars3-flags! m x))
+  m)
+
+(defn encode-structtest-scalars3!
+  "Encodes a filled mutable structtest.Scalars3 and closes it."
+  [^Message m] (try (pb/encode-message m) (finally (pb/close! m))))
 

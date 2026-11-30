@@ -269,6 +269,41 @@
       (let [^Structtest_Inner3 m (.getInners back (dec n))]
         (swap! sink + (.length (.getName m)) (.getValue m))))))
 
+(defn- builder-message
+  "Fresh-task build via the generated builder-mirror fns: one hinted
+   interop call per field, no map, no name lookup -- the same calling
+   convention as official-message (doto Builder, no intermediate map)."
+  [n]
+  (let [m (gen/new-structtest-scalars3)]
+    (gen/set-structtest-scalars3-i32! m Integer/MIN_VALUE)
+    (gen/set-structtest-scalars3-i64! m Long/MAX_VALUE)
+    (gen/set-structtest-scalars3-u32! m (unchecked-int 0xffffffff))
+    (gen/set-structtest-scalars3-u64! m -1)
+    (gen/set-structtest-scalars3-s32! m Integer/MIN_VALUE)
+    (gen/set-structtest-scalars3-s64! m Long/MIN_VALUE)
+    (gen/set-structtest-scalars3-fx32! m (unchecked-int 0xdeadbeef))
+    (gen/set-structtest-scalars3-fx64! m 72623859790382856)
+    (gen/set-structtest-scalars3-sfx32! m Integer/MIN_VALUE)
+    (gen/set-structtest-scalars3-sfx64! m Long/MIN_VALUE)
+    (gen/set-structtest-scalars3-f32! m Double/POSITIVE_INFINITY)
+    (gen/set-structtest-scalars3-f64! m -123456.789)
+    (gen/set-structtest-scalars3-flag! m true)
+    (gen/set-structtest-scalars3-str! m "hello")
+    (gen/set-structtest-scalars3-color! m 2)
+    (gen/set-structtest-scalars3-inner! m (fn [kid] (doto kid
+                                                     (gen/set-structtest-inner3-name! "kid")
+                                                     (gen/set-structtest-inner3-value! 42))))
+    (gen/set-structtest-scalars3-opt_i32! m -7)
+    (gen/set-structtest-scalars3-opt_str! m "opt")
+    (dotimes [i n]
+      (gen/add-structtest-scalars3-nums! m (unchecked-int (- i 3)))
+      (gen/add-structtest-scalars3-tags! m "tag")
+      (gen/add-structtest-scalars3-inners! m (fn [g] (doto g
+                                                        (gen/set-structtest-inner3-name! "grandkid")
+                                                        (gen/set-structtest-inner3-value! (unchecked-int (inc i))))))
+      (gen/add-structtest-scalars3-flags! m (even? i)))
+    m))
+
 (defn -main [desc]
   (let [schema (pb/load-schema desc)
         ty (pb/message-type schema "structtest.Scalars3")
@@ -319,7 +354,13 @@
                         core-gen-ok (Arrays/equals
                                     ^bytes reference
                                     ^bytes (core-gen-encode n))
-                        core-gen-back-ok (core-gen-roundtrip-ok? reference n)]
+                        core-gen-back-ok (core-gen-roundtrip-ok? reference n)
+                        ;; Builder gate: zero-map build through the generated
+                        ;; set!/add! fns must match the reference too.
+                        builder-ok (Arrays/equals
+                                    ^bytes reference
+                                    ^bytes (gen/encode-structtest-scalars3!
+                                            (builder-message n)))]
                     (when-not back-ok
                       (println "FAIL" label "pbwire-clojure decode differs")
                       (swap! failures inc))
@@ -335,7 +376,10 @@
                     (when-not core-gen-back-ok
                       (println "FAIL" label "core-gen decode differs")
                       (swap! failures inc))
-                    (when (and back-ok gen-ok fresh-ok core-gen-ok core-gen-back-ok)
+                    (when-not builder-ok
+                      (println "FAIL" label "builder bytes differ")
+                      (swap! failures inc))
+                    (when (and back-ok gen-ok fresh-ok core-gen-ok core-gen-back-ok builder-ok)
                       (println "OK  " (str label " generated-model parity, x" n
                                            " (" (count reference) " bytes)"))))
                   ;; Tree ops are the Go-parity full task: a fresh map per
@@ -361,7 +405,11 @@
                                #(gen/decode-structtest-scalars3 reference)
                                #(consume-baseline reference n)
                                #(core-gen-encode n)
-                               #(consume-core-gen reference n)])]
+                               #(consume-core-gen reference n)
+                               ;; Builder arm: fresh zero-map build + encode;
+                               ;; decode reuses consume-core (same mutable path).
+                               #(gen/encode-structtest-scalars3! (builder-message n))
+                               #(consume-core ty reference n)])]
                     (println (str label ": " (count reference) " bytes, "
                                   tier-count " iterations (repeat field x" n ")"))
                     (println (format "  %-18s %-7s %12s %10s"
@@ -376,6 +424,8 @@
                     (row "protobuf-java" "decode" (count reference) (nth res 7))
                     (row "pbwire-clj-core-gen" "encode" (count reference) (nth res 8))
                     (row "pbwire-clj-core-gen" "decode" (count reference) (nth res 9))
+                    (row "pbwire-clj-builder" "encode" (count reference) (nth res 10))
+                    (row "pbwire-clj-builder" "decode" (count reference) (nth res 11))
                     (println))))))))
       (finally (pb/close! schema)))
     (when (pos? @failures)

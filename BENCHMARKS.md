@@ -403,6 +403,9 @@ Full table and method: [binding README](bindings/fsharp/README.md#benchmarks).
 ![Clojure (Java runtime + interop) vs protobuf-java — MB/s by tier](docs/charts/bench-clojure-java-runtime-interop-vs-protobuf-java.svg)
 
 xlarge: encode 119.8 (0.25x ❌) / decode 285.3 (0.62x ❌).
+builder (zero-map shape, same harness, formal run
+`results/bench-clojure-20261130T142029Z.json`): xlarge encode 290.9 (0.61x) /
+decode 275.4 (0.62x); best encode 0.64x (large), best decode 0.91x (small).
 Full table and method: [binding README](bindings/clojure/README.md#benchmarks).
 
 ### Julia (`dlopen` + `ccall`) vs ProtoBuf.jl

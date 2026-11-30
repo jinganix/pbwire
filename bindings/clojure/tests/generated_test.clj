@@ -65,6 +65,47 @@
       (check (= (:flags back) [true false true]) "flags"))
     (check (= 0 (count (m/encode-structtest-scalars3 {})))
            "empty generated message encodes to nothing")
+    ;; Builder-mirror shape: a zero-map build through set!/add! hits the
+    ;; same bytes as the map API (inner via map form, inners via child-fn).
+    (let [b (m/new-structtest-scalars3)]
+      (m/set-structtest-scalars3-i32! b Integer/MIN_VALUE)
+      (m/set-structtest-scalars3-i64! b Long/MAX_VALUE)
+      (m/set-structtest-scalars3-u32! b 0xffffffff)
+      (m/set-structtest-scalars3-u64! b -1)
+      (m/set-structtest-scalars3-s32! b Integer/MIN_VALUE)
+      (m/set-structtest-scalars3-s64! b Long/MIN_VALUE)
+      (m/set-structtest-scalars3-fx32! b 0xdeadbeef)
+      (m/set-structtest-scalars3-fx64! b 72623859790382856)
+      (m/set-structtest-scalars3-sfx32! b Integer/MIN_VALUE)
+      (m/set-structtest-scalars3-sfx64! b Long/MIN_VALUE)
+      (m/set-structtest-scalars3-f32! b Double/POSITIVE_INFINITY)
+      (m/set-structtest-scalars3-f64! b -123456.789)
+      (m/set-structtest-scalars3-flag! b true)
+      (m/set-structtest-scalars3-str! b "hello")
+      (m/set-structtest-scalars3-color! b 2)
+      (m/set-structtest-scalars3-inner! b {:name "kid" :value 42})
+      (m/set-structtest-scalars3-opt_i32! b -7)
+      (m/set-structtest-scalars3-opt_str! b "opt")
+      (doseq [x [1 -5 300]] (m/add-structtest-scalars3-nums! b x))
+      (doseq [x ["a" "bb"]] (m/add-structtest-scalars3-tags! b x))
+      (doseq [{nm :name v :value} [{:name "x" :value 1} {:name "y" :value -2}]]
+        (m/add-structtest-scalars3-inners! b (fn [g]
+                                              (m/set-structtest-inner3-name! g nm)
+                                              (m/set-structtest-inner3-value! g v))))
+      (doseq [x [true false true]] (m/add-structtest-scalars3-flags! b x))
+      (check (Arrays/equals ^bytes reference ^bytes (m/encode-structtest-scalars3! b))
+             "builder zero-map build equals the protoc reference bytes"))
+    ;; fill-! walks the same map through the generated fns.
+    (check (Arrays/equals ^bytes reference
+                           ^bytes (m/encode-structtest-scalars3!
+                                   (m/fill-structtest-scalars3! (m/new-structtest-scalars3) payload)))
+           "fill-! of the payload map equals the protoc reference bytes")
+    ;; nil on a singular clears it, like a missing map key.
+    (check (Arrays/equals ^bytes (m/encode-structtest-scalars3 (dissoc payload :str))
+                           ^bytes (m/encode-structtest-scalars3!
+                                   (m/fill-structtest-scalars3! (m/new-structtest-scalars3)
+                                                               (assoc payload :str nil))))
+           "builder nil clears like a missing key")
     (let [zero (m/decode-structtest-scalars3
                 (m/encode-structtest-scalars3 {:opt_i32 0}))]
       (check (= (:opt_i32 zero) 0) "explicit zero with presence survives"))

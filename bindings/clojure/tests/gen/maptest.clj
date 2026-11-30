@@ -5,7 +5,7 @@
   (:require [clojure.java.io :as io]
             [pbwire.core :as pb]
             [maptest-meta :as meta])
-  (:import (java.util Base64)))
+  (:import (java.util Base64) Message))
 
 ;; spectest.MapValue
 (def spectest-mapvalue-type (pb/message-type meta/schema "spectest.MapValue"))
@@ -22,6 +22,27 @@
     (some? value) (assoc :value value)
   ))
 
+(defn new-spectest-mapvalue
+  "A fresh mutable spectest.MapValue; close it after encode-! (try/finally or with-open)."
+  [] (pb/new-message spectest-mapvalue-type))
+
+(defn set-spectest-mapvalue-name!
+  [^Message m ^String v] (if (nil? v) (.clear m (int 1)) (.set m (int 1) v)) m)
+
+(defn set-spectest-mapvalue-value!
+  [^Message m v] (if (nil? v) (.clear m (int 2)) (.set m (int 2) (long v))) m)
+
+(defn fill-spectest-mapvalue!
+  "Fills a mutable spectest.MapValue from a map, schema order; nil clears."
+  [^Message m {:keys [name value ]}]
+  (set-spectest-mapvalue-name! m name)
+  (set-spectest-mapvalue-value! m value)
+  m)
+
+(defn encode-spectest-mapvalue!
+  "Encodes a filled mutable spectest.MapValue and closes it."
+  [^Message m] (try (pb/encode-message m) (finally (pb/close! m))))
+
 ;; spectest.MapTest.ByIntEntry
 (def spectest-maptest-byintentry-type (pb/message-type meta/schema "spectest.MapTest.ByIntEntry"))
 
@@ -36,6 +57,27 @@
     (some? key) (assoc :key key)
     (some? value) (assoc :value value)
   ))
+
+(defn new-spectest-maptest-byintentry
+  "A fresh mutable spectest.MapTest.ByIntEntry; close it after encode-! (try/finally or with-open)."
+  [] (pb/new-message spectest-maptest-byintentry-type))
+
+(defn set-spectest-maptest-byintentry-key!
+  [^Message m v] (if (nil? v) (.clear m (int 1)) (.set m (int 1) (long v))) m)
+
+(defn set-spectest-maptest-byintentry-value!
+  [^Message m ^String v] (if (nil? v) (.clear m (int 2)) (.set m (int 2) v)) m)
+
+(defn fill-spectest-maptest-byintentry!
+  "Fills a mutable spectest.MapTest.ByIntEntry from a map, schema order; nil clears."
+  [^Message m {:keys [key value ]}]
+  (set-spectest-maptest-byintentry-key! m key)
+  (set-spectest-maptest-byintentry-value! m value)
+  m)
+
+(defn encode-spectest-maptest-byintentry!
+  "Encodes a filled mutable spectest.MapTest.ByIntEntry and closes it."
+  [^Message m] (try (pb/encode-message m) (finally (pb/close! m))))
 
 ;; spectest.MapTest.ByStrEntry
 (def spectest-maptest-bystrentry-type (pb/message-type meta/schema "spectest.MapTest.ByStrEntry"))
@@ -52,6 +94,27 @@
     (some? value) (assoc :value value)
   ))
 
+(defn new-spectest-maptest-bystrentry
+  "A fresh mutable spectest.MapTest.ByStrEntry; close it after encode-! (try/finally or with-open)."
+  [] (pb/new-message spectest-maptest-bystrentry-type))
+
+(defn set-spectest-maptest-bystrentry-key!
+  [^Message m ^String v] (if (nil? v) (.clear m (int 1)) (.set m (int 1) v)) m)
+
+(defn set-spectest-maptest-bystrentry-value!
+  [^Message m v] (if (nil? v) (.clear m (int 2)) (.set m (int 2) (long v))) m)
+
+(defn fill-spectest-maptest-bystrentry!
+  "Fills a mutable spectest.MapTest.ByStrEntry from a map, schema order; nil clears."
+  [^Message m {:keys [key value ]}]
+  (set-spectest-maptest-bystrentry-key! m key)
+  (set-spectest-maptest-bystrentry-value! m value)
+  m)
+
+(defn encode-spectest-maptest-bystrentry!
+  "Encodes a filled mutable spectest.MapTest.ByStrEntry and closes it."
+  [^Message m] (try (pb/encode-message m) (finally (pb/close! m))))
+
 ;; spectest.MapTest.ByMsgEntry
 (def spectest-maptest-bymsgentry-type (pb/message-type meta/schema "spectest.MapTest.ByMsgEntry"))
 
@@ -66,6 +129,27 @@
     (some? key) (assoc :key key)
     (some? value) (assoc :value value)
   ))
+
+(defn new-spectest-maptest-bymsgentry
+  "A fresh mutable spectest.MapTest.ByMsgEntry; close it after encode-! (try/finally or with-open)."
+  [] (pb/new-message spectest-maptest-bymsgentry-type))
+
+(defn set-spectest-maptest-bymsgentry-key!
+  [^Message m ^String v] (if (nil? v) (.clear m (int 1)) (.set m (int 1) v)) m)
+
+(defn set-spectest-maptest-bymsgentry-value!
+  [^Message m v] (cond (nil? v) (.clear m (int 2)) (map? v) (fill-spectest-mapvalue! (.newMessage m (int 2)) v) (fn? v) (v (.newMessage m (int 2))) :else (throw (ex-info "not a map or child-fn for value" {:field "value"}))) m)
+
+(defn fill-spectest-maptest-bymsgentry!
+  "Fills a mutable spectest.MapTest.ByMsgEntry from a map, schema order; nil clears."
+  [^Message m {:keys [key value ]}]
+  (set-spectest-maptest-bymsgentry-key! m key)
+  (set-spectest-maptest-bymsgentry-value! m value)
+  m)
+
+(defn encode-spectest-maptest-bymsgentry!
+  "Encodes a filled mutable spectest.MapTest.ByMsgEntry and closes it."
+  [^Message m] (try (pb/encode-message m) (finally (pb/close! m))))
 
 ;; spectest.MapTest
 (def spectest-maptest-type (pb/message-type meta/schema "spectest.MapTest"))
@@ -82,4 +166,29 @@
     (some? by_str) (assoc :by_str by_str)
     (some? by_msg) (assoc :by_msg by_msg)
   ))
+
+(defn new-spectest-maptest
+  "A fresh mutable spectest.MapTest; close it after encode-! (try/finally or with-open)."
+  [] (pb/new-message spectest-maptest-type))
+
+(defn add-spectest-maptest-by_int!
+  [^Message m v] (cond (map? v) (fill-spectest-maptest-byintentry! (.newMessage m (int 1)) v) (fn? v) (v (.newMessage m (int 1))) :else (throw (ex-info "not a map or child-fn for by_int" {:field "by_int"}))) m)
+
+(defn add-spectest-maptest-by_str!
+  [^Message m v] (cond (map? v) (fill-spectest-maptest-bystrentry! (.newMessage m (int 2)) v) (fn? v) (v (.newMessage m (int 2))) :else (throw (ex-info "not a map or child-fn for by_str" {:field "by_str"}))) m)
+
+(defn add-spectest-maptest-by_msg!
+  [^Message m v] (cond (map? v) (fill-spectest-maptest-bymsgentry! (.newMessage m (int 3)) v) (fn? v) (v (.newMessage m (int 3))) :else (throw (ex-info "not a map or child-fn for by_msg" {:field "by_msg"}))) m)
+
+(defn fill-spectest-maptest!
+  "Fills a mutable spectest.MapTest from a map, schema order; nil clears."
+  [^Message m {:keys [by_int by_str by_msg ]}]
+  (doseq [x by_int] (add-spectest-maptest-by_int! m x))
+  (doseq [x by_str] (add-spectest-maptest-by_str! m x))
+  (doseq [x by_msg] (add-spectest-maptest-by_msg! m x))
+  m)
+
+(defn encode-spectest-maptest!
+  "Encodes a filled mutable spectest.MapTest and closes it."
+  [^Message m] (try (pb/encode-message m) (finally (pb/close! m))))
 

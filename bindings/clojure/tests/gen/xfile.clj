@@ -5,7 +5,7 @@
   (:require [clojure.java.io :as io]
             [pbwire.core :as pb]
             [xfile-meta :as meta])
-  (:import (java.util Base64)))
+  (:import (java.util Base64) Message))
 
 ;; xfile.UsesDep
 (def xfile-usesdep-type (pb/message-type meta/schema "xfile.UsesDep"))
@@ -22,4 +22,29 @@
     (some? many) (assoc :many many)
     (some? note) (assoc :note note)
   ))
+
+(defn new-xfile-usesdep
+  "A fresh mutable xfile.UsesDep; close it after encode-! (try/finally or with-open)."
+  [] (pb/new-message xfile-usesdep-type))
+
+(defn set-xfile-usesdep-single!
+  [^Message m v] (cond (nil? v) (.clear m (int 1)) (map? v) (pb/fill-message! (.newMessage m (int 1)) v) (fn? v) (v (.newMessage m (int 1))) :else (throw (ex-info "not a map or child-fn for single" {:field "single"}))) m)
+
+(defn add-xfile-usesdep-many!
+  [^Message m v] (cond (map? v) (pb/fill-message! (.newMessage m (int 2)) v) (fn? v) (v (.newMessage m (int 2))) :else (throw (ex-info "not a map or child-fn for many" {:field "many"}))) m)
+
+(defn set-xfile-usesdep-note!
+  [^Message m ^String v] (if (nil? v) (.clear m (int 3)) (.set m (int 3) v)) m)
+
+(defn fill-xfile-usesdep!
+  "Fills a mutable xfile.UsesDep from a map, schema order; nil clears."
+  [^Message m {:keys [single many note ]}]
+  (set-xfile-usesdep-single! m single)
+  (doseq [x many] (add-xfile-usesdep-many! m x))
+  (set-xfile-usesdep-note! m note)
+  m)
+
+(defn encode-xfile-usesdep!
+  "Encodes a filled mutable xfile.UsesDep and closes it."
+  [^Message m] (try (pb/encode-message m) (finally (pb/close! m))))
 

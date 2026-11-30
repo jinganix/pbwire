@@ -5,7 +5,7 @@
   (:require [clojure.java.io :as io]
             [pbwire.core :as pb]
             [xdep-meta :as meta])
-  (:import (java.util Base64)))
+  (:import (java.util Base64) Message))
 
 ;; xdep.DepMsg
 (def xdep-depmsg-type (pb/message-type meta/schema "xdep.DepMsg"))
@@ -21,4 +21,25 @@
     (some? name) (assoc :name name)
     (some? value) (assoc :value value)
   ))
+
+(defn new-xdep-depmsg
+  "A fresh mutable xdep.DepMsg; close it after encode-! (try/finally or with-open)."
+  [] (pb/new-message xdep-depmsg-type))
+
+(defn set-xdep-depmsg-name!
+  [^Message m ^String v] (if (nil? v) (.clear m (int 1)) (.set m (int 1) v)) m)
+
+(defn set-xdep-depmsg-value!
+  [^Message m v] (if (nil? v) (.clear m (int 2)) (.set m (int 2) (long v))) m)
+
+(defn fill-xdep-depmsg!
+  "Fills a mutable xdep.DepMsg from a map, schema order; nil clears."
+  [^Message m {:keys [name value ]}]
+  (set-xdep-depmsg-name! m name)
+  (set-xdep-depmsg-value! m value)
+  m)
+
+(defn encode-xdep-depmsg!
+  "Encodes a filled mutable xdep.DepMsg and closes it."
+  [^Message m] (try (pb/encode-message m) (finally (pb/close! m))))
 

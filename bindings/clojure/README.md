@@ -73,7 +73,14 @@ a direct `toByteArray` call: the measured value carries a type hint so the
 call compiles direct. An unhinted local reflects (~800 ns a call here) and
 never warms, which once inflated this row past 9x. The persistent-map fns
 stay for convenience and are gated for parity, but hot loops use the
-mutable path.
+mutable path. The generated model also emits a Builder-mirror shape
+(`new-` / `set-!` / `add-!` / `encode-!`, one hinted interop call per field,
+no maps, same calling convention as `protobuf-java` Builders from Clojure);
+the bench `builder` arm times it, byte-gated like every other arm.
+Formal run `../../results/bench-clojure-20261130T142029Z.json` (same machine
+and toolchain as the table above): builder encode 0.45x / 0.57x / 0.64x / 0.61x
+and decode 0.91x / 0.76x / 0.58x / 0.62x across small / medium / large / xlarge
+(best encode 0.64x at large, best decode 0.91x at small).
 
 The small tiers are where a persistent map per message would lose: 3000
 submaps and 12000 boxed ints on the xlarge tier plus a per-field interop
