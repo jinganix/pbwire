@@ -255,6 +255,15 @@ What the gap is made of, and what the optimization pass changed:
 | encode into a reusable buffer, wire view for decoded messages | 1366.6 | 1596.7 |
 | leaf-table single-pass `decodeToObject` (Task 4, 2026-11-24) | 1330.4 | 1294.2 |
 
+Stage A on the pure-TS core (2026-12-01, formal run
+`results/bench-node-20261201T140011Z.json`): hoisted per-field dispatch
+(`writerForKind`) plus length-first packed writes. Core xlarge holds
+165.1→164.7 MB/s encode and 86.4→87.2 decode (flat, within noise), large
+encode gains 141.0→149.8 (+6%). A fused single-pass string writer (+24%
+enc-tree) and a packed-reader table (+0.5% noise) were both measured
+back-to-back and reverted. Decode still ~0.2x protobufjs, so the stage-B
+trigger (direct object↔wire codec, no intermediate tree) stands.
+
 - `decode()` returns the bytes plus one 12-byte slice per wire field instead of
   materializing a tree: one validating tag scan, one allocation for the slice
   array, and the bytes copied once with `Buffer.from`. A value materializes only
