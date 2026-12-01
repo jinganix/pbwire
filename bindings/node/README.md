@@ -264,6 +264,14 @@ enc-tree) and a packed-reader table (+0.5% noise) were both measured
 back-to-back and reverted. Decode still ~0.2x protobufjs, so the stage-B
 trigger (direct object↔wire codec, no intermediate tree) stands.
 
+Stage B (2026-12-01, formal run `results/bench-node-20261201T145025Z.json`,
+clean baselines) shipped the fused paths as `encodeObjectDirect` /
+`decodeObjectDirect`: xlarge direct encode 218.1 MB/s (0.72x protobufjs,
+4.27x jspb) and decode 96.9 MB/s (0.23x protobufjs, 1.16x jspb); small-tier
+encode reaches 0.95x protobufjs. Full tier table in [`pbench/README.md`](pbench/README.md#stage-b-fused-direct-paths-2026-12-01).
+Decode is still ~0.2x protobufjs: what remains is per-value validation and
+materialization no generic table-driven codec can skip.
+
 - `decode()` returns the bytes plus one 12-byte slice per wire field instead of
   materializing a tree: one validating tag scan, one allocation for the slice
   array, and the bytes copied once with `Buffer.from`. A value materializes only

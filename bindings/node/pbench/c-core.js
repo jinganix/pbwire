@@ -32,4 +32,12 @@ module.exports = {
     unmarshal(wire) {
         return typeOf().decodeObject(wire);
     },
+
+    marshalDirect(obj) {
+        return typeOf().encodeObjectDirect(obj);
+    },
+
+    unmarshalDirect(wire) {
+        return typeOf().decodeObjectDirect(wire);
+    },
 };

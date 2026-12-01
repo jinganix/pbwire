@@ -20,6 +20,9 @@
  *                     object out: one addon call, the object walked in C.
  *   pbwire-node-core  the same native object and the same task on the pure
  *                     TypeScript core: no native library, no boundary.
+ *   pbwire-node-direct the same native object and the same task through the
+ *                     fused direct entry points (`encodeObjectDirect` /
+ *                     `decodeObjectDirect`): no intermediate tree.
  *   pbwire-node-proxy encode/decode of a `Message` handle built (and read)
  *                     before the timer: the codec's own cost once the tree
  *                     exists. "The data is already in pbwire." Published,
@@ -251,6 +254,12 @@ function main() {
             message.free();
             continue;
         }
+        if (!Buffer.from(coreArm.marshalDirect(shimObject)).equals(reference)) {
+            console.log(`FAIL ${label}: pbwire-node-direct encodes differently`);
+            failures++;
+            message.free();
+            continue;
+        }
         if (!message.encode().equals(reference)) {
             console.log(`FAIL ${label}: pbwire-node and google-protobuf encode differently`);
             failures++;
@@ -318,6 +327,20 @@ function main() {
             message.free();
             continue;
         }
+        // The direct decode reads the same values with no intermediate tree.
+        const directBack = coreArm.unmarshalDirect(reference);
+        const directOk = directBack.str === 'hello'
+            && directBack.inner.name === 'kid'
+            && directBack.inner.value === 42
+            && (directBack.nums ?? []).length === repeats
+            && (directBack.inners ?? []).length === repeats
+            && (repeats === 0 || directBack.inners[repeats - 1].value === repeats);
+        if (!directOk) {
+            console.log(`FAIL ${label}: pbwire-node-direct decode differs`);
+            failures++;
+            message.free();
+            continue;
+        }
         console.log(`OK   ${label} encoding parity, x${repeats} (${reference.length} bytes)`);
 
         // Headline encode rows: fresh native input per iteration inside the
@@ -334,6 +357,8 @@ function main() {
         const coreDecodeNs = measure(iterations, () => coreArm.unmarshal(reference));
         const shimEncodeNs = measure(iterations, () => type.encodeObject(nativeObject(repeats)));
         const shimDecodeNs = measure(iterations, () => type.decodeToObject(reference));
+        const directEncodeNs = measure(iterations, () => coreArm.marshalDirect(nativeObject(repeats)));
+        const directDecodeNs = measure(iterations, () => coreArm.unmarshalDirect(reference));
         const officialEncodeNs = measure(iterations, () => fillOfficial(repeats).serializeBinary());
         const officialDecodeNs = measure(iterations, () => Scalars3.deserializeBinary(reference));
         let pjs = null;
@@ -358,6 +383,7 @@ function main() {
             `${'MB/s'.padStart(10)}`);
         row('pbwire-node-tree', 'encode', reference.length, encodeNs);
         row('pbwire-node-shim', 'encode', reference.length, shimEncodeNs);
+        row('pbwire-node-direct', 'encode', reference.length, directEncodeNs);
         row('pbwire-node-core', 'encode', reference.length, coreEncodeNs);
         row('pbwire-node-proxy', 'encode', reference.length, proxyEncodeNs);
         row('google-protobuf', 'encode', reference.length, officialEncodeNs);
@@ -366,6 +392,7 @@ function main() {
         }
         row('pbwire-node-tree', 'decode', reference.length, decodeNs);
         row('pbwire-node-shim', 'decode', reference.length, shimDecodeNs);
+        row('pbwire-node-direct', 'decode', reference.length, directDecodeNs);
         row('pbwire-node-core', 'decode', reference.length, coreDecodeNs);
         row('pbwire-node-proxy', 'decode', reference.length, proxyDecodeNs);
         row('google-protobuf', 'decode', reference.length, officialDecodeNs);

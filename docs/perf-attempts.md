@@ -4322,3 +4322,49 @@ covers 1.0x; the cell flops across parity and no run sits solidly below band
 (lowest 0.958, zero of three below 0.90). Verdict: NOISE — the committed 0.98x
 does not reproduce, no code change warranted. All other lua cells green on all
 three runs. Steps 2–3 skipped per brief; Step 4 regression comes separately.
+
+## Cell: Node pure-TS `core` vs protobufjs (stage A+B fused direct paths — kept, 2026-12-01)
+
+Pure-TS core (`bindings/node/lib/core`, no native library) on matrix3,
+formal runs `results/bench-node-20261126T004306Z.json` (base) vs
+`results/bench-node-20261201T145025Z.json` (head `4e721a4`, clean
+baselines: protobufjs xlarge 303.4 / 421.7 MB/s). Same-day back-to-back
+A/B per item (stash + recompile, split-profile harness), keep iff faster.
+
+Kept (all green: 37 core tests, `pbench/gate.js` PASS, byte-identical on
+protoc fixtures + 563-payload mutation corpus):
+
+- Fused direct encode (`encodeObjectDirect`: fromObject conversion fused
+  with the field walk, no `Msg` tree; oneof winners pre-scanned in
+  descriptor order, required errors raw, conversion errors wrapped per
+  level like the tree path). xlarge enc-tree 220079→200065 ns (-9% A/B);
+  formal direct encode 218.1 MB/s xlarge (0.72x protobufjs, 4.27x jspb),
+  0.95x protobufjs on small.
+- Fused direct decode (`decodeObjectDirect`: one tag scan into final
+  values, no `Msg`/`Raw`, unknowns skipped — the `decodeObject` policy).
+  A/B full unmarshal -5%/-7%/-14%/-11.5% per tier; formal direct decode
+  96.9 MB/s xlarge (0.23x protobufjs, 1.16x jspb).
+- TextEncoder long-string path (>=64 chars, crossover measured 20-40):
+  neutral on matrix3 (no long strings), ~100x on 20 KB strings.
+
+Rejected (reverted, tree byte-identical to base):
+
+- Type-load-bound writers (WeakMap per `MsgDef`, one call site per field):
+  xlarge direct 331158→357470/360672 ns (~-8%, two runs each side).
+  Mechanism: one call site dispatching to 22 closures is megamorphic, V8
+  cannot inline; direct monomorphic calls win. Lesson recorded.
+- Fused single-pass strings (length placeholder + shift down): xlarge
+  enc-tree 184474→228292 ns (+24%). Per-string `copyWithin` call overhead
+  beats the saved walk for tiny strings.
+- Packed-reader table (stage A): +0.5%, noise — V8 folds the constant-kind
+  switch inside one packed run.
+- Packed preallocation (`arr.length = hint` + indexed writes + trim):
+  xlarge dec-tree 417513 vs 418294 (-0.2%, noise); V8 array growth already
+  amortized.
+- ASCII validate-while-decode for the tree path: deferred — validation is
+  ~2% of decode and the strict variant would be new wire code; the fused
+  decoder keeps the separate scan.
+
+Residual: per-value validation + materialization no generic table-driven
+codec can skip (decode ~0.2x protobufjs); per-proto codegen stays out per
+the binding rules (generated models encode on their own is a bug).
