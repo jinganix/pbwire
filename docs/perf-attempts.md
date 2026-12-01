@@ -4368,3 +4368,29 @@ Rejected (reverted, tree byte-identical to base):
 Residual: per-value validation + materialization no generic table-driven
 codec can skip (decode ~0.2x protobufjs); per-proto codegen stays out per
 the binding rules (generated models encode on their own is a bug).
+
+## Cell: Node pure-TS `core` decode (stage-C follow-up — ceiling declared, 2026-12-01)
+
+Follow-up to the stage-B cell above after the fused direct paths shipped
+(direct decode 96.9 MB/s xlarge, 0.23x protobufjs; Buffer-slice string
+decode included). V8 `--cpu-prof` self-time on xlarge direct decode
+(startup excluded): string materialization (`utf8Decode` + `subarray`
+views) ~25%, `FlatMsg` alloc ~10%, `assembleFlat` second walk ~7%, GC ~8%,
+`utf8Valid` ~3%.
+
+- Kept: nothing further. Buffer-slice decode (stage B commit `9f33def`)
+  already removed the per-string views for validated strings.
+- Rejected: `FlatMsg` fill removal (holes read as `undefined`, zero
+  behavioral risk, full suite green) — back-to-back A/B never exceeded
+  same-day load noise (±10-20% that day); cross-engine hole handling
+  argues for the explicit fill. Reverted.
+- Rejected by micro-spike (no code written): `TextDecoder(fatal)` single
+  pass. The fatal API needs a per-string view; the view alloc dominates:
+  short strings +30ns vs slice-`toString`, 2.2 KB strings +120ns.
+- Not attempted: `assembleFlat` fusion (wire-order emission breaks
+  hidden-class stability, oneof/merge rework; single-digit upside).
+
+Verdict: decode sits at the generic table-driven ceiling (~0.3x
+protobufjs on the largest tier; small tiers closer). What remains is
+per-value validation + materialization no compliant codec can skip;
+further movement needs per-proto codegen, which the binding rules forbid.
