@@ -145,3 +145,24 @@ alternative is not the addon but nothing.
 Why not proxy as the headline: it times data already in pbwire, not what an
 application pays. It is published (the transcoder task is real) and never
 quoted against a native row.
+
+## Stage-A re-measurement (2026-12-01)
+
+Kept from stage A is Task 2 only (hoisted per-field dispatch,
+length-first packed writes); the fused string writer and the packed
+reader table were reverted after back-to-back A/B showed +24% and noise.
+Formal run `results/bench-node-20261201T140011Z.json`, core absolutes
+old (2026-11-26) → new:
+
+| tier | core encode | core decode |
+|---|---|---|
+| small 136 B | 65.5 → 64.0 | 95.0 → 93.6 |
+| medium 174 B | 69.2 → 68.4 | 73.7 → 77.4 |
+| large 2469 B | 141.0 → 149.8 (+6%) | 81.3 → 77.2 |
+| xlarge 74913 B | 165.1 → 164.7 | 86.4 → 87.2 |
+
+The xlarge baselines in this run look throttled (protobufjs encode
+303.7→144.2, decode 414.1→95.3; google-protobuf decode 83.0→52.0) while
+every pbwire row reproduces, so no same-day ratios are quoted. Decode
+stays ~0.2x protobufjs on clean days: the stage-B trigger (direct
+object↔wire codec, no intermediate tree) stands.
