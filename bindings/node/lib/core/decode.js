@@ -11,9 +11,11 @@
  * The TS twin of bindings/java/runtime/GenericCodec.decodeInto.
  */
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.FlatMsg = void 0;
 exports.decode = decode;
 exports.decodeSlice = decodeSlice;
 exports.newMessage = newMessage;
+exports.decodeObjectDirect = decodeObjectDirect;
 const descriptor_1 = require("./descriptor");
 const tree_1 = require("./tree");
 const wire_1 = require("./wire");
@@ -44,6 +46,268 @@ function decodeSlice(def, bytes, off, len, limits) {
 /** An empty message of `def` (the twin of newMessage()). */
 function newMessage(def) {
     return new tree_1.Msg(def);
+}
+/** A decoded message in final JS form: same slots as `Msg`, but values are
+ * converted (no `Msg`, no `Raw`) and unknown fields are skipped, like
+ * `decodeObject` sees them. */
+class FlatMsg {
+    constructor(def) {
+        this.def = def;
+        this.v = new Array(def.fields.length).fill(undefined);
+        this.oneofCase = def.oneofCount > 0 ? new Int32Array(def.oneofCount) : null;
+    }
+}
+exports.FlatMsg = FlatMsg;
+/** Decodes wire bytes straight into a plain object (proto field names,
+ * BigInt): the fused `decodeInto`+`toObject` pass with no intermediate
+ * tree. Values — and failures — match the tree path field for field. */
+function decodeObjectDirect(def, bytes, limits = descriptor_1.DEFAULT_LIMITS) {
+    (0, descriptor_1.checkBytes)(limits, bytes.length, 'message');
+    const r = new wire_1.R(bytes);
+    r.cap = (0, descriptor_1.effectiveDepth)(limits);
+    const m = decodeFlatInto(new FlatMsg(def), r, bytes.length, -1, 0);
+    if (def.deepRequired) {
+        checkRequiredFlat(m, r.cap, 0);
+    }
+    return assembleFlat(m);
+}
+/** Stores a final value in a flat slot, collapsing the oneof it belongs to. */
+function setFlatSlot(m, s, value) {
+    const f = m.def.fields[s];
+    if (f.oneof >= 0 && m.oneofCase !== null) {
+        const prev = m.oneofCase[f.oneof];
+        if (prev !== 0 && prev !== s + 1) {
+            m.v[prev - 1] = undefined;
+        }
+        m.oneofCase[f.oneof] = s + 1;
+    }
+    m.v[s] = value;
+}
+/**
+ * Decodes into m up to `end` (or the matching end-group when groupEnd >= 0),
+ * mirroring `decodeInto`: same tag scan, same compatibility rules, same
+ * errors — only the slots hold final values and unknowns are skipped.
+ */
+function decodeFlatInto(m, r, end, groupEnd, depth) {
+    if (depth > r.cap) {
+        throw new wire_1.CoreError('nesting exceeds ' + r.cap, 4);
+    }
+    const def = m.def;
+    const outerEnd = r.end;
+    r.end = end;
+    let closed = groupEnd < 0;
+    while (r.pos < r.end) {
+        const tag = (0, wire_1.rTag)(r);
+        const fnum = tag >>> 3;
+        const wt = tag & 7;
+        if (fnum === 0 || wt > wire_1.WT_FIXED32) {
+            throw new wire_1.CoreError('bad tag ' + tag, 1);
+        }
+        if (wt === wire_1.WT_END_GROUP) {
+            // Only our own number closes us; any other end tag is stray.
+            if (groupEnd < 0 || fnum !== groupEnd) {
+                throw new wire_1.CoreError('stray end-group for ' + fnum, 1);
+            }
+            closed = true;
+            break;
+        }
+        const s = (0, descriptor_1.slotOf)(def, fnum);
+        if (s < 0 || wtIncompatible(def.fields[s], wt)) {
+            (0, wire_1.skipUnknown)(r, fnum, wt, depth);
+            continue;
+        }
+        readFlatKnown(m, r, def.fields[s], s, wt, depth);
+    }
+    r.end = outerEnd;
+    if (!closed) {
+        throw new wire_1.CoreError('missing end-group for ' + groupEnd, 1);
+    }
+    return m;
+}
+function readFlatKnown(m, r, f, s, wt, depth) {
+    if (f.repeated) {
+        let arr = m.v[s];
+        if (arr === undefined) {
+            arr = [];
+            m.v[s] = arr;
+        }
+        if ((0, descriptor_1.isPackable)(f.kind)) {
+            if (wt === wire_1.WT_LEN) {
+                const start = arr.length;
+                readPacked(r, f, arr);
+                if (arr.length === 0) {
+                    // An empty packed run adds nothing: presence follows
+                    // length, so drop the holder again.
+                    m.v[s] = undefined;
+                    return;
+                }
+                for (let i = start; i < arr.length; i++) {
+                    arr[i] = (0, tree_1.toJs)(f, arr[i]);
+                }
+                return;
+            }
+            arr.push((0, tree_1.toJs)(f, readNumSingle(r, f.kind)));
+            return;
+        }
+        if (f.kind === descriptor_1.K.MESSAGE) {
+            const len = (0, wire_1.rLen32)(r);
+            const sub = decodeFlatInto(new FlatMsg(f.msgType), r, r.pos + len, -1, depth + 1);
+            arr.push(sub);
+            return;
+        }
+        if (f.kind === descriptor_1.K.GROUP) {
+            const sub = decodeFlatInto(new FlatMsg(f.msgType), r, r.end, f.number, depth + 1);
+            arr.push(sub);
+            return;
+        }
+        // K.STRING / K.BYTES element: validate, then decode one value.
+        const len = (0, wire_1.rLen32)(r);
+        if (f.utf8 && !(0, wire_1.utf8Valid)(r.b, r.pos, len)) {
+            throw new wire_1.CoreError('invalid UTF-8 in a string field', 1);
+        }
+        arr.push(readFlatLen(r, f, len));
+        return;
+    }
+    if ((0, descriptor_1.isPackable)(f.kind)) {
+        const v = readNumSingle(r, f.kind);
+        // Implicit presence is decided on the *field's* zero, not the raw
+        // wire bits: an int32/uint32 varint wider than 32 bits truncates and
+        // the reference then drops the field as an implicit zero.
+        if (f.presence === descriptor_1.IMPLICIT && isZero(v)) {
+            return;
+        }
+        setFlatSlot(m, s, (0, tree_1.toJs)(f, v));
+        return;
+    }
+    // Ref-kind singular: a second occurrence merges (like the core).
+    if (f.kind === descriptor_1.K.MESSAGE) {
+        const len = (0, wire_1.rLen32)(r);
+        const existing = mergeFlatTarget(m, f, s);
+        if (existing !== null) {
+            decodeFlatInto(existing, r, r.pos + len, -1, depth + 1);
+        }
+        else {
+            const sub = decodeFlatInto(new FlatMsg(f.msgType), r, r.pos + len, -1, depth + 1);
+            setFlatSlot(m, s, sub);
+        }
+        return;
+    }
+    if (f.kind === descriptor_1.K.GROUP) {
+        const existing = mergeFlatTarget(m, f, s);
+        if (existing !== null) {
+            decodeFlatInto(existing, r, r.end, f.number, depth + 1);
+        }
+        else {
+            const sub = decodeFlatInto(new FlatMsg(f.msgType), r, r.end, f.number, depth + 1);
+            setFlatSlot(m, s, sub);
+        }
+        return;
+    }
+    // K.STRING / K.BYTES (an empty implicit string stays absent).
+    const len = (0, wire_1.rLen32)(r);
+    if (len === 0 && f.presence === descriptor_1.IMPLICIT) {
+        return;
+    }
+    /* proto3/editions strings are validated here, at parse, like the
+     * reference: a malformed value fails the decode instead of surfacing as
+     * U+FFFD when the slice is materialized. proto2 keeps the loose mapping. */
+    if (f.utf8 && !(0, wire_1.utf8Valid)(r.b, r.pos, len)) {
+        throw new wire_1.CoreError('invalid UTF-8 in a string field', 1);
+    }
+    setFlatSlot(m, s, readFlatLen(r, f, len));
+}
+/** One length-delimited string/bytes value in final form (the `materialize`
+ * twin: loose UTF-8 mapping, bytes as a view of the input). */
+function readFlatLen(r, f, len) {
+    const start = r.pos;
+    r.pos += len;
+    if (f.kind === descriptor_1.K.STRING) {
+        return (0, wire_1.utf8Decode)(r.b, start, len);
+    }
+    return r.b.subarray(start, r.pos);
+}
+/**
+ * The submessage a repeated singular message/group field merges into, or
+ * null for the first occurrence.
+ */
+function mergeFlatTarget(m, f, s) {
+    const v = m.v[s];
+    if (v === undefined) {
+        return null;
+    }
+    if (f.oneof >= 0 && m.oneofCase !== null && m.oneofCase[f.oneof] !== s + 1) {
+        return null;
+    }
+    return v instanceof FlatMsg ? v : null;
+}
+/** A flat message as a plain object: descriptor order, present fields only. */
+function assembleFlat(m) {
+    const out = {};
+    for (let s = 0; s < m.def.fields.length; s++) {
+        const v = m.v[s];
+        if (v === undefined) {
+            continue;
+        }
+        const f = m.def.fields[s];
+        if (f.repeated) {
+            const arr = v;
+            if (arr.length === 0) {
+                continue;
+            }
+            const list = new Array(arr.length);
+            for (let i = 0; i < arr.length; i++) {
+                const item = arr[i];
+                list[i] =
+                    (f.kind === descriptor_1.K.MESSAGE || f.kind === descriptor_1.K.GROUP) && item instanceof FlatMsg
+                        ? assembleFlat(item)
+                        : item;
+            }
+            out[f.name] = list;
+            continue;
+        }
+        if ((f.kind === descriptor_1.K.MESSAGE || f.kind === descriptor_1.K.GROUP) && v instanceof FlatMsg) {
+            out[f.name] = assembleFlat(v);
+            continue;
+        }
+        out[f.name] = v;
+    }
+    return out;
+}
+/**
+ * Whole-result required check: every present nested message is checked too,
+ * so a missing proto2 required field fails the decode, like the core.
+ */
+function checkRequiredFlat(m, cap, depth) {
+    if (depth > cap) {
+        throw new wire_1.CoreError('nesting exceeds ' + cap, 4);
+    }
+    const def = m.def;
+    if (def.hasRequired) {
+        for (let s = 0; s < def.fields.length; s++) {
+            if (def.fields[s].presence === 2 /* REQUIRED */ && m.v[s] === undefined) {
+                throw new wire_1.CoreError('missing required field ' + def.fullName + '.' + def.fields[s].name, 6);
+            }
+        }
+    }
+    for (let s = 0; s < def.fields.length; s++) {
+        const f = def.fields[s];
+        if (f.kind !== descriptor_1.K.MESSAGE && f.kind !== descriptor_1.K.GROUP) {
+            continue;
+        }
+        const v = m.v[s];
+        if (v === undefined) {
+            continue;
+        }
+        if (f.repeated) {
+            const arr = v;
+            for (let i = 0; i < arr.length; i++) {
+                checkRequiredFlat(arr[i], cap, depth + 1);
+            }
+        }
+        else if (v instanceof FlatMsg) {
+            checkRequiredFlat(v, cap, depth + 1);
+        }
+    }
 }
 /**
  * True when the field does not accept this wire type. A repeated numeric
