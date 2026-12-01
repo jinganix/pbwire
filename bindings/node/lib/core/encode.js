@@ -2,19 +2,60 @@
 /*
  * Encoder: one pass into a reusable buffer, fields in schema (field-number)
  * order, unknown fields appended verbatim in input order. Nested payloads use
- * a one-byte length placeholder patched afterwards, packed runs use a
- * five-byte placeholder shifted down once, and untouched Raw slices copy
- * verbatim (tag included), so a decode/encode round trip is byte-exact.
+ * a one-byte length placeholder patched afterwards, packed varint runs use
+ * one size pre-pass and then branch-free writes, and untouched Raw slices
+ * copy verbatim (tag included), so a decode/encode round trip is byte-exact.
  *
  * The TS twin of bindings/java/runtime/GenericCodec.encodeInto.
  */
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.writerForKind = writerForKind;
 exports.encode = encode;
 const descriptor_1 = require("./descriptor");
 const tree_1 = require("./tree");
 const wire_1 = require("./wire");
 /* One workspace buffer: an encode pays no allocation but the result copy. */
 const WORKSPACE = new wire_1.W();
+function var32(size, write) {
+    return {
+        size: (v) => size(v),
+        write: (w, v) => write(w, v),
+    };
+}
+function var64(size, write) {
+    return {
+        size: (v) => size(v),
+        write: (w, v) => write(w, v),
+    };
+}
+function negVar32(w, x) {
+    if (x >= 0) {
+        (0, wire_1.wVar32)(w, x);
+    }
+    else {
+        (0, wire_1.wVar64)(w, BigInt(x));
+    }
+}
+/* One entry per packable varint kind, built once: the packed loop below
+ * picks its writer once per field and then writes branch-free. */
+const int32Writer = var32(wire_1.sizeInt32, negVar32);
+const PACKED_VARINT = {
+    [descriptor_1.K.INT32]: int32Writer,
+    [descriptor_1.K.ENUM]: int32Writer,
+    [descriptor_1.K.UINT32]: var32(wire_1.sizeVar32, (w, x) => (0, wire_1.wVar32)(w, x)),
+    [descriptor_1.K.SINT32]: var32((x) => (0, wire_1.sizeVar32)((0, wire_1.zig32)(x)), (w, x) => (0, wire_1.wVar32)(w, (0, wire_1.zig32)(x))),
+    [descriptor_1.K.INT64]: var64(wire_1.sizeVar64, (w, x) => (0, wire_1.wVar64)(w, x)),
+    [descriptor_1.K.UINT64]: var64(wire_1.sizeVar64, (w, x) => (0, wire_1.wVar64)(w, x)),
+    [descriptor_1.K.SINT64]: var64((x) => (0, wire_1.sizeVar64)((0, wire_1.zig64)(x)), (w, x) => (0, wire_1.wVar64)(w, (0, wire_1.zig64)(x))),
+};
+/** The size+write pair for a packable varint kind; throws when not packable. */
+function writerForKind(kind) {
+    const t = PACKED_VARINT[kind];
+    if (t === undefined) {
+        throw new wire_1.CoreError('not packable');
+    }
+    return t;
+}
 function encode(m) {
     const w = WORKSPACE;
     w.pos = 0;
@@ -49,9 +90,7 @@ function encodeInto(m, w, depth) {
                 encodeRepNum(w, f, arr);
             }
             else {
-                for (let i = 0; i < arr.length; i++) {
-                    writeValue(w, f, arr[i], depth);
-                }
+                repUnpacked(w, f, arr, depth);
             }
             continue;
         }
@@ -84,6 +123,77 @@ function encodeInto(m, w, depth) {
         }
     }
 }
+/** One dispatch per repeated field; the loops below it are branch-free. */
+function repUnpacked(w, f, arr, depth) {
+    switch (f.kind) {
+        case descriptor_1.K.MESSAGE:
+            for (let i = 0; i < arr.length; i++) {
+                writeMessageElement(w, f.tag, arr[i], depth);
+            }
+            return;
+        case descriptor_1.K.STRING:
+            for (let i = 0; i < arr.length; i++) {
+                const e = arr[i];
+                // Decoded trees hold Raw slices here: verbatim, tag included.
+                if (e instanceof tree_1.Raw) {
+                    writeValue(w, f, e, depth);
+                }
+                else {
+                    writeStringElement(w, f.tag, e);
+                }
+            }
+            return;
+        case descriptor_1.K.BYTES:
+            for (let i = 0; i < arr.length; i++) {
+                const e = arr[i];
+                if (e instanceof tree_1.Raw) {
+                    writeValue(w, f, e, depth);
+                }
+                else {
+                    (0, wire_1.wBytes)(w, f.tag, e);
+                }
+            }
+            return;
+        default:
+            // Groups and unpacked numerics: rare shapes, keep the shared path.
+            for (let i = 0; i < arr.length; i++) {
+                writeValue(w, f, arr[i], depth);
+            }
+            return;
+    }
+}
+function writeStringElement(w, tag, s) {
+    const n = (0, wire_1.utf8Length)(s);
+    (0, wire_1.ensure)(w, tag.length + 5 + n);
+    let p = w.pos;
+    const b = w.b;
+    for (let i = 0; i < tag.length; i++) {
+        b[p++] = tag[i];
+    }
+    let x = n;
+    while (x > 0x7f) {
+        b[p++] = (x & 0x7f) | 0x80;
+        x >>>= 7;
+    }
+    b[p++] = x;
+    w.pos = p;
+    (0, wire_1.utf8Write)(w, s);
+}
+function writeMessageElement(w, tag, v, depth) {
+    // Inlined tag + length placeholder + patch: a repeated message
+    // field is the hottest nesting shape.
+    (0, wire_1.ensure)(w, tag.length + 1);
+    let p = w.pos;
+    const b = w.b;
+    for (let i = 0; i < tag.length; i++) {
+        b[p++] = tag[i];
+    }
+    const lp = p;
+    b[p++] = 0;
+    w.pos = p;
+    encodeInto(v, w, depth + 1);
+    (0, wire_1.patchLen)(w, lp);
+}
 function writeValue(w, f, v, depth) {
     if (v instanceof tree_1.Raw) {
         // Tag included: a verbatim copy stays byte-exact.
@@ -93,45 +203,15 @@ function writeValue(w, f, v, depth) {
         return;
     }
     switch (f.kind) {
-        case descriptor_1.K.STRING: {
-            const s = v;
-            const n = (0, wire_1.utf8Length)(s);
-            (0, wire_1.ensure)(w, f.tag.length + 5 + n);
-            let p = w.pos;
-            const b = w.b;
-            for (let i = 0; i < f.tag.length; i++) {
-                b[p++] = f.tag[i];
-            }
-            let x = n;
-            while (x > 0x7f) {
-                b[p++] = (x & 0x7f) | 0x80;
-                x >>>= 7;
-            }
-            b[p++] = x;
-            w.pos = p;
-            (0, wire_1.utf8Write)(w, s);
+        case descriptor_1.K.STRING:
+            writeStringElement(w, f.tag, v);
             return;
-        }
         case descriptor_1.K.BYTES:
             (0, wire_1.wBytes)(w, f.tag, v);
             return;
-        case descriptor_1.K.MESSAGE: {
-            // Inlined tag + length placeholder + patch: a repeated message
-            // field is the hottest nesting shape.
-            const tag = f.tag;
-            (0, wire_1.ensure)(w, tag.length + 1);
-            let p = w.pos;
-            const b = w.b;
-            for (let i = 0; i < tag.length; i++) {
-                b[p++] = tag[i];
-            }
-            const lp = p;
-            b[p++] = 0;
-            w.pos = p;
-            encodeInto(v, w, depth + 1);
-            (0, wire_1.patchLen)(w, lp);
+        case descriptor_1.K.MESSAGE:
+            writeMessageElement(w, f.tag, v, depth);
             return;
-        }
         default: {
             // K.GROUP: start tag, body, end tag.
             (0, wire_1.wTag)(w, f.tag);
@@ -222,62 +302,24 @@ function encodeRepNum(w, f, arr) {
             }
             return;
         }
-        // Varint kinds: write the payload over a 5-byte placeholder, then
-        // shift it down: one memmove beats a size pre-pass over thousands of
-        // elements.
-        (0, wire_1.wTag)(w, f.tag);
-        const lp = w.pos;
-        (0, wire_1.ensure)(w, n * 10 + 5);
-        w.pos += 5;
+        // Varint kinds: one size pre-pass, then tag + length + branch-free
+        // writes: no placeholder, no memmove.
+        const t = writerForKind(f.kind);
+        let len = 0;
         for (let i = 0; i < n; i++) {
-            writePackedVar(w, f.kind, arr[i]);
+            len += t.size(arr[i]);
         }
-        const len = w.pos - lp - 5;
-        const llen = (0, wire_1.sizeVar32)(len);
-        w.b.copyWithin(lp + llen, lp + 5, w.pos);
-        let p = lp;
-        let x = len;
-        while (x > 0x7f) {
-            w.b[p++] = (x & 0x7f) | 0x80;
-            x >>>= 7;
+        (0, wire_1.wTag)(w, f.tag);
+        (0, wire_1.wVar32)(w, len);
+        (0, wire_1.ensure)(w, len);
+        for (let i = 0; i < n; i++) {
+            t.write(w, arr[i]);
         }
-        w.b[p++] = x;
-        w.pos = lp + llen + len;
         return;
     }
     for (let i = 0; i < n; i++) {
         (0, wire_1.wTag)(w, f.tag);
         writeNumSingle(w, f.kind, arr[i]);
-    }
-}
-function writePackedVar(w, kind, v) {
-    switch (kind) {
-        case descriptor_1.K.INT32:
-        case descriptor_1.K.ENUM: {
-            const x = v;
-            if (x >= 0) {
-                (0, wire_1.wVar32)(w, x);
-            }
-            else {
-                (0, wire_1.wVar64)(w, BigInt(x));
-            }
-            return;
-        }
-        case descriptor_1.K.UINT32:
-            (0, wire_1.wVar32)(w, v);
-            return;
-        case descriptor_1.K.SINT32:
-            (0, wire_1.wVar32)(w, (0, wire_1.zig32)(v));
-            return;
-        case descriptor_1.K.INT64:
-        case descriptor_1.K.UINT64:
-            (0, wire_1.wVar64)(w, v);
-            return;
-        case descriptor_1.K.SINT64:
-            (0, wire_1.wVar64)(w, (0, wire_1.zig64)(v));
-            return;
-        default:
-            throw new wire_1.CoreError('not packable');
     }
 }
 function writeNumSingle(w, kind, v) {
