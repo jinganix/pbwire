@@ -14,6 +14,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.FlatMsg = void 0;
 exports.decode = decode;
 exports.decodeSlice = decodeSlice;
+exports.validStringDecoder = validStringDecoder;
 exports.newMessage = newMessage;
 exports.decodeObjectDirect = decodeObjectDirect;
 const descriptor_1 = require("./descriptor");
@@ -43,6 +44,22 @@ function decodeSlice(def, bytes, off, len, limits) {
     }
     return m;
 }
+/**
+ * A per-decode string decoder for strictly-validated UTF-8 (proto3 strings
+ * are validated at parse, so any correct decoder agrees): one platform
+ * slice decoder over the whole input — no per-string view — with the
+ * portable `utf8Decode` as the fallback where Buffer is absent.
+ */
+function validStringDecoder(b) {
+    const Buf = typeof Buffer === 'undefined' ? undefined : Buffer;
+    if (Buf !== undefined && typeof b.buffer !== 'undefined') {
+        const view = Buf.isBuffer(b)
+            ? b
+            : Buf.from(b.buffer, b.byteOffset, b.byteLength);
+        return (off, len) => view.toString('utf8', off, off + len);
+    }
+    return (off, len) => (0, wire_1.utf8Decode)(b, off, len);
+}
 /** An empty message of `def` (the twin of newMessage()). */
 function newMessage(def) {
     return new tree_1.Msg(def);
@@ -65,7 +82,8 @@ function decodeObjectDirect(def, bytes, limits = descriptor_1.DEFAULT_LIMITS) {
     (0, descriptor_1.checkBytes)(limits, bytes.length, 'message');
     const r = new wire_1.R(bytes);
     r.cap = (0, descriptor_1.effectiveDepth)(limits);
-    const m = decodeFlatInto(new FlatMsg(def), r, bytes.length, -1, 0);
+    const decodeValid = validStringDecoder(bytes);
+    const m = decodeFlatInto(new FlatMsg(def), r, bytes.length, -1, 0, decodeValid);
     if (def.deepRequired) {
         checkRequiredFlat(m, r.cap, 0);
     }
@@ -88,7 +106,7 @@ function setFlatSlot(m, s, value) {
  * mirroring `decodeInto`: same tag scan, same compatibility rules, same
  * errors — only the slots hold final values and unknowns are skipped.
  */
-function decodeFlatInto(m, r, end, groupEnd, depth) {
+function decodeFlatInto(m, r, end, groupEnd, depth, decodeValid) {
     if (depth > r.cap) {
         throw new wire_1.CoreError('nesting exceeds ' + r.cap, 4);
     }
@@ -116,7 +134,7 @@ function decodeFlatInto(m, r, end, groupEnd, depth) {
             (0, wire_1.skipUnknown)(r, fnum, wt, depth);
             continue;
         }
-        readFlatKnown(m, r, def.fields[s], s, wt, depth);
+        readFlatKnown(m, r, def.fields[s], s, wt, depth, decodeValid);
     }
     r.end = outerEnd;
     if (!closed) {
@@ -124,7 +142,7 @@ function decodeFlatInto(m, r, end, groupEnd, depth) {
     }
     return m;
 }
-function readFlatKnown(m, r, f, s, wt, depth) {
+function readFlatKnown(m, r, f, s, wt, depth, decodeValid) {
     if (f.repeated) {
         let arr = m.v[s];
         if (arr === undefined) {
@@ -151,12 +169,12 @@ function readFlatKnown(m, r, f, s, wt, depth) {
         }
         if (f.kind === descriptor_1.K.MESSAGE) {
             const len = (0, wire_1.rLen32)(r);
-            const sub = decodeFlatInto(new FlatMsg(f.msgType), r, r.pos + len, -1, depth + 1);
+            const sub = decodeFlatInto(new FlatMsg(f.msgType), r, r.pos + len, -1, depth + 1, decodeValid);
             arr.push(sub);
             return;
         }
         if (f.kind === descriptor_1.K.GROUP) {
-            const sub = decodeFlatInto(new FlatMsg(f.msgType), r, r.end, f.number, depth + 1);
+            const sub = decodeFlatInto(new FlatMsg(f.msgType), r, r.end, f.number, depth + 1, decodeValid);
             arr.push(sub);
             return;
         }
@@ -165,7 +183,7 @@ function readFlatKnown(m, r, f, s, wt, depth) {
         if (f.utf8 && !(0, wire_1.utf8Valid)(r.b, r.pos, len)) {
             throw new wire_1.CoreError('invalid UTF-8 in a string field', 1);
         }
-        arr.push(readFlatLen(r, f, len));
+        arr.push(readFlatLen(r, f, len, decodeValid));
         return;
     }
     if ((0, descriptor_1.isPackable)(f.kind)) {
@@ -184,10 +202,10 @@ function readFlatKnown(m, r, f, s, wt, depth) {
         const len = (0, wire_1.rLen32)(r);
         const existing = mergeFlatTarget(m, f, s);
         if (existing !== null) {
-            decodeFlatInto(existing, r, r.pos + len, -1, depth + 1);
+            decodeFlatInto(existing, r, r.pos + len, -1, depth + 1, decodeValid);
         }
         else {
-            const sub = decodeFlatInto(new FlatMsg(f.msgType), r, r.pos + len, -1, depth + 1);
+            const sub = decodeFlatInto(new FlatMsg(f.msgType), r, r.pos + len, -1, depth + 1, decodeValid);
             setFlatSlot(m, s, sub);
         }
         return;
@@ -195,10 +213,10 @@ function readFlatKnown(m, r, f, s, wt, depth) {
     if (f.kind === descriptor_1.K.GROUP) {
         const existing = mergeFlatTarget(m, f, s);
         if (existing !== null) {
-            decodeFlatInto(existing, r, r.end, f.number, depth + 1);
+            decodeFlatInto(existing, r, r.end, f.number, depth + 1, decodeValid);
         }
         else {
-            const sub = decodeFlatInto(new FlatMsg(f.msgType), r, r.end, f.number, depth + 1);
+            const sub = decodeFlatInto(new FlatMsg(f.msgType), r, r.end, f.number, depth + 1, decodeValid);
             setFlatSlot(m, s, sub);
         }
         return;
@@ -214,15 +232,16 @@ function readFlatKnown(m, r, f, s, wt, depth) {
     if (f.utf8 && !(0, wire_1.utf8Valid)(r.b, r.pos, len)) {
         throw new wire_1.CoreError('invalid UTF-8 in a string field', 1);
     }
-    setFlatSlot(m, s, readFlatLen(r, f, len));
+    setFlatSlot(m, s, readFlatLen(r, f, len, decodeValid));
 }
 /** One length-delimited string/bytes value in final form (the `materialize`
  * twin: loose UTF-8 mapping, bytes as a view of the input). */
-function readFlatLen(r, f, len) {
+function readFlatLen(r, f, len, decodeValid) {
     const start = r.pos;
     r.pos += len;
     if (f.kind === descriptor_1.K.STRING) {
-        return (0, wire_1.utf8Decode)(r.b, start, len);
+        // Validated at parse: the platform slice decoder agrees with `utf8Decode`.
+        return decodeValid(start, len);
     }
     return r.b.subarray(start, r.pos);
 }

@@ -74,6 +74,33 @@ export function decodeSlice(
     return m;
 }
 
+/* No @types/node in this package: Buffer is a platform global. */
+declare const Buffer:
+    | undefined
+    | {
+          isBuffer(b: unknown): boolean;
+          from(ab: ArrayBufferLike, byteOffset: number, length: number): {
+              toString(encoding: string, start?: number, end?: number): string;
+          };
+      };
+
+/**
+ * A per-decode string decoder for strictly-validated UTF-8 (proto3 strings
+ * are validated at parse, so any correct decoder agrees): one platform
+ * slice decoder over the whole input — no per-string view — with the
+ * portable `utf8Decode` as the fallback where Buffer is absent.
+ */
+export function validStringDecoder(b: Uint8Array): (off: number, len: number) => string {
+const Buf = typeof Buffer === 'undefined' ? undefined : Buffer;
+    if (Buf !== undefined && typeof b.buffer !== 'undefined') {
+        const view = Buf.isBuffer(b)
+            ? (b as unknown as { toString(e: string, s?: number, e2?: number): string })
+            : Buf.from(b.buffer, b.byteOffset, b.byteLength);
+        return (off, len) => view.toString('utf8', off, off + len);
+    }
+    return (off, len) => utf8Decode(b, off, len);
+}
+
 /** An empty message of `def` (the twin of newMessage()). */
 export function newMessage(def: MsgDef): Msg {
     return new Msg(def);
@@ -105,7 +132,8 @@ export function decodeObjectDirect(
     checkBytes(limits, bytes.length, 'message');
     const r = new R(bytes);
     r.cap = effectiveDepth(limits);
-    const m = decodeFlatInto(new FlatMsg(def), r, bytes.length, -1, 0);
+    const decodeValid = validStringDecoder(bytes);
+    const m = decodeFlatInto(new FlatMsg(def), r, bytes.length, -1, 0, decodeValid);
     if (def.deepRequired) {
         checkRequiredFlat(m, r.cap, 0);
     }
@@ -136,6 +164,7 @@ function decodeFlatInto(
     end: number,
     groupEnd: number,
     depth: number,
+    decodeValid: (off: number, len: number) => string,
 ): FlatMsg {
     if (depth > r.cap) {
         throw new CoreError('nesting exceeds ' + r.cap, 4);
@@ -164,7 +193,7 @@ function decodeFlatInto(
             skipUnknown(r, fnum, wt, depth);
             continue;
         }
-        readFlatKnown(m, r, def.fields[s], s, wt, depth);
+        readFlatKnown(m, r, def.fields[s], s, wt, depth, decodeValid);
     }
     r.end = outerEnd;
     if (!closed) {
@@ -180,6 +209,7 @@ function readFlatKnown(
     s: number,
     wt: number,
     depth: number,
+    decodeValid: (off: number, len: number) => string,
 ): void {
     if (f.repeated) {
         let arr = m.v[s] as unknown[] | undefined;
@@ -207,12 +237,12 @@ function readFlatKnown(
         }
         if (f.kind === K.MESSAGE) {
             const len = rLen32(r);
-            const sub = decodeFlatInto(new FlatMsg(f.msgType as MsgDef), r, r.pos + len, -1, depth + 1);
+            const sub = decodeFlatInto(new FlatMsg(f.msgType as MsgDef), r, r.pos + len, -1, depth + 1, decodeValid);
             arr.push(sub);
             return;
         }
         if (f.kind === K.GROUP) {
-            const sub = decodeFlatInto(new FlatMsg(f.msgType as MsgDef), r, r.end, f.number, depth + 1);
+            const sub = decodeFlatInto(new FlatMsg(f.msgType as MsgDef), r, r.end, f.number, depth + 1, decodeValid);
             arr.push(sub);
             return;
         }
@@ -221,7 +251,7 @@ function readFlatKnown(
         if (f.utf8 && !utf8Valid(r.b, r.pos, len)) {
             throw new CoreError('invalid UTF-8 in a string field', 1);
         }
-        arr.push(readFlatLen(r, f, len));
+        arr.push(readFlatLen(r, f, len, decodeValid));
         return;
     }
     if (isPackable(f.kind)) {
@@ -240,9 +270,9 @@ function readFlatKnown(
         const len = rLen32(r);
         const existing = mergeFlatTarget(m, f, s);
         if (existing !== null) {
-            decodeFlatInto(existing, r, r.pos + len, -1, depth + 1);
+            decodeFlatInto(existing, r, r.pos + len, -1, depth + 1, decodeValid);
         } else {
-            const sub = decodeFlatInto(new FlatMsg(f.msgType as MsgDef), r, r.pos + len, -1, depth + 1);
+            const sub = decodeFlatInto(new FlatMsg(f.msgType as MsgDef), r, r.pos + len, -1, depth + 1, decodeValid);
             setFlatSlot(m, s, sub);
         }
         return;
@@ -250,9 +280,9 @@ function readFlatKnown(
     if (f.kind === K.GROUP) {
         const existing = mergeFlatTarget(m, f, s);
         if (existing !== null) {
-            decodeFlatInto(existing, r, r.end, f.number, depth + 1);
+            decodeFlatInto(existing, r, r.end, f.number, depth + 1, decodeValid);
         } else {
-            const sub = decodeFlatInto(new FlatMsg(f.msgType as MsgDef), r, r.end, f.number, depth + 1);
+            const sub = decodeFlatInto(new FlatMsg(f.msgType as MsgDef), r, r.end, f.number, depth + 1, decodeValid);
             setFlatSlot(m, s, sub);
         }
         return;
@@ -268,16 +298,22 @@ function readFlatKnown(
     if (f.utf8 && !utf8Valid(r.b, r.pos, len)) {
         throw new CoreError('invalid UTF-8 in a string field', 1);
     }
-    setFlatSlot(m, s, readFlatLen(r, f, len));
+    setFlatSlot(m, s, readFlatLen(r, f, len, decodeValid));
 }
 
 /** One length-delimited string/bytes value in final form (the `materialize`
  * twin: loose UTF-8 mapping, bytes as a view of the input). */
-function readFlatLen(r: R, f: Field, len: number): unknown {
+function readFlatLen(
+    r: R,
+    f: Field,
+    len: number,
+    decodeValid: (off: number, len: number) => string,
+): unknown {
     const start = r.pos;
     r.pos += len;
     if (f.kind === K.STRING) {
-        return utf8Decode(r.b, start, len);
+        // Validated at parse: the platform slice decoder agrees with `utf8Decode`.
+        return decodeValid(start, len);
     }
     return r.b.subarray(start, r.pos);
 }

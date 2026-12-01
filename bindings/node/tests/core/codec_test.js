@@ -495,6 +495,27 @@ test('stage B: direct decode matches tree decode values', () => {
     );
 });
 
+test('stage C: validated-string fast decode matches utf8Decode', () => {
+    const { validStringDecoder } = require('../../lib/core/decode.js');
+    const { utf8Decode } = require('../../lib/core/wire.js');
+    const strings = [
+        '',
+        'a',
+        'hello',
+        'héllo世界',
+        'astral \ud83d\ude00 pair',
+        'x'.repeat(200),
+        'y'.repeat(20000),
+    ];
+    for (const s of strings) {
+        const payload = Buffer.from(s, 'utf8');
+        const b = new Uint8Array(payload.buffer, payload.byteOffset, payload.length);
+        const dec = validStringDecoder(b);
+        assert.equal(dec(0, payload.length), utf8Decode(b, 0, payload.length));
+        assert.equal(dec(0, payload.length), s);
+    }
+});
+
 test('a synthetic descriptor set loads (self-nesting message)', () => {
     const field = [
         ...ld(1, [...Buffer.from('kid')]),
