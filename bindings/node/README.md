@@ -221,22 +221,24 @@ per-message finalizer.
 
 ![Node vs protobufjs — MB/s by tier](../../docs/charts/bench-node-vs-protobufjs.svg)
 
-| payload | op | pbwire-node-shim (MB/s, x protobufjs) | protobufjs (MB/s) |
+| payload | op | pbwire-node-shim (MB/s, x protobufjs) | pbwire-node-direct (MB/s, x protobufjs) | protobufjs (MB/s) |
 |---|---|---|---|---|
-| 136 B | encode | 49.6 (0.66x ❌) | 74.8 |
-| 136 B | decode | 62.7 (0.16x ❌) | 392.6 |
-| 174 B | encode | 49.8 (0.57x ❌) | 87.8 |
-| 174 B | decode | 48.0 (0.12x ❌) | 395.6 |
-| 2469 B | encode | 52.3 (0.21x ❌) | 248.7 |
-| 2469 B | decode | 53.3 (0.12x ❌) | 434.0 |
-| 74913 B | encode | 56.8 (0.19x ❌) | 303.7 |
-| 74913 B | decode | 59.5 (0.14x ❌) | 414.1 |
+| 136 B | encode | 48.6 (0.67x ❌) | 68.0 (0.95x ❌) | 71.3 |
+| 136 B | decode | 62.8 (0.16x ❌) | 101.9 (0.26x ❌) | 388.5 |
+| 174 B | encode | 52.3 (0.59x ❌) | 74.3 (0.84x ❌) | 88.5 |
+| 174 B | decode | 49.8 (0.13x ❌) | 82.4 (0.21x ❌) | 398.4 |
+| 2469 B | encode | 52.9 (0.21x ❌) | 181.5 (0.71x ❌) | 254.0 |
+| 2469 B | decode | 54.0 (0.12x ❌) | 90.6 (0.21x ❌) | 434.6 |
+| 74913 B | encode | 57.6 (0.19x ❌) | 218.1 (0.72x ❌) | 303.4 |
+| 74913 B | decode | 59.5 (0.14x ❌) | 96.9 (0.23x ❌) | 421.7 |
 
-The pbwire column is the native-in/native-out full task
+The pbwire columns are the native-in/native-out full task
 (`pbench/`): `shim` runs the native-object task in one
-`encodeObject` / `decodeToObject` downcall. The per-field `tree` arm is
+`encodeObject` / `decodeToObject` downcall; `direct` runs the same task
+through the fused `encodeObjectDirect` / `decodeObjectDirect` entry points
+(no intermediate tree). The per-field `tree` arm is
 compared in `pbench/README.md`, not here. Formal run
-`../../results/bench-node-20261126T004306Z.json`.
+`../../results/bench-node-20261201T145025Z.json`.
 
 Each field of a native-object op is one N-API property read or
 write (~60-70 ns) where protobufjs pays a few ns in its own heap.

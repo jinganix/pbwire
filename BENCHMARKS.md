@@ -91,7 +91,7 @@ payload, the boundary cost and the baseline all differ.
 | Python | `make python-bench` (`bindings/python/benchmarks/bench.py`) | 74913 B | 164.8 (2.75x ✅) `shim encode(data)` | 153.1 (3.58x ✅) `shim to_dict` | `google.protobuf` (upb C extension) on the same `matrix3.proto` |
 | Java | `make java-bench` (`bindings/java/benchmarks`) | 74913 B | 288.1 (1.05x ✅) `core` (generated model) | 279.0 (1.26x ✅) `core` | `protobuf-java` generated code from the same `matrix3.proto` |
 | Kotlin | `make kotlin-bench` (`bindings/kotlin/benchmarks`) | 74913 B | 470.6 (27.05x ✅ — baseline collapse) `core` | 341.4 (0.77x ❌) `core` | `protoc --kotlin_out` over `protobuf-java`, same `matrix3.proto` |
-| Node | `make node-bench` (`bindings/node/benchmarks`) | 74913 B | 56.8 (0.19x ❌ vs protobufjs) `shim` | 59.5 (0.14x ❌ vs protobufjs) `shim` | [protobufjs](https://www.npmjs.com/package/protobufjs) from the same `matrix3.proto` |
+| Node | `make node-bench` (`bindings/node/benchmarks`) | 74913 B | 57.6 (0.19x ❌ vs protobufjs) `shim` | 59.5 (0.14x ❌ vs protobufjs) `shim` | [protobufjs](https://www.npmjs.com/package/protobufjs) from the same `matrix3.proto` |
 | Dart | `make dart-bench` (`bindings/dart/benchmarks`) | 74913 B | 151.6 (1.82x ✅) `shim` | 764.4 (4.84x ✅) `shim` | the `protobuf` Dart package + generated code |
 | Ruby | `make ruby-bench` (`bindings/ruby/benchmarks`) | 74913 B | 100.6 (5.03x ✅) `shim` | 184.6 (6.11x ✅) `shim` | the `google-protobuf` gem (C extension) |
 
@@ -297,7 +297,7 @@ Full table and method: [binding README](bindings/java/README.md#benchmarks).
 
 ![Node vs protobufjs — MB/s by tier](docs/charts/bench-node-vs-protobufjs.svg)
 
-xlarge: encode 56.8 (0.19x ❌) / decode 59.5 (0.14x ❌).
+xlarge: encode 57.6 (0.19x ❌) / decode 59.5 (0.14x ❌).
 Full table and method: [binding README](bindings/node/README.md#benchmarks).
 
 #### Ruby (C extension) vs the `google-protobuf` gem
