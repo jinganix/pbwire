@@ -434,6 +434,29 @@ test('stage B: direct encode is byte-identical to tree encode', () => {
     );
 });
 
+test('stage B: TextEncoder long-string path is byte-exact', () => {
+    const { stringThreshold } = require('../../lib/core/encode.js');
+    assert.ok(stringThreshold() >= 16, 'a sane char threshold');
+    const type = typeOf('matrix3.desc', 'structtest.Scalars3');
+    const longs = [
+        'x'.repeat(200),
+        'y'.repeat(20000),
+        'héllo世界\ud83d\ude00'.repeat(100),
+        '\ud800'.repeat(100),
+    ];
+    for (const str of longs) {
+        const obj = { ...matrix3, str, tags: [str] };
+        const treeBytes = Buffer.from(type.encodeObject(obj));
+        assert.deepEqual(Buffer.from(type.encodeObjectDirect(obj)), treeBytes);
+        // Lone surrogates are lossy on the wire (U+FFFD bytes), identically
+        // on both paths: compare decodes, not against the input.
+        assert.equal(
+            type.decodeObject(type.encodeObjectDirect(obj)).str,
+            type.decodeObject(treeBytes).str,
+        );
+    }
+});
+
 test('a synthetic descriptor set loads (self-nesting message)', () => {
     const field = [
         ...ld(1, [...Buffer.from('kid')]),

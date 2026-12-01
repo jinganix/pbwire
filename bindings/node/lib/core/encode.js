@@ -9,6 +9,7 @@
  * The TS twin of bindings/java/runtime/GenericCodec.encodeInto.
  */
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.stringThreshold = stringThreshold;
 exports.encodeObjectDirect = encodeObjectDirect;
 exports.writerForKind = writerForKind;
 exports.encode = encode;
@@ -17,6 +18,13 @@ const tree_1 = require("./tree");
 const wire_1 = require("./wire");
 /* One workspace buffer: an encode pays no allocation but the result copy. */
 const WORKSPACE = new wire_1.W();
+const TE = new TextEncoder();
+/** Char count at and above which `TextEncoder.encodeInto` beats the JS loop
+ * (measured crossover ~20-40 chars; 64 stays clearly in the win zone). */
+const TE_MIN_CHARS = 64;
+function stringThreshold() {
+    return TE_MIN_CHARS;
+}
 function encodeObjectDirect(def, obj) {
     if (obj === null || typeof obj !== 'object') {
         throw new wire_1.CoreError(def.fullName + ': needs an object');
@@ -338,6 +346,10 @@ function repUnpacked(w, f, arr, depth) {
     }
 }
 function writeStringElement(w, tag, s) {
+    if (s.length >= TE_MIN_CHARS) {
+        writeStringLong(w, tag, s);
+        return;
+    }
     const n = (0, wire_1.utf8Length)(s);
     (0, wire_1.ensure)(w, tag.length + 5 + n);
     let p = w.pos;
@@ -351,6 +363,41 @@ function writeStringElement(w, tag, s) {
         x >>>= 7;
     }
     b[p++] = x;
+    w.pos = p;
+    (0, wire_1.utf8Write)(w, s);
+}
+/** Long strings: measure once with the JS walk, encode with the platform
+ * encoder. Same bytes as `utf8Write` (lone surrogates become U+FFFD on both
+ * paths); the length prefix is exact because `utf8Length` counts the same
+ * replacement. */
+function writeStringLong(w, tag, s) {
+    const n = (0, wire_1.utf8Length)(s);
+    (0, wire_1.ensure)(w, tag.length + 5 + n);
+    let p = w.pos;
+    const b = w.b;
+    for (let i = 0; i < tag.length; i++) {
+        b[p++] = tag[i];
+    }
+    let x = n;
+    while (x > 0x7f) {
+        b[p++] = (x & 0x7f) | 0x80;
+        x >>>= 7;
+    }
+    b[p++] = x;
+    w.pos = p;
+    const { written } = TE.encodeInto(s, b.subarray(p, p + n));
+    if (written !== n) {
+        // Unreachable with matching length/write conventions; fall back
+        // rather than emitting a corrupt length prefix.
+        utf8WriteAt(w, s, p, n);
+        return;
+    }
+    w.pos = p + written;
+}
+/** `utf8Write` of `s` at the absolute position `p`, growing the buffer to
+ * exactly `p + n`. Only the defensive fallback above uses this. */
+function utf8WriteAt(w, s, p, n) {
+    (0, wire_1.ensure)(w, p + n - w.pos);
     w.pos = p;
     (0, wire_1.utf8Write)(w, s);
 }
