@@ -55,6 +55,7 @@ for (const { label, repeats, bytes } of TIERS) {
     const msg = type.decode(wire);
     const mat = best(count, () => toObject(type.decode(wire)));
     const fullDec = best(count, () => coreArm.unmarshal(wire));
+    const directDec = best(count, () => type.decodeObjectDirect(wire));
     const fmt = (ns) => `${ns.toFixed(0).padStart(10)} ${(bytes / ns * 1000).toFixed(1).padStart(8)}`;
     console.log(`${label}: ${bytes} bytes x${repeats}, n=${count}`);
     console.log(`  fill      ${fmt(fill)}   (ns/op, MB/s)`);
@@ -63,5 +64,5 @@ for (const { label, repeats, bytes } of TIERS) {
     console.log(`  enc-total ${fmt(enc)}   sum(fill+build+enctree)=${(fill + build + encTree).toFixed(0)} full-marshal=${full.toFixed(0)} direct=${direct.toFixed(0)}`);
     console.log(`  dec-tree  ${fmt(decTree)}`);
     console.log(`  material  ${fmt(mat)}`);
-    console.log(`  dec-total ${(decTree + mat).toFixed(0).padStart(10)}   full-unmarshal=${fullDec.toFixed(0)}`);
+    console.log(`  dec-total ${(decTree + mat).toFixed(0).padStart(10)}   full-unmarshal=${fullDec.toFixed(0)} direct-dec=${directDec.toFixed(0)}`);
 }

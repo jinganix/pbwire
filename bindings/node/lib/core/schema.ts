@@ -12,7 +12,7 @@
 
 import type { CoreSchema, Limits, MsgDef } from './descriptor';
 import { DEFAULT_LIMITS, checkBytes, loadSchema } from './descriptor';
-import { decode, decodeSlice, newMessage } from './decode';
+import { decode, decodeObjectDirect, decodeSlice, newMessage } from './decode';
 import { encode, encodeObjectDirect } from './encode';
 import type { Msg } from './tree';
 import { fromObject, toObject } from './tree';
@@ -22,7 +22,7 @@ export { K, IMPLICIT, EXPLICIT, REQUIRED, fieldByName, fieldCount } from './desc
 export type { Field, MsgDef, EnumDef, Limits } from './descriptor';
 export type { CoreSchema } from './descriptor';
 export { Msg, Raw, getField, hasField, oneofCase, rawPayload, toObject, fromObject } from './tree';
-export { decode, decodeSlice } from './decode';
+export { decode, decodeObjectDirect, decodeSlice } from './decode';
 export { encode, encodeObjectDirect } from './encode';
 
 /* No @types/node in this package: the one stdlib call the core needs. */
@@ -78,6 +78,11 @@ export class MessageType {
     /** Encodes a plain object with no intermediate tree (same bytes). */
     encodeObjectDirect(obj: object): Uint8Array {
         return encodeObjectDirect(this.def, obj);
+    }
+
+    /** Decodes wire bytes straight into a plain object (same values). */
+    decodeObjectDirect(wire: Uint8Array, limits: Limits = DEFAULT_LIMITS): Record<string, unknown> {
+        return decodeObjectDirect(this.def, wire, limits);
     }
 
     toString(): string {

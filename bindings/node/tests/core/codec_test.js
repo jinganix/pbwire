@@ -457,6 +457,44 @@ test('stage B: TextEncoder long-string path is byte-exact', () => {
     }
 });
 
+test('stage B: direct decode matches tree decode values', () => {
+    const { tagBytes } = require('../../lib/core/wire.js');
+    const type = typeOf('matrix3.desc', 'structtest.Scalars3');
+    const bin = fixture('matrix3.bin');
+    assert.deepEqual(type.decodeObjectDirect(bin), type.decodeObject(bin));
+    // Optional presence survives the direct path.
+    assert.equal(type.decodeObjectDirect(bin).opt_i32, -7);
+    assert.equal(type.decodeObjectDirect(bin).opt_str, 'opt');
+    // Oneof on the wire: last tag wins, like the tree decoder.
+    const one = typeOf('oneoftest.desc', 'structtest.OneOfTest');
+    const both = Uint8Array.from([0x08, 0x03, 0x12, 0x02, 0x68, 0x69]);
+    assert.deepEqual(one.decodeObjectDirect(both), one.decodeObject(both));
+    assert.equal(one.decodeObjectDirect(both).text, 'hi');
+    // Non-minimal lengths, unknown fields and wrong-wire-type occurrences
+    // vanish into values identically on both paths.
+    const inum = type.def.fields.find((f) => f.name === 'inner').number;
+    const itag = Array.from(tagBytes(inum, 2));
+    const merged = Uint8Array.from([
+        ...itag, 5, 0x0a, 0x01, 0x61, 0x10, 0x01, // inner {name:'a',value:1}
+        ...itag, 5, 0x0a, 0x01, 0x62, 0x10, 0x02, // inner {name:'b',value:2}
+        0x92, 0x01, 0x81, 0x00, 0x61, // tags[0]='a', non-minimal length
+        0x98, 0x06, 0x07, // unknown field 99, varint 7
+        0x7a, 0x01, 0x02, // color as LEN: wrong wire type, dropped
+    ]);
+    assert.deepEqual(type.decodeObjectDirect(merged), type.decodeObject(merged));
+    assert.deepEqual(type.decodeObjectDirect(merged).inner, { name: 'b', value: 2 });
+    // Groups decode through the direct path too.
+    const gtype = typeOf('grouptest.desc', 'structtest.GroupTest');
+    const gbin = fixture('grouptest.bin');
+    assert.deepEqual(gtype.decodeObjectDirect(gbin), gtype.decodeObject(gbin));
+    // A missing required field fails with status 6, like the tree path.
+    const two = typeOf('matrix2.desc', 'structtest.Scalars2');
+    assert.throws(
+        () => two.decodeObjectDirect(new Uint8Array(0)),
+        (e) => e instanceof CoreError && e.status === 6 && /missing required field/.test(e.message),
+    );
+});
+
 test('a synthetic descriptor set loads (self-nesting message)', () => {
     const field = [
         ...ld(1, [...Buffer.from('kid')]),
