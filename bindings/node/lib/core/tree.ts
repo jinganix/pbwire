@@ -190,7 +190,7 @@ export function toObject(m: Msg): Record<string, unknown> {
 }
 
 /** The plain object for one field value (nested messages included). */
-function fromJs(f: Field, v: unknown): unknown {
+export function fromJs(f: Field, v: unknown): unknown {
     switch (f.kind) {
         case K.INT32:
         case K.SINT32:

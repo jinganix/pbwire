@@ -13,7 +13,7 @@
 import type { CoreSchema, Limits, MsgDef } from './descriptor';
 import { DEFAULT_LIMITS, checkBytes, loadSchema } from './descriptor';
 import { decode, decodeSlice, newMessage } from './decode';
-import { encode } from './encode';
+import { encode, encodeObjectDirect } from './encode';
 import type { Msg } from './tree';
 import { fromObject, toObject } from './tree';
 
@@ -23,7 +23,7 @@ export type { Field, MsgDef, EnumDef, Limits } from './descriptor';
 export type { CoreSchema } from './descriptor';
 export { Msg, Raw, getField, hasField, oneofCase, rawPayload, toObject, fromObject } from './tree';
 export { decode, decodeSlice } from './decode';
-export { encode } from './encode';
+export { encode, encodeObjectDirect } from './encode';
 
 /* No @types/node in this package: the one stdlib call the core needs. */
 declare function require(name: string): { readFileSync(path: string): Uint8Array };
@@ -73,6 +73,11 @@ export class MessageType {
     /** Encodes a plain object (the inverse of decodeObject). */
     encodeObject(obj: object): Uint8Array {
         return encode(fromObject(this.def, obj));
+    }
+
+    /** Encodes a plain object with no intermediate tree (same bytes). */
+    encodeObjectDirect(obj: object): Uint8Array {
+        return encodeObjectDirect(this.def, obj);
     }
 
     toString(): string {

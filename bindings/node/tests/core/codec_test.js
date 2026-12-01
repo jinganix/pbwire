@@ -403,6 +403,37 @@ test('stage A: x100-scale packed payload round-trips through the hoisted loops',
     assert.deepEqual(type.decodeObject(type.encodeObject(obj)), obj);
 });
 
+test('stage B: direct encode is byte-identical to tree encode', () => {
+    const type = typeOf('matrix3.desc', 'structtest.Scalars3');
+    const scaled = {
+        ...matrix3,
+        nums: Array.from({ length: 100 }, (_, i) => i - 3),
+        tags: Array.from({ length: 100 }, () => 'tag'),
+        inners: Array.from({ length: 100 }, (_, i) => ({ name: 'grandkid', value: i + 1 })),
+        flags: Array.from({ length: 100 }, (_, i) => i % 2 === 0),
+    };
+    for (const obj of [matrix3, scaled]) {
+        assert.deepEqual(
+            Buffer.from(type.encodeObjectDirect(obj)),
+            Buffer.from(type.encodeObject(obj)),
+        );
+    }
+    assert.deepEqual(type.decodeObject(type.encodeObjectDirect(scaled)), scaled);
+    // Oneof: both members set, last in descriptor order wins, like setSlot.
+    const one = typeOf('oneoftest.desc', 'structtest.OneOfTest');
+    const both = { num: 3, text: 'hi' };
+    assert.deepEqual(
+        Buffer.from(one.encodeObjectDirect(both)),
+        Buffer.from(one.encodeObject(both)),
+    );
+    // Required: missing throws status 6 naming the field, like the tree path.
+    const two = typeOf('matrix2.desc', 'structtest.Scalars2');
+    assert.throws(
+        () => two.encodeObjectDirect({}),
+        (e) => e instanceof CoreError && e.status === 6,
+    );
+});
+
 test('a synthetic descriptor set loads (self-nesting message)', () => {
     const field = [
         ...ld(1, [...Buffer.from('kid')]),
