@@ -366,6 +366,43 @@ function vint(fnum, v) {
     return [fnum * 8, ...varint(v)];
 }
 
+test('stage A: per-kind packed writer table pins varint sizes and bytes', () => {
+    const { writerForKind } = require('../../lib/core/encode.js');
+    const { W } = require('../../lib/core/wire.js');
+    const { K } = require('../../lib/core/descriptor.js');
+    const cases = [
+        [K.INT32, 1],
+        [K.INT32, -2147483648],
+        [K.UINT32, 4294967295],
+        [K.SINT32, -2147483648],
+        [K.INT64, 9223372036854775807n],
+        [K.UINT64, 18446744073709551615n],
+        [K.SINT64, -9223372036854775808n],
+    ];
+    for (const [kind, v] of cases) {
+        const t = writerForKind(kind);
+        const w = new W();
+        t.write(w, v);
+        assert.equal(w.pos, t.size(v), `size matches bytes for ${v}`);
+    }
+});
+
+test('stage A: x100-scale packed payload round-trips through the hoisted loops', () => {
+    const type = typeOf('matrix3.desc', 'structtest.Scalars3');
+    const nums = [];
+    const tags = [];
+    const inners = [];
+    const flags = [];
+    for (let i = 0; i < 100; i++) {
+        nums.push(i - 3);
+        tags.push('tag');
+        inners.push({ name: 'grandkid', value: i + 1 });
+        flags.push(i % 2 === 0);
+    }
+    const obj = { ...matrix3, nums, tags, inners, flags };
+    assert.deepEqual(type.decodeObject(type.encodeObject(obj)), obj);
+});
+
 test('a synthetic descriptor set loads (self-nesting message)', () => {
     const field = [
         ...ld(1, [...Buffer.from('kid')]),

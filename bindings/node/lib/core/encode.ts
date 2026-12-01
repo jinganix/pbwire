@@ -1,9 +1,9 @@
 /*
  * Encoder: one pass into a reusable buffer, fields in schema (field-number)
  * order, unknown fields appended verbatim in input order. Nested payloads use
- * a one-byte length placeholder patched afterwards, packed runs use a
- * five-byte placeholder shifted down once, and untouched Raw slices copy
- * verbatim (tag included), so a decode/encode round trip is byte-exact.
+ * a one-byte length placeholder patched afterwards, packed varint runs use
+ * one size pre-pass and then branch-free writes, and untouched Raw slices
+ * copy verbatim (tag included), so a decode/encode round trip is byte-exact.
  *
  * The TS twin of bindings/java/runtime/GenericCodec.encodeInto.
  */
@@ -17,7 +17,9 @@ import {
     W,
     ensure,
     patchLen,
+    sizeInt32,
     sizeVar32,
+    sizeVar64,
     tagBytes,
     utf8Length,
     utf8Write,
@@ -37,6 +39,67 @@ import {
 
 /* One workspace buffer: an encode pays no allocation but the result copy. */
 const WORKSPACE = new W();
+
+export interface VarintWriter {
+    size(v: unknown): number;
+    write(w: W, v: unknown): void;
+}
+
+function var32(
+    size: (v: number) => number,
+    write: (w: W, v: number) => void,
+): VarintWriter {
+    return {
+        size: (v) => size(v as number),
+        write: (w, v) => write(w, v as number),
+    };
+}
+
+function var64(
+    size: (v: bigint) => number,
+    write: (w: W, v: bigint) => void,
+): VarintWriter {
+    return {
+        size: (v) => size(v as bigint),
+        write: (w, v) => write(w, v as bigint),
+    };
+}
+
+function negVar32(w: W, x: number): void {
+    if (x >= 0) {
+        wVar32(w, x);
+    } else {
+        wVar64(w, BigInt(x));
+    }
+}
+
+/* One entry per packable varint kind, built once: the packed loop below
+ * picks its writer once per field and then writes branch-free. */
+const int32Writer = var32(sizeInt32, negVar32);
+const PACKED_VARINT: Record<number, VarintWriter> = {
+    [K.INT32]: int32Writer,
+    [K.ENUM]: int32Writer,
+    [K.UINT32]: var32(sizeVar32, (w, x) => wVar32(w, x)),
+    [K.SINT32]: var32(
+        (x) => sizeVar32(zig32(x)),
+        (w, x) => wVar32(w, zig32(x)),
+    ),
+    [K.INT64]: var64(sizeVar64, (w, x) => wVar64(w, x)),
+    [K.UINT64]: var64(sizeVar64, (w, x) => wVar64(w, x)),
+    [K.SINT64]: var64(
+        (x) => sizeVar64(zig64(x)),
+        (w, x) => wVar64(w, zig64(x)),
+    ),
+};
+
+/** The size+write pair for a packable varint kind; throws when not packable. */
+export function writerForKind(kind: number): VarintWriter {
+    const t = PACKED_VARINT[kind];
+    if (t === undefined) {
+        throw new CoreError('not packable');
+    }
+    return t;
+}
 
 export function encode(m: Msg): Uint8Array {
     const w = WORKSPACE;
@@ -73,9 +136,7 @@ function encodeInto(m: Msg, w: W, depth: number): void {
             if (isPackable(f.kind)) {
                 encodeRepNum(w, f, arr);
             } else {
-                for (let i = 0; i < arr.length; i++) {
-                    writeValue(w, f, arr[i], depth);
-                }
+                repUnpacked(w, f, arr, depth);
             }
             continue;
         }
@@ -109,6 +170,78 @@ function encodeInto(m: Msg, w: W, depth: number): void {
     }
 }
 
+/** One dispatch per repeated field; the loops below it are branch-free. */
+function repUnpacked(w: W, f: Field, arr: unknown[], depth: number): void {
+    switch (f.kind) {
+        case K.MESSAGE:
+            for (let i = 0; i < arr.length; i++) {
+                writeMessageElement(w, f.tag, arr[i], depth);
+            }
+            return;
+        case K.STRING:
+            for (let i = 0; i < arr.length; i++) {
+                const e = arr[i];
+                // Decoded trees hold Raw slices here: verbatim, tag included.
+                if (e instanceof Raw) {
+                    writeValue(w, f, e, depth);
+                } else {
+                    writeStringElement(w, f.tag, e as string);
+                }
+            }
+            return;
+        case K.BYTES:
+            for (let i = 0; i < arr.length; i++) {
+                const e = arr[i];
+                if (e instanceof Raw) {
+                    writeValue(w, f, e, depth);
+                } else {
+                    wBytes(w, f.tag, e as Uint8Array);
+                }
+            }
+            return;
+        default:
+            // Groups and unpacked numerics: rare shapes, keep the shared path.
+            for (let i = 0; i < arr.length; i++) {
+                writeValue(w, f, arr[i], depth);
+            }
+            return;
+    }
+}
+
+function writeStringElement(w: W, tag: Uint8Array, s: string): void {
+    const n = utf8Length(s);
+    ensure(w, tag.length + 5 + n);
+    let p = w.pos;
+    const b = w.b;
+    for (let i = 0; i < tag.length; i++) {
+        b[p++] = tag[i];
+    }
+    let x = n;
+    while (x > 0x7f) {
+        b[p++] = (x & 0x7f) | 0x80;
+        x >>>= 7;
+    }
+    b[p++] = x;
+    w.pos = p;
+    utf8Write(w, s);
+}
+
+function writeMessageElement(w: W, tag: Uint8Array, v: unknown, depth: number): void {
+    // Inlined tag + length placeholder + patch: a repeated message
+    // field is the hottest nesting shape.
+    ensure(w, tag.length + 1);
+    let p = w.pos;
+    const b = w.b;
+    for (let i = 0; i < tag.length; i++) {
+        b[p++] = tag[i];
+    }
+    const lp = p;
+    b[p++] = 0;
+    w.pos = p;
+    encodeInto(v as Msg, w, depth + 1);
+    patchLen(w, lp);
+}
+
 function writeValue(w: W, f: Field, v: unknown, depth: number): void {
     if (v instanceof Raw) {
         // Tag included: a verbatim copy stays byte-exact.
@@ -118,45 +251,15 @@ function writeValue(w: W, f: Field, v: unknown, depth: number): void {
         return;
     }
     switch (f.kind) {
-        case K.STRING: {
-            const s = v as string;
-            const n = utf8Length(s);
-            ensure(w, f.tag.length + 5 + n);
-            let p = w.pos;
-            const b = w.b;
-            for (let i = 0; i < f.tag.length; i++) {
-                b[p++] = f.tag[i];
-            }
-            let x = n;
-            while (x > 0x7f) {
-                b[p++] = (x & 0x7f) | 0x80;
-                x >>>= 7;
-            }
-            b[p++] = x;
-            w.pos = p;
-            utf8Write(w, s);
+        case K.STRING:
+            writeStringElement(w, f.tag, v as string);
             return;
-        }
         case K.BYTES:
             wBytes(w, f.tag, v as Uint8Array);
             return;
-        case K.MESSAGE: {
-            // Inlined tag + length placeholder + patch: a repeated message
-            // field is the hottest nesting shape.
-            const tag = f.tag;
-            ensure(w, tag.length + 1);
-            let p = w.pos;
-            const b = w.b;
-            for (let i = 0; i < tag.length; i++) {
-                b[p++] = tag[i];
-            }
-            const lp = p;
-            b[p++] = 0;
-            w.pos = p;
-            encodeInto(v as Msg, w, depth + 1);
-            patchLen(w, lp);
+        case K.MESSAGE:
+            writeMessageElement(w, f.tag, v, depth);
             return;
-        }
         default: {
             // K.GROUP: start tag, body, end tag.
             wTag(w, f.tag);
@@ -248,62 +351,24 @@ function encodeRepNum(w: W, f: Field, arr: unknown[]): void {
             }
             return;
         }
-        // Varint kinds: write the payload over a 5-byte placeholder, then
-        // shift it down: one memmove beats a size pre-pass over thousands of
-        // elements.
-        wTag(w, f.tag);
-        const lp = w.pos;
-        ensure(w, n * 10 + 5);
-        w.pos += 5;
+        // Varint kinds: one size pre-pass, then tag + length + branch-free
+        // writes: no placeholder, no memmove.
+        const t = writerForKind(f.kind);
+        let len = 0;
         for (let i = 0; i < n; i++) {
-            writePackedVar(w, f.kind, arr[i]);
+            len += t.size(arr[i]);
         }
-        const len = w.pos - lp - 5;
-        const llen = sizeVar32(len);
-        w.b.copyWithin(lp + llen, lp + 5, w.pos);
-        let p = lp;
-        let x = len;
-        while (x > 0x7f) {
-            w.b[p++] = (x & 0x7f) | 0x80;
-            x >>>= 7;
+        wTag(w, f.tag);
+        wVar32(w, len);
+        ensure(w, len);
+        for (let i = 0; i < n; i++) {
+            t.write(w, arr[i]);
         }
-        w.b[p++] = x;
-        w.pos = lp + llen + len;
         return;
     }
     for (let i = 0; i < n; i++) {
         wTag(w, f.tag);
         writeNumSingle(w, f.kind, arr[i]);
-    }
-}
-
-function writePackedVar(w: W, kind: number, v: unknown): void {
-    switch (kind) {
-        case K.INT32:
-        case K.ENUM: {
-            const x = v as number;
-            if (x >= 0) {
-                wVar32(w, x);
-            } else {
-                wVar64(w, BigInt(x));
-            }
-            return;
-        }
-        case K.UINT32:
-            wVar32(w, v as number);
-            return;
-        case K.SINT32:
-            wVar32(w, zig32(v as number));
-            return;
-        case K.INT64:
-        case K.UINT64:
-            wVar64(w, v as bigint);
-            return;
-        case K.SINT64:
-            wVar64(w, zig64(v as bigint));
-            return;
-        default:
-            throw new CoreError('not packable');
     }
 }
 

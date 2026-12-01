@@ -16,7 +16,7 @@ const type = (() => {
     return schema.message('structtest.Scalars3');
 })();
 
-const COUNTS = { small: 20000, medium: 20000, large: 2000, xlarge: 200 };
+const COUNTS = { small: 20000, medium: 20000, large: 2000, xlarge: 500 };
 
 function best(count, op) {
     op(); // warm up
