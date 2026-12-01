@@ -11,7 +11,7 @@
  *   type.encode(msg);                     // byte-exact for a decoded tree
  */
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.Schema = exports.MessageType = exports.encode = exports.decodeSlice = exports.decode = exports.fromObject = exports.toObject = exports.rawPayload = exports.oneofCase = exports.hasField = exports.getField = exports.Raw = exports.Msg = exports.fieldCount = exports.fieldByName = exports.REQUIRED = exports.EXPLICIT = exports.IMPLICIT = exports.K = exports.CoreError = void 0;
+exports.Schema = exports.MessageType = exports.encodeObjectDirect = exports.encode = exports.decodeSlice = exports.decode = exports.fromObject = exports.toObject = exports.rawPayload = exports.oneofCase = exports.hasField = exports.getField = exports.Raw = exports.Msg = exports.fieldCount = exports.fieldByName = exports.REQUIRED = exports.EXPLICIT = exports.IMPLICIT = exports.K = exports.CoreError = void 0;
 const descriptor_1 = require("./descriptor");
 const decode_1 = require("./decode");
 const encode_1 = require("./encode");
@@ -39,6 +39,7 @@ Object.defineProperty(exports, "decode", { enumerable: true, get: function () { 
 Object.defineProperty(exports, "decodeSlice", { enumerable: true, get: function () { return decode_2.decodeSlice; } });
 var encode_2 = require("./encode");
 Object.defineProperty(exports, "encode", { enumerable: true, get: function () { return encode_2.encode; } });
+Object.defineProperty(exports, "encodeObjectDirect", { enumerable: true, get: function () { return encode_2.encodeObjectDirect; } });
 /** One message type: newMessage() plus binary decode/encode. */
 class MessageType {
     constructor(def) {
@@ -75,6 +76,10 @@ class MessageType {
     /** Encodes a plain object (the inverse of decodeObject). */
     encodeObject(obj) {
         return (0, encode_1.encode)((0, tree_1.fromObject)(this.def, obj));
+    }
+    /** Encodes a plain object with no intermediate tree (same bytes). */
+    encodeObjectDirect(obj) {
+        return (0, encode_1.encodeObjectDirect)(this.def, obj);
     }
     toString() {
         return this.name();

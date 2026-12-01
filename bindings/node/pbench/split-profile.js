@@ -50,6 +50,7 @@ for (const { label, repeats, bytes } of TIERS) {
     // Tree-encode and full marshal for cross-check (prebuilt tree, no fill/build).
     const encTree = best(count, () => type.encode(tree));
     const full = best(count, () => coreArm.marshal(nativeObject(repeats)));
+    const direct = best(count, () => type.encodeObjectDirect(nativeObject(repeats)));
     const decTree = best(count, () => type.decode(wire));
     const msg = type.decode(wire);
     const mat = best(count, () => toObject(type.decode(wire)));
@@ -59,7 +60,7 @@ for (const { label, repeats, bytes } of TIERS) {
     console.log(`  fill      ${fmt(fill)}   (ns/op, MB/s)`);
     console.log(`  build     ${fmt(build)}`);
     console.log(`  enc-tree  ${fmt(encTree)}`);
-    console.log(`  enc-total ${fmt(enc)}   sum(fill+build+enctree)=${(fill + build + encTree).toFixed(0)} full-marshal=${full.toFixed(0)}`);
+    console.log(`  enc-total ${fmt(enc)}   sum(fill+build+enctree)=${(fill + build + encTree).toFixed(0)} full-marshal=${full.toFixed(0)} direct=${direct.toFixed(0)}`);
     console.log(`  dec-tree  ${fmt(decTree)}`);
     console.log(`  material  ${fmt(mat)}`);
     console.log(`  dec-total ${(decTree + mat).toFixed(0).padStart(10)}   full-unmarshal=${fullDec.toFixed(0)}`);

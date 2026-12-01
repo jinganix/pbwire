@@ -8,9 +8,9 @@
  * The TS twin of bindings/java/runtime/GenericCodec.encodeInto.
  */
 
-import type { Field } from './descriptor';
+import type { Field, MsgDef } from './descriptor';
 import { IMPLICIT, K, REQUIRED, isPackable } from './descriptor';
-import { Msg, Raw, checkPresentRequired } from './tree';
+import { Msg, Raw, checkPresentRequired, fromJs, fromObject } from './tree';
 import {
     CoreError,
     MAX_DEPTH,
@@ -39,6 +39,188 @@ import {
 
 /* One workspace buffer: an encode pays no allocation but the result copy. */
 const WORKSPACE = new W();
+
+export function encodeObjectDirect(def: MsgDef, obj: object): Uint8Array {
+    if (obj === null || typeof obj !== 'object') {
+        throw new CoreError(def.fullName + ': needs an object');
+    }
+    const w = WORKSPACE;
+    w.pos = 0;
+    encodeDirect(def, obj as Record<string, unknown>, w, 0);
+    return w.b.slice(0, w.pos);
+}
+
+/**
+ * Fused build+encode: the `fromObject` conversion and the `encodeInto` field
+ * walk in one pass over the plain object, with no `Msg` tree. Conversion and
+ * error wrapping match the tree path field for field (nested conversion
+ * errors wrap once per level, structural errors propagate raw), so the bytes
+ * — and the failures — are identical.
+ */
+function encodeDirect(
+    def: MsgDef,
+    src: Record<string, unknown>,
+    w: W,
+    depth: number,
+): void {
+    if (depth > MAX_DEPTH) {
+        throw new CoreError('nesting exceeds ' + MAX_DEPTH, 4);
+    }
+    const noRequired = !def.hasRequired; // proto3: skip the check
+    const fields = def.fields;
+    // Oneof collapse happens at build time on the tree path (setSlot keeps
+    // the last member in descriptor order); a direct pass cannot unwrite, so
+    // each oneof's winner is found first. Only messages with oneofs pay.
+    let winner: Int32Array | null = null;
+    if (def.oneofCount > 0) {
+        winner = new Int32Array(def.oneofCount);
+        for (let s = 0; s < fields.length; s++) {
+            const f = fields[s];
+            if (f.oneof >= 0) {
+                const v = src[f.name];
+                if (v !== undefined && v !== null) {
+                    winner[f.oneof] = s + 1;
+                }
+            }
+        }
+    }
+    for (let s = 0; s < fields.length; s++) {
+        const f = fields[s];
+        const v = src[f.name];
+        if (v === undefined || v === null) {
+            if (!noRequired && f.presence === REQUIRED) {
+                throw new CoreError('missing required field ' + def.fullName + '.' + f.name, 6);
+            }
+            continue;
+        }
+        if (winner !== null && f.oneof >= 0 && winner[f.oneof] !== s + 1) {
+            continue;
+        }
+        if (f.repeated) {
+            if (!Array.isArray(v)) {
+                throw new CoreError(def.fullName + '.' + f.name + ': needs an array');
+            }
+            writeDirectRep(w, def, f, v, depth);
+            continue;
+        }
+        if (f.kind === K.MESSAGE || f.kind === K.GROUP) {
+            writeDirectMessage(w, def, f, v, depth);
+            continue;
+        }
+        let c: unknown;
+        try {
+            c = fromJs(f, v);
+        } catch (e) {
+            throw wrapFieldError(def, f, e);
+        }
+        if (isPackable(f.kind)) {
+            // Only implicit defaults skip here; explicit defaults emit.
+            if (isZero(c) && f.presence === IMPLICIT) {
+                continue;
+            }
+            writeSingularNum(w, f, c);
+            continue;
+        }
+        // Implicit empty strings and bytes stay silent, everything else emits.
+        if (f.presence === IMPLICIT) {
+            if (typeof c === 'string' && c.length === 0) {
+                continue;
+            }
+            if (c instanceof Uint8Array && c.length === 0) {
+                continue;
+            }
+        }
+        if (f.kind === K.STRING) {
+            writeStringElement(w, f.tag, c as string);
+        } else {
+            wBytes(w, f.tag, c as Uint8Array);
+        }
+    }
+}
+
+/** Structural encode errors (depth, required) propagate raw, like `encodeInto`;
+ * conversion errors wrap once per level, like `fromObject`. */
+function wrapFieldError(def: MsgDef, f: Field, e: unknown): CoreError {
+    if (e instanceof CoreError && (e.status === 4 || e.status === 6)) {
+        throw e;
+    }
+    const why = e instanceof Error ? e.message : String(e);
+    return new CoreError(def.fullName + '.' + f.name + ': ' + why);
+}
+
+/** One repeated field straight from plain values: convert, then the shared
+ * packed/unpacked writers. Packed runs convert once into a flat temp array
+ * (primitives only, no `Msg`), never per element twice. */
+function writeDirectRep(w: W, def: MsgDef, f: Field, v: unknown[], depth: number): void {
+    if (v.length === 0) {
+        return;
+    }
+    if (f.kind === K.MESSAGE) {
+        for (let i = 0; i < v.length; i++) {
+            const item = v[i];
+            if (item instanceof Msg) {
+                writeMessageElement(w, f.tag, item, depth);
+                continue;
+            }
+            try {
+                framed(w, f.tag, () =>
+                    encodeDirect(f.msgType as MsgDef, item as Record<string, unknown>, w, depth + 1),
+                );
+            } catch (e) {
+                throw wrapFieldError(def, f, e);
+            }
+        }
+        return;
+    }
+    let arr: unknown[];
+    try {
+        arr = new Array(v.length);
+        for (let i = 0; i < v.length; i++) {
+            arr[i] = fromJs(f, v[i]);
+        }
+    } catch (e) {
+        throw wrapFieldError(def, f, e);
+    }
+    if (isPackable(f.kind)) {
+        encodeRepNum(w, f, arr);
+        return;
+    }
+    repUnpacked(w, f, arr, depth);
+}
+
+/** One singular message/group straight from a plain value (or a `Msg`). */
+function writeDirectMessage(w: W, def: MsgDef, f: Field, v: unknown, depth: number): void {
+    if (v instanceof Msg) {
+        if (f.kind === K.GROUP) {
+            wTag(w, f.tag);
+            encodeInto(v, w, depth + 1);
+            wTag(w, f.tagEnd as Uint8Array);
+            return;
+        }
+        writeMessageElement(w, f.tag, v, depth);
+        return;
+    }
+    if (f.kind === K.GROUP) {
+        // Groups are rare: build the tree and use the shared path.
+        let m: Msg;
+        try {
+            m = fromObject(f.msgType as MsgDef, v as object);
+        } catch (e) {
+            throw wrapFieldError(def, f, e);
+        }
+        wTag(w, f.tag);
+        encodeInto(m, w, depth + 1);
+        wTag(w, f.tagEnd as Uint8Array);
+        return;
+    }
+    try {
+        framed(w, f.tag, () =>
+            encodeDirect(f.msgType as MsgDef, v as Record<string, unknown>, w, depth + 1),
+        );
+    } catch (e) {
+        throw wrapFieldError(def, f, e);
+    }
+}
 
 export interface VarintWriter {
     size(v: unknown): number;
@@ -226,9 +408,7 @@ function writeStringElement(w: W, tag: Uint8Array, s: string): void {
     utf8Write(w, s);
 }
 
-function writeMessageElement(w: W, tag: Uint8Array, v: unknown, depth: number): void {
-    // Inlined tag + length placeholder + patch: a repeated message
-    // field is the hottest nesting shape.
+function framed(w: W, tag: Uint8Array, body: () => void): void {
     ensure(w, tag.length + 1);
     let p = w.pos;
     const b = w.b;
@@ -238,8 +418,14 @@ function writeMessageElement(w: W, tag: Uint8Array, v: unknown, depth: number): 
     const lp = p;
     b[p++] = 0;
     w.pos = p;
-    encodeInto(v as Msg, w, depth + 1);
+    body();
     patchLen(w, lp);
+}
+
+function writeMessageElement(w: W, tag: Uint8Array, v: unknown, depth: number): void {
+    // Inlined tag + length placeholder + patch: a repeated message
+    // field is the hottest nesting shape.
+    framed(w, tag, () => encodeInto(v as Msg, w, depth + 1));
 }
 
 function writeValue(w: W, f: Field, v: unknown, depth: number): void {

@@ -21,6 +21,7 @@ exports.rawPayload = rawPayload;
 exports.materialize = materialize;
 exports.toJs = toJs;
 exports.toObject = toObject;
+exports.fromJs = fromJs;
 exports.fromObject = fromObject;
 exports.checkPresentRequired = checkPresentRequired;
 const descriptor_1 = require("./descriptor");
