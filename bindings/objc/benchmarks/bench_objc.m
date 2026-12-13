@@ -9,11 +9,12 @@
  * produce identical bytes before anything is timed.
  *
  * Arms (bindings/README.md#pbench-three-arms-one-contract):
+ *   gen   the generated `PBWGen_Scalars3` model, full task -- the published
+ *               headline; typed properties over the same PBWMessage schema.
  *   tree  the `PBWMessage` facade, full task -- fresh per-field build per
  *               iteration, then encode; decode reads the reference bytes
  *               per iteration (an eager tree, so no separate read-back).
- *   proxy the held handle -- re-encode a prebuilt tree. Published, never
- *               the headline.
+ *   proxy the held handle -- re-encode a prebuilt tree. Reference only.
  * (The direct struct path is the same C code, measured by `make bench-c`.)
  *
  *   ./bench.sh          generate, build, run
@@ -23,6 +24,8 @@
 
 #import "PBWMessage.h"
 #import "PBWSchema.h"
+#import "gen/matrix3.h"
+#import "gen/matrix3_schema.h"
 
 #import "Matrix3.pbobjc.h"
 
@@ -91,6 +94,54 @@ fill_official(int pad)
     m.optI32 = -7; /* the setter marks the proto3 optional present */
     m.optStr = @"opt";
     return m;
+}
+
+static PBWGen_Scalars3 *
+fill_pbw_gen(int pad)
+{
+    PBWGen_Scalars3 *m = [PBWGen_Scalars3 message];
+    PBWGen_Inner3 *inner = [PBWGen_Inner3 message];
+
+    m.i32 = INT32_MIN;
+    m.i64 = INT64_MAX;
+    m.u32 = UINT32_MAX;
+    m.u64 = UINT64_MAX;
+    m.s32 = INT32_MIN;
+    m.s64 = INT64_MIN;
+    m.fx32 = 0xdeadbeefu;
+    m.fx64 = UINT64_C(72623859790382856);
+    m.sfx32 = INT32_MIN;
+    m.sfx64 = INT64_MIN;
+    m.f32 = INFINITY;
+    m.f64 = -123456.789;
+    m.flag = YES;
+    m.str = padded(pad);
+    m.color = PBWGen_Color3_COLOR3_GREEN;
+    inner.name = @"kid";
+    inner.value = 42;
+    m.inner = inner;
+    m.optI32 = -7; /* the setter marks presence, like the runtime */
+    m.optStr = @"opt";
+    return m;
+}
+
+/* The typed read-back: every field `fill_pbw_gen` populated must come back out
+ * of the typed parse, so a decode arm that materializes only some fields (or
+ * the wrong ones) cannot pass the gate. */
+static BOOL
+gen_fields_match(PBWGen_Scalars3 *m, int pad)
+{
+    return m != nil && m.i32 == INT32_MIN && m.i64 == INT64_MAX &&
+           m.u32 == UINT32_MAX && m.u64 == UINT64_MAX && m.s32 == INT32_MIN &&
+           m.s64 == INT64_MIN && m.fx32 == 0xdeadbeefu &&
+           m.fx64 == UINT64_C(72623859790382856) && m.sfx32 == INT32_MIN &&
+           m.sfx64 == INT64_MIN && m.f32 == INFINITY &&
+           m.f64 == -123456.789 && m.flag &&
+           [m.str isEqual:padded(pad)] &&
+           m.color == PBWGen_Color3_COLOR3_GREEN && m.hasInner &&
+           [m.inner.name isEqual:@"kid"] && m.inner.value == 42 &&
+           m.hasOptI32 && m.optI32 == -7 && m.hasOptStr &&
+           [m.optStr isEqual:@"opt"];
 }
 
 static PBWMessage *
@@ -227,6 +278,22 @@ main(int argc, char **argv)
                     continue;
                 }
             }
+            /* Generated-model gate: fresh typed build, exact bytes, and a
+             * field-by-field read-back of the typed parse before timing. */
+            {
+                NSError *genError = nil;
+                NSData *genBytes = [fill_pbw_gen(c->pad) data];
+                PBWGen_Scalars3 *genBack = genBytes == nil ? nil : [PBWGen_Scalars3 parseFromData:genBytes error:&genError];
+                BOOL genOk = genBytes != nil &&
+                             [genBytes isEqualToData:reference] &&
+                             gen_fields_match(genBack, c->pad);
+                if (!genOk) {
+                    printf("FAIL %s: pbwire-objc-gen bytes or fields differ\n",
+                           c->label);
+                    failures++;
+                    continue;
+                }
+            }
             /* Decode must round-trip byte-exactly and expose the same values. */
             {
                 NSError *gateError = nil;
@@ -287,6 +354,14 @@ main(int argc, char **argv)
 
                   (void)[Scalars3 parseFromData:reference error:&ignored];
                 });
+                double gen_encode_ns = measure(c->iterations, ^{
+                  (void)[fill_pbw_gen(c->pad) data];
+                });
+                double gen_decode_ns = measure(c->iterations, ^{
+                  NSError *ignored = nil;
+
+                  (void)[PBWGen_Scalars3 parseFromData:reference error:&ignored];
+                });
 
                 printf("%s: %zu bytes, %d iterations (str padded x%d)\n", c->label,
                        (size_t)reference.length, count, c->pad);
@@ -295,6 +370,8 @@ main(int argc, char **argv)
                 row("protobuf-objc", "encode", reference.length, official_encode_ns);
                 row("pbwire-objc", "decode", reference.length, decode_ns);
                 row("protobuf-objc", "decode", reference.length, official_decode_ns);
+                row("pbwire-objc-gen", "encode", reference.length, gen_encode_ns);
+                row("pbwire-objc-gen", "decode", reference.length, gen_decode_ns);
                 row("pbwire-objc-proxy", "encode", reference.length,
                     proxy_encode_ns);
                 printf("\n");

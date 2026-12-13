@@ -290,17 +290,13 @@
     (gen/set-structtest-scalars3-flag! m true)
     (gen/set-structtest-scalars3-str! m "hello")
     (gen/set-structtest-scalars3-color! m 2)
-    (gen/set-structtest-scalars3-inner! m (fn [kid] (doto kid
-                                                     (gen/set-structtest-inner3-name! "kid")
-                                                     (gen/set-structtest-inner3-value! 42))))
+    (gen/set-structtest-scalars3-inner-of! m "kid" 42)
     (gen/set-structtest-scalars3-opt_i32! m -7)
     (gen/set-structtest-scalars3-opt_str! m "opt")
     (dotimes [i n]
       (gen/add-structtest-scalars3-nums! m (unchecked-int (- i 3)))
       (gen/add-structtest-scalars3-tags! m "tag")
-      (gen/add-structtest-scalars3-inners! m (fn [g] (doto g
-                                                        (gen/set-structtest-inner3-name! "grandkid")
-                                                        (gen/set-structtest-inner3-value! (unchecked-int (inc i))))))
+      (gen/add-structtest-scalars3-inners-of! m "grandkid" (unchecked-int (inc i)))
       (gen/add-structtest-scalars3-flags! m (even? i)))
     m))
 

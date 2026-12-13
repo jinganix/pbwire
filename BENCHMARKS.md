@@ -67,7 +67,10 @@ bindings (Go, Java, Kotlin, Node, Objective-C, Rust, C#, Lua, Scala, F#, Clojure
 Julia) were re-pasted from same-machine `results/bench-<lang>-20261126*.json` records —
 Task 0 records for every binding except Rust, which carries its `ba13e86` re-gate record
 (`results/bench-rust-20261126T050458Z.json`, the only binding whose shipped code changed);
-all other rows keep their 2026-11-24 values. Machine and toolchain pins, and the full refresh history, live in
+Objective-C and Clojure were superseded from same-machine 2026-12-05 records
+(`results/bench-objc-20261205T140400Z.json`, `results/bench-clojure-20261205T135105Z.json`)
+when their headlines moved to the generated arms; the rows not named above keep
+their 2026-11-24 values. Machine and toolchain pins, and the full refresh history, live in
 [the attempts ledger](docs/perf-attempts.md#test-environment-history-from-benchmarksmd).
 
 ## Bindings vs their baselines
@@ -94,8 +97,7 @@ payload, the boundary cost and the baseline all differ.
 | Node | `make node-bench` (`bindings/node/benchmarks`) | 74913 B | 57.6 (0.19x ❌ vs protobufjs) `shim` | 59.5 (0.14x ❌ vs protobufjs) `shim` | [protobufjs](https://www.npmjs.com/package/protobufjs) from the same `matrix3.proto` |
 | Dart | `make dart-bench` (`bindings/dart/benchmarks`) | 74913 B | 151.6 (1.82x ✅) `shim` | 764.4 (4.84x ✅) `shim` | the `protobuf` Dart package + generated code |
 | Ruby | `make ruby-bench` (`bindings/ruby/benchmarks`) | 74913 B | 100.6 (5.03x ✅) `shim` | 184.6 (6.11x ✅) `shim` | the `google-protobuf` gem (C extension) |
-
-| Objective-C | `make objc-bench` (`bindings/objc/benchmarks`) | 74913 B | 217.4 (1.00x ✅ — parity) `tree` (fresh build per iteration) | 33105.9 (1.19x ✅) | the `protobuf` ObjC runtime + generated code from the same `matrix3.proto` |
+| Objective-C | `make objc-bench` (`bindings/objc/benchmarks`) | 74913 B | 222.9 (0.98x ❌) `gen` (fresh typed build) | 9608.4 (0.33x ❌) `gen` | the `protobuf` ObjC runtime + generated code from the same `matrix3.proto` |
 | PHP | `make php-bench` (`bindings/php/benchmarks`) | 74913 B | 158.9 (2.94x ✅) `shim`; `shim-ffi` 5.2 | 233.0 (2.81x ✅) `shim`; `shim-ffi` 4.5 | the official PHP runtime (`protobuf/php/src`): C extension (fastest) + pure-PHP |
 | Rust | `make rust-bench` (`bindings/rust/benchmarks`) | 74913 B | 1152.3 (2.10x ✅ vs prost) `shim` | 742.6 (1.85x ✅) `shim` | prost generated code from the same `matrix3.proto` |
 | C# | `make csharp-bench` (`bindings/csharp/benchmarks`) | 74913 B | 506.6 (1.39x ✅) `shim` | 484.5 (0.94x ❌) `shim` | Google.Protobuf C# generated code from the same `matrix3.proto` |
@@ -106,7 +108,7 @@ payload, the boundary cost and the baseline all differ.
 | Elixir | `make elixir-bench` (`bindings/elixir/benchmarks`) | 74913 B | 154.6 (2.98x ✅) | 113.0 (1.91x ✅) | `elixir-protobuf` 0.17.1 structs from the same `matrix3.proto` |
 | Zig | `make zig-bench` (`bindings/zig/benchmarks`, `-Doptimize=ReleaseFast`) | 74913 B | 1085.0 (1.84x ✅) `shim` | 774.7 (1.47x ✅) `shim` | Arwalk/zig-protobuf 7.0.0 generated code from the same `matrix3.proto` |
 | F# | `make fsharp-bench` (`bindings/fsharp/benchmarks`) | 74913 B | 474.0 (1.85x ✅) `shim` | 454.5 (1.21x ✅) `shim` | Google.Protobuf C# generated code from the same `matrix3.proto` |
-| Clojure | `make clojure-bench` (`bindings/clojure/benchmarks`) | 74913 B | 119.8 (0.25x ❌) `core` (fresh build per iteration) | 285.3 (0.62x ❌) `core` | `protobuf-java` generated code from the same `matrix3.proto` |
+| Clojure | `make clojure-bench` (`bindings/clojure/benchmarks`) | 74913 B | 266.6 (0.63x ❌) `builder` (fresh generated-model build) | 269.0 (0.71x ❌) `builder` | `protobuf-java` generated code from the same `matrix3.proto` |
 | Julia | `make julia-bench` (`bindings/julia/benchmarks`) | 74913 B | 250.4 (21.40x ✅ — baseline collapse) `shim` | 749.2 (1.09x ✅) `shim` | JuliaIO/ProtoBuf.jl 1.3.0 generated code from the same `matrix3.proto` |
 | R | `make r-bench` (`bindings/r/benchmarks`) | 74913 B | 48.2 (19.28x ✅) `shim` | 159.6 (57.00x ✅) `shim` | RProtoBuf 0.4.28 on the same `matrix3.proto` |
 
@@ -311,7 +313,8 @@ Full table and method: [binding README](bindings/ruby/README.md#benchmarks).
 
 ![Objective-C vs the protobuf ObjC runtime — MB/s by tier](docs/charts/bench-objective-c-vs-the-protobuf-objc-runtime.svg)
 
-xlarge: encode 217.4 (1.00x ✅) / decode 33105.9 (1.19x ✅).
+xlarge: encode 222.9 (0.98x ❌) / decode 9608.4 (0.33x ❌) `gen`.
+The ARC `tree` reference in the same run reads 214.9 encode / 30448.8 decode.
 Full table and method: [binding README](bindings/objc/README.md#benchmarks).
 
 #### Kotlin vs `protoc --kotlin_out` over `protobuf-java`
@@ -402,10 +405,11 @@ Full table and method: [binding README](bindings/fsharp/README.md#benchmarks).
 
 ![Clojure (Java runtime + interop) vs protobuf-java — MB/s by tier](docs/charts/bench-clojure-java-runtime-interop-vs-protobuf-java.svg)
 
-xlarge: encode 119.8 (0.25x ❌) / decode 285.3 (0.62x ❌).
-builder (zero-map shape, same harness, formal run
-`results/bench-clojure-20261130T142029Z.json`): xlarge encode 290.9 (0.61x) /
-decode 275.4 (0.62x); best encode 0.64x (large), best decode 0.91x (small).
+xlarge: encode 266.6 (0.63x ❌) / decode 269.0 (0.71x ❌) `builder`.
+The mutable `core` reference in the same run reads 109.1 encode / 236.8 decode.
+Zero-map builder shape, formal run
+`results/bench-clojure-20261205T135105Z.json`: best encode 0.82x (large),
+best decode 1.04x (small).
 Full table and method: [binding README](bindings/clojure/README.md#benchmarks).
 
 ### Julia (`dlopen` + `ccall`) vs ProtoBuf.jl
@@ -530,10 +534,11 @@ Swift, Scala, Elixir, Zig, F#, Clojure, Julia and R tables are
 `make elixir-bench` / `make zig-bench` / `make fsharp-bench` /
 `make clojure-bench` / `make julia-bench` / `make r-bench`
 output reformatted the same way, pasting only the shipped-headline rows
-(`shim`, `shim-ffi` on PHP, `-par` rows on Go, `dec+ctx` rows on Julia, and
-the generated-model `core` on the JVM bindings and Clojure; the single native
-arm on Objective-C, Erlang and Elixir; the thin-model `pbwire`/`pbwire c`
-rows on the core, `tree` on C++ and Embedded).
+(`shim`, `shim-ffi` on PHP, the serial thin model on Go, `shim` on Julia, and
+the generated-model `core` on the JVM bindings, `builder` on Clojure and
+`gen` on Objective-C; the single native arm on Erlang and Elixir; the
+thin-model `pbwire`/`pbwire c` rows on the core, the C struct numbers on C++,
+and `tree` on Embedded).
 Pbench-only arms (the per-field `tree` task, the prebuilt `proxy` task, pure
 host-language `core` ports, Go's per-field `dync` tree, the vendored `cshim`
 candidate, the one-crossing JNI ceiling) are compared

@@ -27,19 +27,20 @@
   [] (pb/new-message xdep-depmsg-type))
 
 (defn set-xdep-depmsg-name!
-  [^Message m ^String v] (if (nil? v) (.clear m (int 1)) (.set m (int 1) v)) m)
+  [^Message m* ^String v] (if (nil? v) (.clear m* (int 1)) (.set m* (int 1) v)) m*)
 
 (defn set-xdep-depmsg-value!
-  [^Message m v] (if (nil? v) (.clear m (int 2)) (.set m (int 2) (long v))) m)
+  [^Message m* v] (if (nil? v) (.clear m* (int 2)) (.set m* (int 2) (long v))) m*)
 
 (defn fill-xdep-depmsg!
-  "Fills a mutable xdep.DepMsg from a map, schema order; nil clears."
-  [^Message m {:keys [name value ]}]
-  (set-xdep-depmsg-name! m name)
-  (set-xdep-depmsg-value! m value)
-  m)
+  "Fills a mutable xdep.DepMsg from a map, or positionally in schema order; nil clears."
+  ([^Message m* {:keys [name value]}] (fill-xdep-depmsg! m* name value))
+  ([^Message m* name value]
+   (set-xdep-depmsg-name! m* name)
+   (set-xdep-depmsg-value! m* value)
+   m*))
 
 (defn encode-xdep-depmsg!
   "Encodes a filled mutable xdep.DepMsg and closes it."
-  [^Message m] (try (pb/encode-message m) (finally (pb/close! m))))
+  [^Message m*] (try (pb/encode-message m*) (finally (pb/close! m*))))
 

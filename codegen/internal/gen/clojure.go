@@ -120,12 +120,54 @@ func writeClojureMessage(b *strings.Builder, f *model.File, m model.Message, opt
 // clojureChildPre resolves a message-typed field to the generated prefix
 // of the message it points at, so nested fills call the right fns.
 func clojureChildPre(f *model.File, full string) string {
-	for _, m := range f.Messages {
-		if m.Full == full {
-			return clojureName(className(f, m.Name))
-		}
+	if cm := clojureChildMessage(f, full); cm != nil {
+		return clojureName(className(f, cm.Name))
 	}
 	return ""
+}
+
+// clojureChildMessage resolves a message-typed field to the in-file
+// definition it points at, or nil for cross-file targets.
+func clojureChildMessage(f *model.File, full string) *model.Message {
+	for i, m := range f.Messages {
+		if m.Full == full {
+			return &f.Messages[i]
+		}
+	}
+	return nil
+}
+
+// clojurePositionalParams lists a message's fill params in schema order, the
+// same fields as the map arity's keys. ok is false when the count falls
+// outside 2..19: a Clojure fn takes at most 20 params and the message
+// occupies one, and a single field would collide with the map arity's own
+// one-arg shape. Those messages keep the map form only.
+func clojurePositionalParams(m *model.Message) (params string, ok bool) {
+	var sb strings.Builder
+	n := 0
+	for _, field := range m.Fields {
+		if field.Skip != "" {
+			continue
+		}
+		n++
+		fmt.Fprintf(&sb, "%s ", field.Name)
+	}
+	if n < 2 || n > 19 {
+		return "", false
+	}
+	return strings.TrimRight(sb.String(), " "), true
+}
+
+// clojureChildPositional resolves a message-typed field and returns the
+// positional params its fill-! accepts, so an -of! fn is emitted exactly
+// when the call it makes exists: the target has to live in this file (a
+// cross-file child has no sibling fns here) and pass the gate its own
+// fill-! passed.
+func clojureChildPositional(f *model.File, full string) (params string, ok bool) {
+	if cm := clojureChildMessage(f, full); cm != nil {
+		return clojurePositionalParams(cm)
+	}
+	return "", false
 }
 
 // clojureCoerce maps a scalar kind to the one-arg coercion the Message
@@ -156,6 +198,11 @@ func clojureIsMessage(kind protoreflect.Kind) bool {
 // the message, so calls thread with -> exactly like a Java Builder.
 // Skipped fields get no fns; nil on a singular clears it (absent, like
 // the map API skipping nils), nil on a repeated element is an error.
+//
+// The message param is m*, never m: proto identifiers are [A-Za-z0-9_], so
+// m* cannot be a field name, and the fill arities (and the -of! params)
+// bind field names as locals -- a field named m would otherwise shadow the
+// message and turn the whole form into a silent no-op.
 func writeClojureBuilder(b *strings.Builder, f *model.File, m model.Message, opt Options) {
 	pre := clojureName(className(f, m.Name))
 	typeExpr := pre + "-type"
@@ -173,60 +220,98 @@ func writeClojureBuilder(b *strings.Builder, f *model.File, m model.Message, opt
 		childFill := ""
 		if clojureIsMessage(field.Kind) {
 			if child := clojureChildPre(f, field.Full); child != "" {
-				childFill = fmt.Sprintf("(fill-%s! (.newMessage m %s) v)", child, num)
+				childFill = fmt.Sprintf("(fill-%s! (.newMessage m* %s) v)", child, num)
 			} else {
 				// Cross-file target: no sibling fns in this namespace,
 				// so fill through the dynamic API on the live child view.
-				childFill = fmt.Sprintf("(pb/fill-message! (.newMessage m %s) v)", num)
+				childFill = fmt.Sprintf("(pb/fill-message! (.newMessage m* %s) v)", num)
 			}
 		}
 		if field.Repeated {
 			if clojureIsMessage(field.Kind) {
 				fmt.Fprintf(b, "(defn add-%s-%s!\n", pre, field.Name)
-				fmt.Fprintf(b, "  [^Message m v] (cond (map? v) %s (fn? v) (v (.newMessage m %s)) :else (throw (ex-info %q {:field %q}))) m)\n\n",
+				fmt.Fprintf(b, "  [^Message m* v] (cond (map? v) %s (fn? v) (v (.newMessage m* %s)) :else (throw (ex-info %q {:field %q}))) m*)\n\n",
 					childFill, num, "not a map or child-fn for "+field.Name, field.Name)
+				// Positional bulk for the child: no map, no closure per
+				// element, one interop call per child field inside.
+				if params, ok := clojureChildPositional(f, field.Full); ok {
+					child := clojureChildPre(f, field.Full)
+					fmt.Fprintf(b, "(defn add-%s-%s-of!\n", pre, field.Name)
+					fmt.Fprintf(b, "  [^Message m* %s] (fill-%s! (.newMessage m* %s) %s) m*)\n\n", params, child, num, params)
+				}
 			} else {
 				coerce, hint := clojureCoerce(field.Kind)
 				fmt.Fprintf(b, "(defn add-%s-%s!\n", pre, field.Name)
-				fmt.Fprintf(b, "  [^Message m %sv] (if (nil? v) (throw (ex-info %q {:field %q})) (.set m %s %s)) m)\n\n",
+				fmt.Fprintf(b, "  [^Message m* %sv] (if (nil? v) (throw (ex-info %q {:field %q})) (.set m* %s %s)) m*)\n\n",
 					hint, "nil element for repeated "+field.Name, field.Name, num, coerce)
+				// One var call per field instead of per element; a nil or empty
+				// collection adds nothing, like any other doseq.
+				fmt.Fprintf(b, "(defn add-all-%s-%s!\n", pre, field.Name)
+				fmt.Fprintf(b, "  [^Message m* xs] (doseq [x xs] (add-%s-%s! m* x)) m*)\n\n", pre, field.Name)
 			}
 			continue
 		}
 		if clojureIsMessage(field.Kind) {
 			fmt.Fprintf(b, "(defn set-%s-%s!\n", pre, field.Name)
-			fmt.Fprintf(b, "  [^Message m v] (cond (nil? v) (.clear m %s) (map? v) %s (fn? v) (v (.newMessage m %s)) :else (throw (ex-info %q {:field %q}))) m)\n\n",
+			fmt.Fprintf(b, "  [^Message m* v] (cond (nil? v) (.clear m* %s) (map? v) %s (fn? v) (v (.newMessage m* %s)) :else (throw (ex-info %q {:field %q}))) m*)\n\n",
 				num, childFill, num, "not a map or child-fn for "+field.Name, field.Name)
+			if params, ok := clojureChildPositional(f, field.Full); ok {
+				child := clojureChildPre(f, field.Full)
+				fmt.Fprintf(b, "(defn set-%s-%s-of!\n", pre, field.Name)
+				fmt.Fprintf(b, "  [^Message m* %s] (fill-%s! (.newMessage m* %s) %s) m*)\n\n", params, child, num, params)
+			}
 			continue
 		}
 		coerce, hint := clojureCoerce(field.Kind)
 		fmt.Fprintf(b, "(defn set-%s-%s!\n", pre, field.Name)
-		fmt.Fprintf(b, "  [^Message m %sv] (if (nil? v) (.clear m %s) (.set m %s %s)) m)\n\n", hint, num, num, coerce)
+		fmt.Fprintf(b, "  [^Message m* %sv] (if (nil? v) (.clear m* %s) (.set m* %s %s)) m*)\n\n", hint, num, num, coerce)
 	}
 	fmt.Fprintf(b, "(defn fill-%s!\n", pre)
-	fmt.Fprintf(b, "  \"Fills a mutable %s from a map, schema order; nil clears.\"\n", m.Full)
-	b.WriteString("  [^Message m {:keys [")
+	var pargs strings.Builder
 	for _, field := range m.Fields {
 		if field.Skip != "" {
 			continue
 		}
-		fmt.Fprintf(b, "%s ", field.Name)
+		fmt.Fprintf(&pargs, "%s ", field.Name)
 	}
-	b.WriteString("]}]\n")
-	for _, field := range m.Fields {
-		if field.Skip != "" {
-			continue
+	params := strings.TrimRight(pargs.String(), " ")
+	pos, positional := clojurePositionalParams(&m)
+	if positional {
+		fmt.Fprintf(b, "  \"Fills a mutable %s from a map, or positionally in schema order; nil clears.\"\n", m.Full)
+		// pos is params: same fields, same order, so the map arity just
+		// delegates and the two spellings can never drift apart.
+		fmt.Fprintf(b, "  ([^Message m* {:keys [%s]}] (fill-%s! m* %s))\n", pos, pre, pos)
+		fmt.Fprintf(b, "  ([^Message m* %s]\n", pos)
+		for _, field := range m.Fields {
+			if field.Skip != "" {
+				continue
+			}
+			if field.Repeated {
+				fmt.Fprintf(b, "   (doseq [x %s] (add-%s-%s! m* x))\n", field.Name, pre, field.Name)
+			} else {
+				fmt.Fprintf(b, "   (set-%s-%s! m* %s)\n", pre, field.Name, field.Name)
+			}
 		}
-		if field.Repeated {
-			fmt.Fprintf(b, "  (doseq [x %s] (add-%s-%s! m x))\n", field.Name, pre, field.Name)
-		} else {
-			fmt.Fprintf(b, "  (set-%s-%s! m %s)\n", pre, field.Name, field.Name)
+		b.WriteString("   m*))\n\n")
+	} else {
+		// Too few or too many fields for one arg vector: map-only fill.
+		fmt.Fprintf(b, "  \"Fills a mutable %s from a map, schema order; nil clears.\"\n", m.Full)
+		fmt.Fprintf(b, "  [^Message m* {:keys [%s]}]\n", params)
+		for _, field := range m.Fields {
+			if field.Skip != "" {
+				continue
+			}
+			if field.Repeated {
+				fmt.Fprintf(b, "  (doseq [x %s] (add-%s-%s! m* x))\n", field.Name, pre, field.Name)
+			} else {
+				fmt.Fprintf(b, "  (set-%s-%s! m* %s)\n", pre, field.Name, field.Name)
+			}
 		}
+		b.WriteString("  m*)\n\n")
 	}
-	b.WriteString("  m)\n\n")
 	fmt.Fprintf(b, "(defn encode-%s!\n", pre)
 	fmt.Fprintf(b, "  \"Encodes a filled mutable %s and closes it.\"\n", m.Full)
-	fmt.Fprintf(b, "  [^Message m] (try (pb/encode-message m) (finally (pb/close! m))))\n\n")
+	fmt.Fprintf(b, "  [^Message m*] (try (pb/encode-message m*) (finally (pb/close! m*))))\n\n")
 }
 
 func writeClojureConstructor(b *strings.Builder, f *model.File, m model.Message) {

@@ -179,12 +179,12 @@ reference parse on both sides now.
 The old tree-API encode row (0.39x-0.58x) retired with the fairness contract
 (`docs/perf-fairness.md`): headlines go through the shipped thin model now.
 Generated code still wins a few published cells: the JVM `core` decode (Kotlin 0.77x, Scala 0.32x — all three ride the same pure-Java runtime,
-and Clojure's `core` trails on both ops at 0.25x/0.62x), Node's `shim`
+and Clojure's `core` reference trails at 0.26x/0.63x while its published `builder` headline is 0.63x/0.71x), Node's `shim`
 (0.19x/0.14x of protobufjs), the managed materialization on C# `shim`
-decode at 74 KB (0.94x — inside the band), and the two
-xlarge-encode band cells (Lua 1.03x, ObjC 1.00x — each inside its run-to-run
-band, parked as noise). Everything else in the table is at
-or above the official runtime. `make bench-docker` runs the
+decode at 74 KB (0.94x — inside the band), and Lua's xlarge-encode band cell (1.03x — inside its run-to-run
+band, parked as noise). ObjC's generated `gen` headline is 0.98x/0.33x;
+its ARC `tree` reference is 0.94x/1.06x. The other below-1.0x cells are the
+ones named here and in the table below. `make bench-docker` runs the
 same harnesses in a Linux container and `make bench-compare` pairs the two runs
 row by row, so the numbers above hold off Apple silicon as well
 ([BENCHMARKS.md](BENCHMARKS.md#linux-docker-the-same-harnesses-one-container-away)).
@@ -192,8 +192,8 @@ row by row, so the numbers above hold off Apple silicon as well
 Every host binding passes its native object in one call — the same task as
 filling generated code's struct — and that struct-passing row is the published
 comparison in the table below. The core times the same task through its own
-generated C struct (`bench/gen/msg_struct.h`); the three
-single-arm bindings (Objective-C, Erlang, Elixir) quote their native row.
+generated C struct (`bench/gen/msg_struct.h`); the two single-arm bindings (Erlang, Elixir) quote their native row;
+Objective-C quotes the generated `gen` row.
 Since the 2026-11-24 core
 re-run both sides fill a native struct fresh per iteration, even the core encode row is the
 same new + set + encode calling method as its baseline.
@@ -214,7 +214,7 @@ The one-row summary is here; the detail is there.
 | [Java](bindings/java/) | pure-Java codec, no native code | 1.05x (xlarge) / 1.26x (xlarge) `core` (generated model; encode 288.1 vs 275.6 MB/s, just above parity) | [protobuf-java](https://github.com/protocolbuffers/protobuf/tree/main/java) |
 | [Kotlin](bindings/kotlin/) | Java runtime + DSL | 27.05x (xlarge) / 0.77x (xlarge) `core` | [protobuf-kotlin](https://github.com/protocolbuffers/protobuf/tree/main/java/kotlin) |
 | [Node](bindings/node/) | N-API addon | 0.19x (xlarge) / 0.14x (xlarge) `shim` vs protobufjs | [protobufjs](https://www.npmjs.com/package/protobufjs) |
-| [Objective-C](bindings/objc/) | ARC wrapper | 1.00x (xlarge, parity) / 1.19x (xlarge) `tree` (fresh build per iteration) | [protobuf-objc](https://github.com/protocolbuffers/protobuf/tree/main/objectivec) |
+| [Objective-C](bindings/objc/) | ARC wrapper + generated model | 0.98x (xlarge) / 0.33x (xlarge) `gen` (fresh typed build; ARC `tree` reference 1.06x decode) | [protobuf-objc](https://github.com/protocolbuffers/protobuf/tree/main/objectivec) |
 | [PHP](bindings/php/) | C extension | 2.94x (xlarge) / 2.81x (xlarge) `shim` vs C ext | [protobuf-php](https://github.com/protocolbuffers/protobuf/tree/main/php) |
 | [Dart](bindings/dart/) | `dart:ffi` | 1.82x (xlarge) / 4.84x (xlarge) `shim` | [protobuf-dart](https://pub.dev/packages/protobuf) |
 | [Rust](bindings/rust/) | static link | 2.10x (xlarge) / 1.85x (xlarge) `shim` vs prost | [prost](https://github.com/tokio-rs/prost) |
@@ -227,13 +227,13 @@ The one-row summary is here; the detail is there.
 | [Elixir](bindings/elixir/) | NIF (shared core) | 2.98x (xlarge) / 1.91x (xlarge) | [elixir-protobuf](https://github.com/elixir-protobuf/protobuf) |
 | [Zig](bindings/zig/) | static link | 1.84x (xlarge) / 1.47x (xlarge) `shim` | [zig-protobuf](https://github.com/Arwalk/zig-protobuf) |
 | [F#](bindings/fsharp/) | C# runtime + facade | 1.85x (xlarge) / 1.21x (xlarge) `shim` | [Google.Protobuf](https://www.nuget.org/packages/Google.Protobuf) |
-| [Clojure](bindings/clojure/) | Java runtime + interop | 0.64x (large) / 0.91x (small) `builder` (Builder-mirror zero-map shape; `core` mutable path 0.25x/0.62x at xlarge, 0.05x encode at 136 B) | [protobuf-java](https://github.com/protocolbuffers/protobuf/tree/main/java) |
+| [Clojure](bindings/clojure/) | Java runtime + interop | 0.82x (large) / 1.04x (small) `builder` (Builder-mirror zero-map shape; `core` mutable reference 0.26x/0.63x at xlarge, 0.05x encode at 136 B) | [protobuf-java](https://github.com/protocolbuffers/protobuf/tree/main/java) |
 | [Julia](bindings/julia/) | `dlopen` + `ccall` | 21.40x (xlarge) / 1.09x (xlarge) `shim` | [ProtoBuf.jl](https://github.com/JuliaIO/ProtoBuf.jl) |
 | [R](bindings/r/) | C extension, named lists | 19.28x (xlarge) / 57.00x (xlarge) `shim` | [RProtoBuf](https://github.com/eddelbuettel/rprotobuf) |
 
-¹ C++ has no separate bench; same engine as the C struct codec. Ratios quote the struct-passing (one-call) row at the xlarge tier (Apple M4 Pro, `protoc 36.2`, 2026-11-24 full re-run with the twelve campaign bindings re-pasted from 2026-11-26 records); the core and the three single-arm bindings (Objective-C, Erlang, Elixir) quote their native row; per-tier tables and absolute MB/s are in [BENCHMARKS.md](BENCHMARKS.md).
+¹ C++ has no separate bench; same engine as the C struct codec. Ratios quote the struct-passing (one-call) row at the xlarge tier unless the row names another tier (Apple M4 Pro, `protoc 36.2`, 2026-11-24 full re-run with the twelve campaign bindings re-pasted from 2026-11-26 records and Objective-C/Clojure superseded from 2026-12-05 records); the core and the two single-arm bindings (Erlang, Elixir) quote their native row; Objective-C quotes the generated `gen` row and Clojure its `builder` model; per-tier tables and absolute MB/s are in [BENCHMARKS.md](BENCHMARKS.md).
 
-Header ratios quote the struct-passing row (native object in, one codec call — the same task as filling generated code's struct): what a user of the shipped path pays. The core and the single-arm bindings quote their native row.
+Header ratios quote the struct-passing row (native object in, one codec call — the same task as filling generated code's struct): what a user of the shipped path pays. The core and the two single-arm bindings (Erlang, Elixir) quote their native row; Objective-C quotes `gen` and Clojure its `builder` model.
 
 ## Comparison with generated code, `DynamicMessage` and upb
 
@@ -249,8 +249,8 @@ Pick pbwire when the schema is only known at runtime, when one C core serves
 several host languages, or when libprotobuf must not be in the process. Pick
 generated code only when the schema never changes *and* you accept a codegen
 step: even then the one-call path wins or ties most published encode cells
-— the exceptions are the managed per-call builds (Clojure 0.26x
-on the fresh-build task), Lua's run-to-run tie (0.98x) and Node's `shim`
+— the exceptions are the managed per-call builds (Clojure `builder` 0.63x,
+ObjC `gen` 0.98x), Lua's run-to-run tie (0.98x) and Node's `shim`
 (0.19x) — while the in-process `pbw_ctx` wins every tier of the
 core benchmark and the C struct codec wins every tier of its own.
 

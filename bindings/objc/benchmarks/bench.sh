@@ -41,9 +41,10 @@ protoc -I"$(dirname "$proto")" --objc_out="$gen" \
     -o "$gen/Matrix3.pbobjc.o"
 
 "$cc" -fobjc-arc -O2 -Wall -Wextra \
-    -I"$root/include" -I"$here/.." -I"$gen" -I"$src/objectivec" \
+    -I"$root/include" -I"$here/.." -I"$here/../tests" -I"$gen" -I"$src/objectivec" \
     -o "$gen/bench_objc" \
     "$here/../PBWSchema.m" "$here/../PBWMessage.m" "$here/bench_objc.m" \
+    "$here/../tests/gen/matrix3.m" "$here/../tests/gen/matrix3_schema.m" \
     "$gen/Matrix3.pbobjc.o" "$gen/GPBProtocolBuffers.o" "$root/build/libpbwire.a" \
     -framework Foundation -lpthread
 
