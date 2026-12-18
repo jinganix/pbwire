@@ -50,19 +50,34 @@ pbwe_open_mem(pbwe_box *box, const void *desc, size_t len, void *mem, size_t mem
     pbw_ctx *ctx;
     pbw_status st;
 
-    /* The context is checked before anything is loaded: a block too small for
-     * a context leaves the box closed rather than half-open. A misaligned or
-     * NULL block is a caller error, not a size one, so it says INVALID. */
+    /* Validate the box and the descriptor set before touching mem:
+     * pbw_ctx_new_mem() memsets its header in place, so creating the context
+     * first would silently reset a live box (or corrupt the block behind
+     * another one) when the open is then refused for an already-open box or
+     * a bad descriptor set. A rejected open must change nothing. */
+    if (box == NULL || desc == NULL || len == 0 || box->schema != NULL ||
+        box->ctx != NULL) {
+        return PBW_ERR_INVALID;
+    }
+    /* A misaligned or NULL block is a caller error, not a size one, so it
+     * says INVALID; checked before the load so it costs no allocation. */
     if (mem == NULL || ((uintptr_t)mem & 7u) != 0u) {
         return PBW_ERR_INVALID;
     }
-    ctx = pbw_ctx_new_mem(mem, mem_len);
-    if (ctx == NULL) {
-        return PBW_ERR_NOMEM;
-    }
+    /* Load before touching mem: pbw_ctx_new_mem() memsets its header in
+     * place, so a descriptor set that fails to parse must be rejected before
+     * the block is written (a rejected open changes nothing there). A block
+     * too small for a context then fails with NOMEM and leaves the box
+     * closed, exactly like pbwe_open() with a failed pbw_ctx_new(). */
     st = box_load(box, desc, len, desc_limits);
     if (st != PBW_OK) {
         return st;
+    }
+    ctx = pbw_ctx_new_mem(mem, mem_len);
+    if (ctx == NULL) {
+        pbw_schema_free(box->schema);
+        box->schema = NULL;
+        return PBW_ERR_NOMEM;
     }
     box->ctx = ctx;
     return PBW_OK;

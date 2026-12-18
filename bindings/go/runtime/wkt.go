@@ -142,13 +142,51 @@ func toMillis(m *DMsg, what string, timestamp bool) (int64, error) {
 	if !ok || !sSec.present || !isIntKind(fpSec) {
 		return 0, ErrWire
 	}
-	sec := int64(sSec.u)
+	// Seconds read at the field's own width, like nanos below: an
+	// unsigned 64-bit seconds past MaxInt64 must fail the overflow
+	// check, not wrap through int64 into a small negative.
+	var sec int64
+	switch fpSec.Proto {
+	case descriptorpb.FieldDescriptorProto_TYPE_UINT64,
+		descriptorpb.FieldDescriptorProto_TYPE_FIXED64:
+		if sSec.u > uint64(math.MaxInt64/1000) {
+			return 0, ErrLimit
+		}
+		sec = int64(sSec.u)
+	case descriptorpb.FieldDescriptorProto_TYPE_UINT32,
+		descriptorpb.FieldDescriptorProto_TYPE_FIXED32:
+		sec = int64(uint32(sSec.u))
+	case descriptorpb.FieldDescriptorProto_TYPE_INT64,
+		descriptorpb.FieldDescriptorProto_TYPE_SINT64,
+		descriptorpb.FieldDescriptorProto_TYPE_SFIXED64:
+		sec = int64(sSec.u)
+	default:
+		sec = int64(int32(sSec.u))
+	}
 	var nanos int64
 	if sNano, _, fpNano, ok := slotByNum(m, wktNanosField); ok && sNano.present {
 		if !isIntKind(fpNano) {
 			return 0, ErrWire
 		}
-		nanos = int64(int32(sNano.u))
+		// Read at the field's own width: a 64-bit or unsigned nanos
+		// past the sub-second range must fail the range check below,
+		// not wrap through an int32 cast into it.
+		switch fpNano.Proto {
+		case descriptorpb.FieldDescriptorProto_TYPE_UINT64,
+			descriptorpb.FieldDescriptorProto_TYPE_UINT32,
+			descriptorpb.FieldDescriptorProto_TYPE_FIXED32:
+			if sNano.u > uint64(maxNanos) {
+				return 0, ErrWire
+			}
+			nanos = int64(sNano.u)
+		case descriptorpb.FieldDescriptorProto_TYPE_INT64,
+			descriptorpb.FieldDescriptorProto_TYPE_SINT64,
+			descriptorpb.FieldDescriptorProto_TYPE_FIXED64,
+			descriptorpb.FieldDescriptorProto_TYPE_SFIXED64:
+			nanos = int64(sNano.u)
+		default:
+			nanos = int64(int32(sNano.u))
+		}
 	}
 	if nanos > maxNanos || nanos < -maxNanos || (timestamp && nanos < 0) {
 		return 0, ErrWire
@@ -211,11 +249,64 @@ func fromMillis(typ *DType, ms int64, floorNanos bool, what string) (*DMsg, erro
 	if !ok || fpNano.Repeated || !isIntKind(fpNano) {
 		return nil, fmt.Errorf("codec: %s needs an integer field 2", what)
 	}
+	// The pair must also fit the target field's own width: an int32 or
+	// uint32 seconds field (a hand-built proto2-shaped Timestamp) would
+	// otherwise wrap silently when marked, while the reader's width-aware
+	// toMillis reports the wrapped number.
+	if !millisFits(fpSec, secs) || !millisFits(fpNano, int64(nanos)) {
+		return nil, ErrLimit
+	}
 	sSec.u = uint64(secs)
 	sNano.u = uint64(int64(int32(nanos)))
-	m.mark(iSec, secs)
-	m.mark(iNano, int32(nanos))
+	markMillisInt(m, iSec, fpSec, secs)
+	markMillisInt(m, iNano, fpNano, int64(nanos))
 	return m, nil
+}
+
+// millisFits reports whether v fits the plan's protobuf integer type, so a
+// seconds/nanos value is never stored truncated (or wrapped) into a narrower
+// field. Sixty-four-bit signed fields always fit an int64 value.
+func millisFits(fp *FieldPlan, v int64) bool {
+	switch fp.Proto {
+	case descriptorpb.FieldDescriptorProto_TYPE_INT32,
+		descriptorpb.FieldDescriptorProto_TYPE_SINT32,
+		descriptorpb.FieldDescriptorProto_TYPE_SFIXED32,
+		descriptorpb.FieldDescriptorProto_TYPE_ENUM:
+		return v >= math.MinInt32 && v <= math.MaxInt32
+	case descriptorpb.FieldDescriptorProto_TYPE_UINT32,
+		descriptorpb.FieldDescriptorProto_TYPE_FIXED32:
+		return v >= 0 && uint64(v) <= math.MaxUint32
+	case descriptorpb.FieldDescriptorProto_TYPE_UINT64,
+		descriptorpb.FieldDescriptorProto_TYPE_FIXED64:
+		return v >= 0
+	case descriptorpb.FieldDescriptorProto_TYPE_BOOL:
+		return v == 0 || v == 1
+	default:
+		return true
+	}
+}
+
+// markMillisInt stores the presence pointer with the Go type the field's
+// own kind reads back: mark with a bare int64 on an int32-typed explicit
+// field would leave an *int64 the engine's *int32 assertion panics on.
+func markMillisInt(m *DMsg, i int, fp *FieldPlan, v int64) {
+	switch fp.Proto {
+	case descriptorpb.FieldDescriptorProto_TYPE_INT32,
+		descriptorpb.FieldDescriptorProto_TYPE_SINT32,
+		descriptorpb.FieldDescriptorProto_TYPE_SFIXED32,
+		descriptorpb.FieldDescriptorProto_TYPE_ENUM:
+		m.mark(i, int32(v))
+	case descriptorpb.FieldDescriptorProto_TYPE_UINT32,
+		descriptorpb.FieldDescriptorProto_TYPE_FIXED32:
+		m.mark(i, uint32(v))
+	case descriptorpb.FieldDescriptorProto_TYPE_UINT64,
+		descriptorpb.FieldDescriptorProto_TYPE_FIXED64:
+		m.mark(i, uint64(v))
+	case descriptorpb.FieldDescriptorProto_TYPE_BOOL:
+		m.mark(i, v != 0)
+	default:
+		m.mark(i, v)
+	}
 }
 
 // TimestampFromMillis is milliseconds since the epoch as a Timestamp.

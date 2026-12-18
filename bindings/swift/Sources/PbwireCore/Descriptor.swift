@@ -531,6 +531,11 @@ private func parseField(_ b: [UInt8], _ off: Int, _ len: Int) throws -> PField {
     if f.name == nil || f.type == 0 || f.number == 0 {
         throw CoreError("field without name/type/number")
     }
+    // Protobuf field numbers are 1...2^29-1; anything past that (or encoded
+    // negative, which lands here as a negative Int32) cannot form a tag.
+    if f.number < 0 || f.number > 536_870_911 {
+        throw CoreError("field number out of range: \(f.number)")
+    }
     if f.type < tDouble || f.type > tSint64 {
         throw CoreError("bad field type \(f.type)")
     }
@@ -668,15 +673,22 @@ private func linkField(
         }
         f.oneof = Int(f.oneofIndex)
     }
-    if (f.type == tMessage || f.type == tGroup), let typeName = f.typeName {
-        guard let idx = resolve(typeName, scope, l.messageByName) else {
-            throw CoreError("field \(f.name ?? ""): no such type \(typeName)")
+    // A message/group/enum field without a type name cannot link: leaving
+    // `msgType` nil would make the decoder force-unwrap it on first use, so
+    // reject the set here, like the C loader rejects unresolved types.
+    if f.type == tMessage || f.type == tGroup {
+        guard let typeName = f.typeName,
+            let idx = resolve(typeName, scope, l.messageByName)
+        else {
+            throw CoreError("field \(f.name ?? ""): no such type \(f.typeName ?? "")")
         }
         f.msgType = idx
     }
-    if f.type == tEnum, let typeName = f.typeName {
-        guard let idx = resolve(typeName, scope, l.enumByName) else {
-            throw CoreError("field \(f.name ?? ""): no such enum \(typeName)")
+    if f.type == tEnum {
+        guard let typeName = f.typeName,
+            let idx = resolve(typeName, scope, l.enumByName)
+        else {
+            throw CoreError("field \(f.name ?? ""): no such enum \(f.typeName ?? "")")
         }
         f.enumType = idx
         // Editions may close one field in an open file; that wins over the enum
@@ -847,8 +859,28 @@ private func buildField(_ f: PField, _ oneofs: inout [Int: Int]) throws -> Field
 }
 
 private func finishDef(_ d: MsgDef, _ unsorted: [Field], _ oneofs: [Int: Int],
-                       _ oneofNames: [String])
+                       _ oneofNames: [String]) throws
 {
+    // Duplicate numbers would silently shadow each other in the slot map;
+    // the C loader rejects them, so reject them here too. Duplicate names
+    // are rejected only between two regular fields: an extension may share
+    // a name with a regular field or another extension (the conformance
+    // suite declares both shapes -- two `message_set_extension`
+    // extensions, and a `groupliketype` field beside a same-named
+    // extension), and only the number identifies an extension. (The C
+    // loader's add order rejects regular-after-extension too, but here the
+    // list is re-sorted by number on every attach, so add order is gone;
+    // this rule matches the C loader on every descriptor protoc emits.)
+    var seenNumbers = Set<UInt32>()
+    var seenNames = Set<String>()
+    for f in unsorted {
+        if !seenNumbers.insert(f.number).inserted {
+            throw CoreError("duplicate field number \(f.number) in \(d.fullName)")
+        }
+        if f.fullName == nil && !seenNames.insert(f.name).inserted {
+            throw CoreError("duplicate field name \(f.name) in \(d.fullName)")
+        }
+    }
     // Stable sort by field number: the slots decode into are field-number
     // ordered, like the C core's table. Swift's sort is not stable, so the
     // original index breaks ties explicitly.
@@ -902,7 +934,7 @@ private func buildDef(_ defs: inout [MsgDef], _ messages: [PMessage], _ pos: Int
     d.fullName = messages[pos].fullName
     d.reservedNames = messages[pos].reservedNames
     d.mapEntry = messages[pos].mapEntry
-    finishDef(d, fields, oneofs, names)
+    try finishDef(d, fields, oneofs, names)
     defs[idx] = d
     let nested = messages[pos].nested
     for n in nested { try buildDef(&defs, messages, n, depth + 1) }
@@ -925,7 +957,7 @@ private func attachExtension(_ defs: [MsgDef], _ e: PField, _ byName: [String: I
     var fields = d.fields
     fields.append(s)
     let noOneofs: [Int: Int] = [:]
-    finishDef(d, fields, noOneofs, [])
+    try finishDef(d, fields, noOneofs, [])
     d.oneofByName = oneofByName  // extensions are never in a oneof
     d.oneofCount = count
 }
@@ -939,20 +971,32 @@ private func attachMessageExtensions(_ defs: [MsgDef], _ messages: [PMessage], _
 }
 
 private func finishTransitive(_ defs: [MsgDef]) {
-    while true {
-        var changed = false
-        for idx in defs.indices where !defs[idx].deepRequired {
-            let needs = defs[idx].fields.contains { f in
-                f.presence == .required
-                    || ((f.kind == .message || f.kind == .group)
-                        && (f.msgType.map { defs[$0].deepRequired } ?? false))
-            }
-            if needs {
-                defs[idx].deepRequired = true
-                changed = true
+    // Reverse-edge worklist, linear in messages + fields: seed with the
+    // messages carrying a required field and walk child -> parents. (A
+    // repeated fixpoint scan is quadratic on a long message chain laid out
+    // leaf-first -- tens of thousands of messages fit under the 1 MiB
+    // default cap, so the scan count was attacker-controlled.)
+    var queue: [Int] = []
+    var parents: [[Int]] = [[Int]](repeating: [], count: defs.count)
+    for (idx, d) in defs.enumerated() {
+        if d.hasRequired {
+            d.deepRequired = true
+            queue.append(idx)
+        }
+        for f in d.fields where f.kind == .message || f.kind == .group {
+            if let target = f.msgType, target >= 0, target < defs.count {
+                parents[target].append(idx)
             }
         }
-        if !changed { return }
+    }
+    var head = 0
+    while head < queue.count {
+        let child = queue[head]
+        head += 1
+        for parent in parents[child] where !defs[parent].deepRequired {
+            defs[parent].deepRequired = true
+            queue.append(parent)
+        }
     }
 }
 

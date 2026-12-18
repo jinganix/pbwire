@@ -13,8 +13,8 @@ use std::rc::Rc;
 use super::descriptor::{CoreSchema, Field, Kind, Limits, Presence};
 use super::tree::{Message, Value};
 use super::wire::{
-    fail_status, unzig32, unzig64, utf8_valid, CoreError, Reader, Result, WT_END_GROUP,
-    WT_FIXED32, WT_LEN, WT_START_GROUP,
+    fail_status, tag_bytes, unzig32, unzig64, utf8_valid, CoreError, Reader, Result, WT_END_GROUP,
+    WT_FIXED32, WT_LEN, WT_START_GROUP, WT_VARINT,
 };
 
 /// Decodes a whole message, unknown fields retained.
@@ -146,7 +146,18 @@ pub(crate) fn decode_into(
                 unknown.push(r.b[field_start..r.pos].to_vec());
                 continue;
             }
-            read_known(schema, def_idx, v, oneof_case, r, slot as usize, wt, depth)?;
+            read_known(
+                schema,
+                def_idx,
+                v,
+                oneof_case,
+                r,
+                slot as usize,
+                wt,
+                field_start,
+                depth,
+                unknown,
+            )?;
         }
     }
     r.end = outer_end;
@@ -154,6 +165,15 @@ pub(crate) fn decode_into(
         return fail_status(format!("missing end-group for {group_end}"), 1);
     }
     Ok(())
+}
+
+/// A closed enum's unknown number leaves the field: it is kept as an
+/// unknown field, like the reference parsers.
+fn closed_unknown(schema: &CoreSchema, f: &Field, v: i32) -> bool {
+    f.kind == Kind::Enum
+        && f.enum_closed
+        && f.enum_type
+            .map_or(false, |i| !schema.enums[i].by_number.contains_key(&v))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -165,7 +185,9 @@ fn read_known(
     r: &mut Reader,
     slot: usize,
     wt: u8,
+    field_start: usize,
     depth: u32,
+    unknown: &mut Vec<Vec<u8>>,
 ) -> Result<()> {
     let f = &schema.messages[def].fields[slot];
     let kind = f.kind;
@@ -173,7 +195,7 @@ fn read_known(
         if kind.is_packable() {
             let items = list_mut(v, slot);
             if wt == WT_LEN {
-                read_packed(r, kind, items)?;
+                read_packed(r, schema, f, items, unknown)?;
                 if items.is_empty() {
                     // An empty packed run adds nothing: presence follows
                     // length, so drop the holder again.
@@ -182,6 +204,12 @@ fn read_known(
                 return Ok(());
             }
             let value = read_num_single(r, kind)?;
+            if let Value::I32(x) = &value {
+                if closed_unknown(schema, f, *x) {
+                    unknown.push(r.b[field_start..r.pos].to_vec());
+                    return Ok(());
+                }
+            }
             items.push(value);
             return Ok(());
         }
@@ -212,6 +240,12 @@ fn read_known(
     }
     if kind.is_packable() {
         let value = read_num_single(r, kind)?;
+        if let Value::I32(x) = &value {
+            if closed_unknown(schema, f, *x) {
+                unknown.push(r.b[field_start..r.pos].to_vec());
+                return Ok(());
+            }
+        }
         // Implicit presence is decided on the *field's* zero, not the raw wire
         // bits: an int32/uint32 varint wider than 32 bits truncates and the
         // reference then drops the field as an implicit zero.
@@ -283,14 +317,25 @@ fn is_zero(v: &Value) -> bool {
         Value::I64(x) => *x == 0,
         Value::U64(x) => *x == 0,
         Value::Bool(b) => !*b,
+        // The field's zero by raw bits, like encode and the reference: an
+        // implicit -0.0 (non-zero sign bit) is present, only +0.0 is the
+        // default.
         Value::F32(x) => *x == 0,
         Value::F64(x) => *x == 0,
         _ => false,
     }
 }
 
-/// One packed run of numeric elements into `items`.
-fn read_packed(r: &mut Reader, kind: Kind, items: &mut Vec<Value>) -> Result<()> {
+/// One packed run of numeric elements into `items`; a closed enum's unknown
+/// items become unpacked unknown fields.
+fn read_packed(
+    r: &mut Reader,
+    schema: &CoreSchema,
+    f: &Field,
+    items: &mut Vec<Value>,
+    unknown: &mut Vec<Vec<u8>>,
+) -> Result<()> {
+    let kind = f.kind;
     let length = r.r_len32()?;
     let end = r.pos + length;
     match kind {
@@ -307,6 +352,7 @@ fn read_packed(r: &mut Reader, kind: Kind, items: &mut Vec<Value>) -> Result<()>
                 let v = r.r_fixed32()?;
                 items.push(match kind {
                     Kind::Sfixed32 => Value::I32(v as i32),
+                    Kind::Float => Value::F32(v),
                     _ => Value::U32(v),
                 });
             }
@@ -318,14 +364,30 @@ fn read_packed(r: &mut Reader, kind: Kind, items: &mut Vec<Value>) -> Result<()>
                 let v = r.r_fixed64()?;
                 items.push(match kind {
                     Kind::Sfixed64 => Value::I64(v as i64),
+                    Kind::Double => Value::F64(v),
                     _ => Value::U64(v),
                 });
             }
         }
         _ => {
+            let closed = f.kind == Kind::Enum && f.enum_closed;
+            let utag = tag_bytes(f.number, WT_VARINT);
             while r.pos < end {
+                let start = r.pos;
                 let v = read_packed_var(r, kind)?;
-                items.push(v);
+                match v {
+                    Value::I32(x)
+                        if closed
+                            && f.enum_type.map_or(false, |i| {
+                                !schema.enums[i].by_number.contains_key(&x)
+                            }) =>
+                    {
+                        let mut raw = utag.as_slice().to_vec();
+                        raw.extend_from_slice(&r.b[start..r.pos]);
+                        unknown.push(raw);
+                    }
+                    other => items.push(other),
+                }
             }
         }
     }

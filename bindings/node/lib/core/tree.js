@@ -138,7 +138,13 @@ function toJs(f, v) {
     }
 }
 /** A plain JS object: proto field names, BigInt for 64-bit, nested objects. */
-function toObject(m) {
+function toObject(m, depth = 0) {
+    // A hand-built tree can be cyclic or deeper than any wire payload; the
+    // encoder already refuses past the cap, so refuse here in kind instead
+    // of walking a cycle until the JS stack gives out.
+    if (depth > wire_1.MAX_DEPTH) {
+        throw new wire_1.CoreError('nesting exceeds ' + wire_1.MAX_DEPTH, 4);
+    }
     const def = m.def;
     const out = {};
     for (let s = 0; s < def.fields.length; s++) {
@@ -157,59 +163,118 @@ function toObject(m) {
                 const item = arr[i];
                 list[i] =
                     (f.kind === descriptor_1.K.MESSAGE || f.kind === descriptor_1.K.GROUP) && item instanceof Msg
-                        ? toObject(item)
+                        ? toObject(item, depth + 1)
                         : toJs(f, item);
             }
             out[f.name] = list;
             continue;
         }
         if ((f.kind === descriptor_1.K.MESSAGE || f.kind === descriptor_1.K.GROUP) && v instanceof Msg) {
-            out[f.name] = toObject(v);
+            out[f.name] = toObject(v, depth + 1);
             continue;
         }
         out[f.name] = toJs(f, v);
     }
     return out;
 }
-/** The plain object for one field value (nested messages included). */
-function fromJs(f, v) {
+/** The plain object for one field value (nested messages included). A value
+ * of the wrong JS type (or outside the field's range) is refused, never
+ * reinterpreted: 3.7 must not become 3, 2^31 must not wrap to INT32_MIN,
+ * "false" must not become true, 42 must not become empty bytes. */
+function fromJs(f, v, depth = 0) {
     switch (f.kind) {
         case descriptor_1.K.INT32:
         case descriptor_1.K.SINT32:
         case descriptor_1.K.SFIXED32:
         case descriptor_1.K.ENUM:
-            return typeof v === 'bigint' ? Number(BigInt.asIntN(32, v)) : v;
+            if (typeof v !== 'number' || !Number.isInteger(v) || v < -2147483648 || v > 2147483647) {
+                throw new wire_1.CoreError('needs an int32-range integer');
+            }
+            return v;
         case descriptor_1.K.UINT32:
         case descriptor_1.K.FIXED32:
-            return typeof v === 'bigint' ? Number(BigInt.asUintN(32, v)) : v;
+            if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > 4294967295) {
+                throw new wire_1.CoreError('needs a uint32-range integer');
+            }
+            return v;
         case descriptor_1.K.INT64:
         case descriptor_1.K.SINT64:
-        case descriptor_1.K.SFIXED64:
-            return BigInt.asIntN(64, BigInt(v));
+        case descriptor_1.K.SFIXED64: {
+            const b = exactBigInt(v);
+            if (b < -9223372036854775808n || b > 9223372036854775807n) {
+                throw new wire_1.CoreError('needs an int64-range integer');
+            }
+            return b;
+        }
         case descriptor_1.K.UINT64:
-        case descriptor_1.K.FIXED64:
-            return BigInt.asUintN(64, BigInt(v));
+        case descriptor_1.K.FIXED64: {
+            const b = exactBigInt(v);
+            if (b < 0n || b > 18446744073709551615n) {
+                throw new wire_1.CoreError('needs a uint64-range integer');
+            }
+            return b;
+        }
         case descriptor_1.K.BOOL:
+            if (typeof v !== 'boolean') {
+                throw new wire_1.CoreError('needs a boolean');
+            }
             return v ? 1 : 0;
         case descriptor_1.K.FLOAT:
-            return (0, wire_1.floatBits)(Number(v));
+            if (typeof v !== 'number') {
+                throw new wire_1.CoreError('needs a number');
+            }
+            return (0, wire_1.floatBits)(v);
         case descriptor_1.K.DOUBLE:
-            return (0, wire_1.doubleBits)(Number(v));
+            if (typeof v !== 'number') {
+                throw new wire_1.CoreError('needs a number');
+            }
+            return (0, wire_1.doubleBits)(v);
         case descriptor_1.K.STRING:
-            return typeof v === 'string' ? v : String(v);
+            if (typeof v !== 'string') {
+                throw new wire_1.CoreError('needs a string');
+            }
+            return v;
         case descriptor_1.K.BYTES:
-            return v instanceof Uint8Array ? v : Uint8Array.from(v);
+            if (v instanceof Uint8Array) {
+                return v;
+            }
+            if (Array.isArray(v)) {
+                for (let i = 0; i < v.length; i++) {
+                    const byte = v[i];
+                    if (typeof byte !== 'number' || !Number.isInteger(byte) || byte < 0 || byte > 255) {
+                        throw new wire_1.CoreError('needs bytes (Uint8Array or byte array)');
+                    }
+                }
+                return Uint8Array.from(v);
+            }
+            throw new wire_1.CoreError('needs bytes (Uint8Array or byte array)');
         default: // K.MESSAGE / K.GROUP
-            return v instanceof Msg ? v : fromObject(f.msgType, v);
+            return v instanceof Msg ? v : fromObject(f.msgType, v, depth);
     }
+}
+/** A 64-bit field's exact value: BigInt, an integer-valued number, or a
+ * decimal string. Fractional numbers and non-decimal strings throw from
+ * BigInt itself; other types never reach it (BigInt(true) would be 1n). */
+function exactBigInt(v) {
+    if (typeof v !== 'bigint' && typeof v !== 'number' && typeof v !== 'string') {
+        throw new wire_1.CoreError('needs an exact 64-bit integer');
+    }
+    return BigInt(v);
 }
 /**
  * Builds a tree from a plain object (proto field names, BigInt for 64-bit;
  * absent or undefined keys stay absent, `null` is treated as absent).
  */
-function fromObject(def, obj) {
+function fromObject(def, obj, depth = 0) {
     if (obj === null || typeof obj !== 'object') {
         throw new wire_1.CoreError(def.fullName + ': needs an object');
+    }
+    // The walk recurses once per nested message; an arbitrarily deep plain
+    // object would otherwise exhaust the JS stack (and build a RangeError
+    // wrapped once per level) before the encoder's own cap could refuse it.
+    // Same boundary as the direct path: depth 0 is the top message.
+    if (depth > wire_1.MAX_DEPTH) {
+        throw new wire_1.CoreError('nesting exceeds ' + wire_1.MAX_DEPTH, 4);
     }
     const src = obj;
     const m = new Msg(def);
@@ -226,12 +291,12 @@ function fromObject(def, obj) {
                 }
                 const arr = new Array(v.length);
                 for (let i = 0; i < v.length; i++) {
-                    arr[i] = fromJs(f, v[i]);
+                    arr[i] = fromJs(f, v[i], depth + 1);
                 }
                 m.v[s] = arr;
             }
             else {
-                setSlot(m, s, fromJs(f, v));
+                setSlot(m, s, fromJs(f, v, depth + 1));
             }
         }
         catch (e) {

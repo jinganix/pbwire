@@ -30,6 +30,11 @@ Msg decode(MsgDef def, Uint8List bytes, [Limits? limits]) {
 /// Decodes a message body that already starts at `off` and ends at `off+len`.
 Msg decodeSlice(MsgDef def, Uint8List bytes, int off, int len,
     [Limits? limits]) {
+  /* Public offsets are caller input: a negative len would otherwise
+   * decode as an empty message and a negative off would index wildly. */
+  if (off < 0 || len < 0 || off > bytes.length || len > bytes.length - off) {
+    throw CoreError('slice [$off, $off + $len) outside ${bytes.length} bytes', 1);
+  }
   checkBytes(limits, len, 'message');
   final r = R(bytes, off, off + len);
   r.cap = effectiveDepth(limits);
@@ -120,7 +125,7 @@ void _readKnown(Msg m, R r, Field f, int s, int wt, int fieldStart, int depth) {
     }
     if (isPackable(f.kind)) {
       if (wt == wtLen) {
-        _readPacked(r, f, arr);
+        _readPacked(r, f, arr, m);
         if (arr.isEmpty) {
           // An empty packed run adds nothing: presence follows length, so
           // drop the holder again.
@@ -128,7 +133,12 @@ void _readKnown(Msg m, R r, Field f, int s, int wt, int fieldStart, int depth) {
         }
         return;
       }
-      arr.add(_readNumSingle(r, f.kind));
+      final v = _readNumSingle(r, f.kind);
+      if (_closedUnknown(f, v)) {
+        _addUnknown(m, r.b.sublist(fieldStart, r.pos));
+        return;
+      }
+      arr.add(v);
       return;
     }
     if (f.kind == K.message) {
@@ -155,6 +165,10 @@ void _readKnown(Msg m, R r, Field f, int s, int wt, int fieldStart, int depth) {
   }
   if (isPackable(f.kind)) {
     final v = _readNumSingle(r, f.kind);
+    if (_closedUnknown(f, v)) {
+      _addUnknown(m, r.b.sublist(fieldStart, r.pos));
+      return;
+    }
     // Implicit presence is decided on the *field's* zero, not the raw wire
     // bits: an int32/uint32 varint wider than 32 bits truncates and the
     // reference then drops the field as an implicit zero.
@@ -220,7 +234,17 @@ Msg? _mergeTarget(Msg m, Field f, int s) {
 bool _isZero(Object? v) => v == 0 || v == BigInt.zero;
 
 /// One packed run of numeric elements into `arr`.
-void _readPacked(R r, Field f, List<Object?> arr) {
+bool _closedUnknown(Field f, Object v) =>
+    f.kind == K.enum_ &&
+    f.enumClosed &&
+    f.enumType != null &&
+    !f.enumType!.byNumber.containsKey(v as int);
+
+void _addUnknown(Msg m, Uint8List raw) {
+  (m.unknown ??= <Uint8List>[]).add(raw);
+}
+
+void _readPacked(R r, Field f, List<Object?> arr, Msg m) {
   final len = rLen32(r);
   final end = r.pos + len;
   if (f.kind == K.bool_) {
@@ -244,8 +268,20 @@ void _readPacked(R r, Field f, List<Object?> arr) {
       arr.add(f.kind == K.sfixed64 ? v.toSigned(64) : v);
     }
   } else {
+    final closed = f.kind == K.enum_ && f.enumClosed && f.enumType != null;
+    final utag = closed ? tagBytes(f.number, wtVarint) : null;
     while (r.pos < end) {
-      arr.add(_readPackedVar(r, f.kind));
+      final start = r.pos;
+      final v = _readPackedVar(r, f.kind);
+      if (closed && !f.enumType!.byNumber.containsKey(v as int)) {
+        final item = r.b.sublist(start, r.pos);
+        final raw = Uint8List(utag!.length + item.length)
+          ..setRange(0, utag.length, utag)
+          ..setRange(utag.length, utag.length + item.length, item);
+        _addUnknown(m, raw);
+        continue;
+      }
+      arr.add(v);
     }
   }
   if (r.pos != end) {

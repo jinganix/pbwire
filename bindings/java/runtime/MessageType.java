@@ -149,9 +149,21 @@ public final class MessageType {
 
     /** The field slot with this name; throws when the schema has no such field. */
     int field(String fieldName) {
+        if (fieldName == null) {
+            throw new PbwireException(name() + ": no such field: null");
+        }
         String[] keys = nameKeys;
         if (keys == null) {
-            keys = buildNames();
+            /* Two threads racing the first build published keys/slots/mask
+             * separately and could read one build's keys with another's
+             * mask (wrong slot, or past the shorter slots array). Build
+             * once, under the lock; the volatile fast path is unchanged. */
+            synchronized (this) {
+                keys = nameKeys;
+                if (keys == null) {
+                    keys = buildNames();
+                }
+            }
         }
         int h = fieldName.hashCode();
         h ^= h >>> 16;

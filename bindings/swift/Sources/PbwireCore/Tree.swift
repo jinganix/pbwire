@@ -151,16 +151,49 @@ public final class Message {
         values[slot] = value
     }
 
-    /// Stores a value, converting it to the field's storage form.
+    /// Rejects a value whose shape the field cannot hold: a string/bytes
+    /// field holding a non-bytes value (or a message field holding a
+    /// sub-message of another schema/type) would otherwise encode as a
+    /// silent zero or empty payload. Numeric kinds convert freely, like
+    /// the Rust twin's `check_value`.
+    private func checkValue(_ f: Field, _ value: Value) throws {
+        switch f.kind {
+        case .string, .bytes:
+            if value.asBytes == nil {
+                throw CoreError("field \(f.name) wants bytes")
+            }
+        case .message, .group:
+            guard case .message(let sub) = value, sub.schema === schema, sub.def == f.msgType
+            else {
+                throw CoreError("field \(f.name) wants a message value")
+            }
+        default:
+            break
+        }
+    }
+
+    /// Stores a value, converting it to the field's storage form. On a
+    /// repeated field it appends one element (like the Rust twin's `set`:
+    /// storing a bare scalar there would encode as nothing at all).
     public func set(_ name: String, _ value: Value) throws {
         let slot = try fieldSlot(name)
-        setSlot(slot, coerce(schema.messages[def].fields[slot], value))
+        let f = schema.messages[def].fields[slot]
+        if f.repeated {
+            try push(name, value)
+            return
+        }
+        try checkValue(f, value)
+        setSlot(slot, coerce(f, value))
     }
 
     /// Appends one element of a repeated field.
     public func push(_ name: String, _ value: Value) throws {
         let slot = try fieldSlot(name)
         let f = schema.messages[def].fields[slot]
+        guard f.repeated else {
+            throw CoreError("field \(name) is not repeated; use set")
+        }
+        try checkValue(f, value)
         let value = coerce(f, value)
         if case .list(var items)? = values[slot] {
             items.append(value)
@@ -185,6 +218,9 @@ public final class Message {
         guard let msgType = schema.messages[def].fields[slot].msgType else {
             throw CoreError("\(name) is not a message field")
         }
+        guard !schema.messages[def].fields[slot].repeated else {
+            throw CoreError("field \(name) is repeated; use pushMessage")
+        }
         let sub = Message(schema: schema, def: msgType)
         setSlot(slot, .message(sub))
         return sub
@@ -196,6 +232,9 @@ public final class Message {
         let slot = try fieldSlot(name)
         guard let msgType = schema.messages[def].fields[slot].msgType else {
             throw CoreError("\(name) is not a message field")
+        }
+        guard schema.messages[def].fields[slot].repeated else {
+            throw CoreError("field \(name) is not repeated; use setMessage")
         }
         let sub = Message(schema: schema, def: msgType)
         push(slot, .message(sub))

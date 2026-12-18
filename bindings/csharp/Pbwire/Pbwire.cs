@@ -104,6 +104,7 @@ internal static class Native
     [DllImport(Lib)] internal static extern IntPtr pbw_schema_error(IntPtr schema);
     [DllImport(Lib)] internal static extern void pbw_schema_free(IntPtr schema);
     [DllImport(Lib)] internal static extern IntPtr pbw_schema_find(IntPtr schema, string name);
+    [DllImport(Lib)] internal static extern int pbw_descriptor_is_enum(IntPtr desc);
     [DllImport(Lib)]
     internal static extern int pbw_descriptor_set_load(IntPtr data, nuint len, out IntPtr schema);
     [DllImport(Lib)] internal static extern IntPtr pbw_descriptor_name(IntPtr desc);
@@ -252,6 +253,7 @@ public sealed class Schema : IDisposable
     /// <summary>Loads descriptor-set bytes; use <c>--include_imports</c> so every type resolves.</summary>
     public static unsafe Schema FromBytes(byte[] bytes)
     {
+        ArgumentNullException.ThrowIfNull(bytes);
         fixed (byte* data = bytes)
         {
             var status = Native.pbw_descriptor_set_load((IntPtr)data, (nuint)bytes.Length, out var handle);
@@ -272,9 +274,15 @@ public sealed class Schema : IDisposable
     public MessageType Message(string fullName)
     {
         var desc = Native.pbw_schema_find(Handle, fullName);
-        return desc == IntPtr.Zero
-            ? throw new PbwireException(-1, $"no such message type: {fullName}")
-            : new MessageType(this, desc);
+        if (desc == IntPtr.Zero)
+        {
+            throw new PbwireException(-1, $"no such message type: {fullName}");
+        }
+        if (Native.pbw_descriptor_is_enum(desc) != 0)
+        {
+            throw new PbwireException(-1, $"{fullName} is an enum, not a message");
+        }
+        return new MessageType(this, desc);
     }
 
     /// <summary>How many services the loaded files declare.</summary>
@@ -564,6 +572,7 @@ public sealed class MessageType
     public MessageType? NestedType(Field field)
     {
         EnsureOpen();
+        field.EnsureOpen();
         var desc = Native.pbw_field_message_type(field.Ptr);
         return desc == IntPtr.Zero ? null : new MessageType(_schema, desc);
     }
@@ -582,11 +591,20 @@ public readonly struct Field
 
     internal IntPtr Ptr { get; }
 
+    // default(Field) has no owner: fail with a PbwireException, not a
+    // NullReferenceException from the uninitialized _owner.
+    private MessageType Owner => _owner == null
+        ? throw new PbwireException(-1, "default Field handle")
+        : _owner;
+
+    /// <summary>Refuses a handle whose schema was disposed (its descriptor memory is freed).</summary>
+    internal void EnsureOpen() => Owner.EnsureOpen();
+
     public string Name
     {
         get
         {
-            _owner.EnsureOpen();
+            Owner.EnsureOpen();
             return Native.Text(Native.pbw_field_name(Ptr));
         }
     }
@@ -595,7 +613,7 @@ public readonly struct Field
     {
         get
         {
-            _owner.EnsureOpen();
+            Owner.EnsureOpen();
             return Native.pbw_field_number(Ptr);
         }
     }
@@ -605,7 +623,7 @@ public readonly struct Field
     {
         get
         {
-            _owner.EnsureOpen();
+            Owner.EnsureOpen();
             return Native.pbw_field_type(Ptr);
         }
     }
@@ -615,7 +633,7 @@ public readonly struct Field
     {
         get
         {
-            _owner.EnsureOpen();
+            Owner.EnsureOpen();
             return Native.pbw_field_label(Ptr);
         }
     }
@@ -679,10 +697,7 @@ public sealed class Message : IDisposable
 
     public Message Set(string field, double value) => Store(_type.Field(field), Native.pbw_value_new_double(value));
 
-    public Message Set(string field, string value) =>
-        Store(_type.Field(field),
-              value == null ? throw new ArgumentNullException(nameof(value), "pbwire: string value is null")
-                            : Native.pbw_value_new_string(value));
+    public Message Set(string field, string value) => Set(_type.Field(field), value);
 
     public unsafe Message Set(string field, ReadOnlySpan<byte> value)
     {
@@ -700,7 +715,21 @@ public sealed class Message : IDisposable
     /// <summary>Sets the same field handle again, skipping the name lookup.</summary>
     public Message Set(Field field, long value) => Store(field, Native.pbw_value_new_int(value));
 
-    public Message Set(Field field, string value) => Store(field, Native.pbw_value_new_string(value));
+    public Message Set(Field field, string value) =>
+        Store(field,
+              value == null ? throw new ArgumentNullException(nameof(value), "pbwire: string value is null")
+                            : NewStringValue(value));
+
+    // Strings use the length-delimited constructor: a protobuf string may
+    // contain an embedded NUL, which the C-string constructor would drop.
+    private static unsafe IntPtr NewStringValue(string value)
+    {
+        var bytes = System.Text.Encoding.UTF8.GetBytes(value);
+        fixed (byte* data = bytes)
+        {
+            return Native.pbw_value_new_bytes((IntPtr)data, (nuint)bytes.Length);
+        }
+    }
 
     /// <summary>Nested message for a MESSAGE field, created in place (or returned as it is).</summary>
     public Message SetMessage(string field) => SetMessage(_type.Field(field));
@@ -723,7 +752,21 @@ public sealed class Message : IDisposable
         {
             throw new PbwireException(-1, $"set {field.Name}: out of memory");
         }
-        var status = Native.pbw_message_set_field(Handle, field.Ptr, value);
+        // The field handle may belong to a disposed schema (its descriptor
+        // memory is freed) even when this message is live: check it here,
+        // the one choke point, and free the fresh value on the way out.
+        IntPtr handle;
+        try
+        {
+            handle = Handle;
+            field.EnsureOpen();
+        }
+        catch
+        {
+            Native.pbw_value_free(value);
+            throw;
+        }
+        var status = Native.pbw_message_set_field(handle, field.Ptr, value);
         if (status != 0)
         {
             /* A rejected value stays owned by the caller. */
@@ -737,7 +780,11 @@ public sealed class Message : IDisposable
 
     /* ------------------------------------------------------------ reading */
 
-    private IntPtr Value(Field field) => Native.pbw_message_get_field(Handle, field.Ptr);
+    private IntPtr Value(Field field)
+    {
+        field.EnsureOpen();
+        return Native.pbw_message_get_field(Handle, field.Ptr);
+    }
 
     public bool Has(string field) => Value(_type.Field(field)) != IntPtr.Zero;
 
@@ -775,8 +822,9 @@ public sealed class Message : IDisposable
 
     public string? GetString(string field)
     {
-        var value = Value(_type.Field(field));
-        return value == IntPtr.Zero ? null : Marshal.PtrToStringUTF8(Native.pbw_value_get_string(value));
+        // Length-delimited: a C-string read stops at an embedded NUL.
+        var bytes = GetBytes(field);
+        return bytes == null ? null : System.Text.Encoding.UTF8.GetString(bytes);
     }
 
     public unsafe byte[]? GetBytes(string field)
@@ -900,12 +948,21 @@ public sealed class Message : IDisposable
         Native.Check(Native.pbw_json_print(Handle, out var data, out var len));
         try
         {
-            return System.Text.Encoding.UTF8.GetString((byte*)data, (int)len);
+            return TakeString(data, len);
         }
         finally
         {
             Native.pbw_free(data);
         }
+    }
+
+    private static unsafe string TakeString(IntPtr data, nuint len)
+    {
+        if ((ulong)len > int.MaxValue)
+        {
+            throw new PbwireException(-1, "pbwire: payload exceeds the span limit");
+        }
+        return System.Text.Encoding.UTF8.GetString((byte*)data, (int)len);
     }
 
     /// <summary>Protobuf text format. Unknown fields print as numeric lines when <paramref name="printUnknown"/> is set, like the reference printer.</summary>
@@ -916,7 +973,7 @@ public sealed class Message : IDisposable
         Native.Check(status);
         try
         {
-            return System.Text.Encoding.UTF8.GetString((byte*)data, (int)len);
+            return TakeString(data, len);
         }
         finally
         {
@@ -965,7 +1022,12 @@ public sealed class Message : IDisposable
     /// <summary>Every path of a <c>google.protobuf.FieldMask</c> tree.</summary>
     public string[] FieldMaskPaths()
     {
-        var n = (int)Native.pbw_fieldmask_path_count(Handle);
+        var count = Native.pbw_fieldmask_path_count(Handle);
+        if (count > (nuint)int.MaxValue)
+        {
+            throw new PbwireException(-1, "pbwire: field-mask paths exceed the int limit");
+        }
+        var n = (int)count;
         var paths = new string[n];
         for (var i = 0; i < n; i++)
         {
@@ -1024,7 +1086,12 @@ public sealed class Value
 
     public double AsDouble() => Native.pbw_value_get_double(Ptr);
 
-    public string? AsString() => Marshal.PtrToStringUTF8(Native.pbw_value_get_string(Ptr));
+    public string? AsString()
+    {
+        // Length-delimited, like GetString: embedded NUL bytes survive.
+        var bytes = AsBytes();
+        return bytes == null ? null : System.Text.Encoding.UTF8.GetString(bytes);
+    }
 
     public unsafe byte[]? AsBytes()
     {
@@ -1272,7 +1339,7 @@ public sealed class Layout
             {
                 throw new PbwireException(-1, $"{Name}.{slot.Name}: offset {slot.Offset} outside [0, {Bytes}) or overlapping");
             }
-            if (slot.Size < 0 || slot.Offset + slot.Size > Bytes)
+            if (slot.Size < 0 || (long)slot.Offset + slot.Size > Bytes)
             {
                 throw new PbwireException(-1, $"{Name}.{slot.Name}: {slot.Size} bytes at {slot.Offset} run past {Bytes}");
             }
@@ -1315,9 +1382,13 @@ public static class Run
     /// <summary>Native object in, wire bytes out.</summary>
     public static byte[] Encode(object native, MessageType type)
     {
+        ArgumentNullException.ThrowIfNull(type);
         if (native is not INativeModel model)
         {
-            throw new PbwireException(-1, $"{type.Name}: not a generated model: {native.GetType().Name}");
+            // native may be null: naming its type here used to throw a
+            // NullReferenceException in place of the intended error.
+            var nativeName = native?.GetType().Name ?? "<null>";
+            throw new PbwireException(-1, $"{type.Name}: not a generated model: {nativeName}");
         }
         using var msg = type.NewMessage();
         model.WriteTo(msg);
@@ -1327,6 +1398,7 @@ public static class Run
     /// <summary>Wire bytes in, native object out.</summary>
     public static T Decode<T>(byte[] wire, MessageType type) where T : INativeModel, new()
     {
+        ArgumentNullException.ThrowIfNull(type);
         using var msg = type.Decode(wire);
         var native = new T();
         native.ReadFrom(msg);
@@ -1382,9 +1454,15 @@ public sealed class LayoutType
 {
     public LayoutType(string name, int size, LayoutRow[] rows)
     {
-        Name = name;
+        // The shim memsets and strides images by Size: a negative size is a
+        // huge size_t there, not a rejected call.
+        Name = name ?? throw new ArgumentNullException(nameof(name));
+        if (size < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(size), size, "pbwire: layout image size is negative");
+        }
         Size = size;
-        Rows = rows;
+        Rows = rows ?? throw new ArgumentNullException(nameof(rows));
     }
 
     /// <summary>The fully qualified message this image describes.</summary>
@@ -1402,16 +1480,20 @@ public sealed class LayoutType
 /// table it resolves sub-message rows from, and one compiled reader per
 /// message. Generated code passes its file's instance.
 /// </summary>
-public sealed class LayoutSource
+public sealed class LayoutSource : IDisposable
 {
     private readonly Dictionary<string, LayoutType> _types = new(StringComparer.Ordinal);
     private readonly Dictionary<string, LayoutPlan> _plans = new(StringComparer.Ordinal);
     private readonly Func<byte[]> _descriptors;
     private readonly object _lock = new();
+    private readonly HashSet<string> _compiling = new(StringComparer.Ordinal);
+    private volatile int _generation;
     private IntPtr _schema;
 
     public LayoutSource(string key, Func<byte[]> descriptors, LayoutType[] types)
     {
+        ArgumentNullException.ThrowIfNull(descriptors);
+        ArgumentNullException.ThrowIfNull(types);
         Key = key;
         _descriptors = descriptors;
         foreach (var type in types)
@@ -1438,32 +1520,54 @@ public sealed class LayoutSource
                 _schema = LoadSchema();
             }
 
-            foreach (var row in type.Rows)
+            // A layout graph that references itself (directly: a recursive
+            // message, or through a ring of layouts) recursed forever here
+            // and took the process down with an uncatchable stack overflow.
+            // The native codec cannot express recursive types (its plan
+            // builder caps nesting), so fail loudly instead: the dynamic
+            // Schema/Message API handles recursive types. A long acyclic
+            // chain is capped for the same reason.
+            if (!_compiling.Add(type.Name))
             {
-                if (row.Child is { Length: > 0 } child)
-                {
-                    var childType = Find(child)
-                        ?? throw new PbwireException(-1, $"{type.Name}: sub-message {child} has no layout in {Key}");
-                    Plan(childType); // registers the child's rows and image size
-                }
+                throw new PbwireException(-1, $"{type.Name}: cyclic layout graph in {Key} (recursive types are not expressible in a flat layout; use the dynamic API)");
             }
-            var native = MarshalRows(type);
             try
             {
-                Native.Check(Native.pbw_cs_shim_type_new(_schema, type.Name, native.Rows,
-                    (nuint)type.Rows.Length, (nuint)type.Size, out var compiled));
-                plan = new LayoutPlan(compiled, type);
+                if (_compiling.Count > 128)
+                {
+                    throw new PbwireException(-1, $"{type.Name}: layout graph nested past 128 layouts in {Key}");
+                }
+                foreach (var row in type.Rows)
+                {
+                    if (row.Child is { Length: > 0 } child)
+                    {
+                        var childType = Find(child)
+                            ?? throw new PbwireException(-1, $"{type.Name}: sub-message {child} has no layout in {Key}");
+                        Plan(childType); // registers the child's rows and image size
+                    }
+                }
+                var native = MarshalRows(type);
+                try
+                {
+                    Native.Check(Native.pbw_cs_shim_type_new(_schema, type.Name, native.Rows,
+                        (nuint)type.Rows.Length, (nuint)type.Size, out var compiled));
+                    plan = new LayoutPlan(compiled, type, this, _generation);
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(native.Rows);
+                    if (native.Names != IntPtr.Zero)
+                    {
+                        Marshal.FreeHGlobal(native.Names);
+                    }
+                }
+                _plans[type.Name] = plan;
+                return plan;
             }
             finally
             {
-                Marshal.FreeHGlobal(native.Rows);
-                if (native.Names != IntPtr.Zero)
-                {
-                    Marshal.FreeHGlobal(native.Names);
-                }
+                _compiling.Remove(type.Name);
             }
-            _plans[type.Name] = plan;
-            return plan;
         }
     }
 
@@ -1488,6 +1592,40 @@ public sealed class LayoutSource
     // stay alive until pbw_cs_shim_type_new has copied them.
     private static unsafe (IntPtr Rows, IntPtr Names) MarshalRows(LayoutType type)
     {
+        // Offsets cross to the shim as ulong: a negative one is a huge
+        // size_t the codec would read/write through, past the image.
+        // A non-negative slot also has to fit: the C plan builder never
+        // bounds an offset, so a slot starting inside the image but running
+        // past it (or an aux word past it) would corrupt native memory.
+        foreach (var row in type.Rows)
+        {
+            if (row.Offset < 0 || row.Has < 0 || row.Count < 0 || row.Case < 0
+                || (int)row.Kind < 0 || (int)row.Kind > (int)FlatKind.Message)
+            {
+                throw new PbwireException(-1, $"{type.Name}: negative offset in layout row for field {row.Number}");
+            }
+            // Widths follow the codec's slot reads: 32-bit kinds 4 bytes,
+            // 64-bit kinds 8, bool 1, a string/message pointer 8, a bytes
+            // slot an inline ptr+len pair (16), and a repeated slot a
+            // pointer to the element array. has/cs are 4-byte words,
+            // count is a size_t; 0 means "no such slot".
+            long width = row.Repeated
+                ? 8
+                : row.Kind switch
+                {
+                    FlatKind.Bool => 1,
+                    FlatKind.Int32 or FlatKind.Uint32 or FlatKind.Float or FlatKind.Enum => 4,
+                    FlatKind.Bytes => 16,
+                    _ => 8,
+                };
+            if ((long)row.Offset + width > type.Size
+                || (row.Has != 0 && (long)row.Has + 4 > type.Size)
+                || (row.Count != 0 && (long)row.Count + 8 > type.Size)
+                || (row.Case != 0 && (long)row.Case + 4 > type.Size))
+            {
+                throw new PbwireException(-1, $"{type.Name}: layout row for field {row.Number} runs past the {type.Size}-byte image");
+            }
+        }
         const int Word = 8;
         const int RowBytes = 13 * Word;
         var rows = Marshal.AllocHGlobal(Math.Max(type.Rows.Length, 1) * RowBytes);
@@ -1533,6 +1671,8 @@ public sealed class LayoutSource
         return (rows, names);
     }
 
+    internal bool IsRetired(int generation) => _generation != generation;
+
     /// <summary>Releases the shim-side schema and every compiled reader.</summary>
     public void Dispose()
     {
@@ -1544,6 +1684,7 @@ public sealed class LayoutSource
                 Native.pbw_cs_shim_schema_free(_schema);
                 _schema = IntPtr.Zero;
             }
+            _generation++;
         }
         GC.SuppressFinalize(this);
     }
@@ -1555,11 +1696,27 @@ public sealed class LayoutSource
 public sealed unsafe class LayoutPlan
 {
     private readonly IntPtr _handle;
+    private readonly LayoutSource _source;
+    private readonly int _generation;
+    private readonly object _gate = new();
 
-    internal LayoutPlan(IntPtr handle, LayoutType type)
+    internal LayoutPlan(IntPtr handle, LayoutType type, LayoutSource source, int generation)
     {
         _handle = handle;
         Type = type;
+        _source = source;
+        _generation = generation;
+    }
+
+    // Holding the source keeps it (and its native schema) alive while this
+    // plan is reachable; the generation check turns use after Dispose into
+    // a managed exception instead of a native use-after-free.
+    private void EnsureUsable()
+    {
+        if (_source.IsRetired(_generation))
+        {
+            throw new ObjectDisposedException(nameof(LayoutSource), "the LayoutSource that compiled this plan was disposed");
+        }
     }
 
     public LayoutType Type { get; }
@@ -1570,21 +1727,36 @@ public sealed unsafe class LayoutPlan
     /// <summary>Flat image in, wire bytes out (one copy out of the reused C buffer).</summary>
     public byte[] Encode(byte* image)
     {
-        Native.Check(Native.pbw_cs_shim_encode(_handle, (IntPtr)image, out var data, out var len));
-        if ((ulong)len > int.MaxValue)
+        // The shim encodes into one buffer owned by the compiled type and
+        // returns a pointer into it ("valid until the next encode of that
+        // type"): without the gate, two threads encoding through one plan
+        // tore each other's output -- or read a buffer the other had just
+        // reallocated -- instead of getting their own bytes.
+        lock (_gate)
         {
-            throw new PbwireException(-1, "pbwire: payload exceeds the span limit");
+            EnsureUsable();
+            Native.Check(Native.pbw_cs_shim_encode(_handle, (IntPtr)image, out var data, out var len));
+            if ((ulong)len > int.MaxValue)
+            {
+                throw new PbwireException(-1, "pbwire: payload exceeds the span limit");
+            }
+            return new ReadOnlySpan<byte>((void*)data, (int)len).ToArray();
         }
-        return new ReadOnlySpan<byte>((void*)data, (int)len).ToArray();
     }
 
     /// <summary>Wire bytes in, flat image out: strings/bytes/children point into <paramref name="arena"/>. Empty input is the default message: the image stays zeroed and no native call runs.</summary>
     public void Decode(byte[] wire, byte* image, IntPtr arena, int arenaBytes)
     {
-        if (wire.Length == 0)
+        ArgumentNullException.ThrowIfNull(wire);
+        // The shim takes the arena length as size_t: a negative count is a
+        // huge cap there, so the bump allocator would write past the block.
+        if (arenaBytes < 0)
         {
-            return;
+            throw new ArgumentOutOfRangeException(nameof(arenaBytes), arenaBytes, "pbwire: decode arena size is negative");
         }
+        EnsureUsable();
+        // Empty wire is still a decode: the codec applies proto2 defaults and
+        // rejects missing required fields, so it must run like any other input.
         int status;
         fixed (byte* data = wire)
         {
@@ -1665,6 +1837,26 @@ public sealed unsafe class ImageCall : IDisposable
     }
 
     public void Dispose() => _cached = this;
+
+    // A rented call cached on a thread that then exits is unreachable with
+    // its blocks still allocated: nothing else ever frees them, so a process
+    // churning short-lived threads leaked one image+arena per thread. The
+    // finalizer is the only remaining owner; it frees exactly the blocks
+    // still recorded (FreeAll is idempotent, see ImageArena).
+    ~ImageCall()
+    {
+        if (_image != null)
+        {
+            Marshal.FreeHGlobal((IntPtr)_image);
+            _image = null;
+        }
+        if (_arena != null)
+        {
+            Marshal.FreeHGlobal((IntPtr)_arena);
+            _arena = null;
+        }
+        _bump?.FreeAll();
+    }
 }
 
 /// <summary>
@@ -1681,6 +1873,21 @@ public sealed unsafe class ImageArena
     private int _index;
     private int _used;
 
+    /// <summary>Frees every block (idempotent: a second call frees nothing).</summary>
+    internal void FreeAll()
+    {
+        for (var i = 0; i < _count; i++)
+        {
+            Marshal.FreeHGlobal(_blocks[i]);
+            _blocks[i] = IntPtr.Zero;
+        }
+        _count = 0;
+        _index = 0;
+        _used = 0;
+    }
+
+    ~ImageArena() => FreeAll();
+
     /// <summary>Rewinds to the first block; the blocks stay for the next call.</summary>
     public void Reset()
     {
@@ -1691,12 +1898,25 @@ public sealed unsafe class ImageArena
     /// <summary>8-byte aligned, at least <paramref name="size"/> bytes; storage is not zeroed.</summary>
     public byte* Alloc(int size)
     {
-        var need = (size + 7) & ~7;
+        // A negative or overflowing size (generated WriteImage computes
+        // n * element-size in int) used to wrap to a negative "need" that
+        // passed the fit check and handed back a pointer into an undersized
+        // block: the caller's writes then corrupted native heap memory.
+        if (size < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(size), size, "pbwire: image arena allocation size is negative");
+        }
+        var needLong = ((long)size + 7) & ~7L;
+        if (needLong > int.MaxValue)
+        {
+            throw new PbwireException(-1, "pbwire: image arena allocation too large");
+        }
+        var need = (int)needLong;
         while (true)
         {
             if (_index < _count)
             {
-                if (_used + need <= _caps[_index])
+                if ((long)_used + need <= _caps[_index])
                 {
                     var at = (byte*)_blocks[_index] + _used;
                     _used += need;

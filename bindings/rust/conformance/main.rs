@@ -83,7 +83,13 @@ fn read_frame(input: &mut impl Read) -> Option<Vec<u8>> {
         return None;
     }
     let size = u32::from_le_bytes(header) as usize;
-    let mut body = vec![0u8; size];
+    // Fallible reserve: a bogus length prefix (up to 4 GiB) must end the
+    // stream, not abort the process on a failed allocation.
+    let mut body: Vec<u8> = Vec::new();
+    if body.try_reserve_exact(size).is_err() {
+        return None;
+    }
+    body.resize(size, 0);
     if input.read_exact(&mut body).is_err() {
         return None;
     }

@@ -7,6 +7,7 @@
 ;;     clojure.main -m generated-test [matrix3.bin]
 (ns generated-test
   (:require [clojure.java.io :as io]
+            [maptest :as mt]
             [matrix3 :as m]
             [matrix3-meta :as mm])
   (:import (java.nio.file Files)
@@ -153,6 +154,15 @@
     (let [zero (m/decode-structtest-scalars3
                 (m/encode-structtest-scalars3 {:opt_i32 0}))]
       (check (= (:opt_i32 zero) 0) "explicit zero with presence survives"))
+    ;; Map fields ride as repeated entry structs in this binding (the
+    ;; committed maptest model had no test at all): encode the three
+    ;; map shapes and decode them back.
+    (let [maps {:by_int [{:key 1 :value "one"}]
+                :by_str [{:key "a" :value 1}]
+                :by_msg [{:key "k" :value {:name "n" :value 42}}]}]
+      (check (= maps (mt/decode-spectest-maptest
+                      (mt/encode-spectest-maptest maps)))
+             "maptest entries round-trip"))
     ;; Registry: whole-file list plus preload; models keep working.
     (check (some #{"structtest.Scalars3"} mm/message-names) "registry lists every message")
     (mm/preload)

@@ -498,7 +498,9 @@ fn parseField(a: Allocator, b: []const u8, off: usize, len: usize) !PField {
             try r.skip(wt);
         }
     }
-    if (f.name == null or f.type_ == 0 or f.number == 0) return Error.InvalidData;
+    // Same range as the C core's PBW_MAX_FIELD_NUMBER (2^29 - 1): a negative
+    // or oversized number is malformed, not something to truncate into a u32.
+    if (f.name == null or f.type_ == 0 or f.number < 1 or f.number > 536_870_911) return Error.InvalidData;
     if (f.type_ < T_DOUBLE or f.type_ > T_SINT64) return Error.InvalidData;
     if (f.label < L_OPTIONAL or f.label > L_REPEATED) return Error.InvalidData;
     return f;
@@ -576,28 +578,42 @@ const Linker = struct {
         for (m.nested.items) |*n| try self.linkMessage(n, full, proto3, file_utf8);
         for (m.extensions.items) |*e| {
             try self.linkField(e, scope, proto3, file_utf8, &[_]POneof{});
-            if (e.name) |n| e.full_name = try join(self.a, scope, n);
+            // Qualified by the declaring message, not its parent scope: two
+            // holders may declare same-named extensions of one extendee
+            // (the conformance MessageSetCorrect does), and only the
+            // declaring message tells them apart.
+            if (e.name) |n| e.full_name = try join(self.a, full, n);
         }
     }
 
     fn linkField(self: *Linker, f: *PField, scope: []const u8, proto3: bool, file_utf8: i32, parent_oneofs: []const POneof) !void {
-        if (f.oneof_index >= 0 and parent_oneofs.len > 0) {
+        // The C core's link checks (schema.c link_message), mirrored so a
+        // malformed set fails at load instead of misbehaving at codec time:
+        // a repeated oneof member would encode alongside its siblings (the
+        // repeated path never clears a case), and a message/group/enum
+        // field without a type name has no MsgDef to decode into. Extensions
+        // arrive with an empty oneof list, so any oneof_index on one fails
+        // the range check, like the C loader.
+        if (f.oneof_index >= 0) {
+            if (f.label == L_REPEATED) return Error.InvalidData;
             if (@as(usize, @intCast(f.oneof_index)) >= parent_oneofs.len) return Error.InvalidData;
             f.oneof = @intCast(f.oneof_index);
         }
+        if ((f.type_ == T_MESSAGE or f.type_ == T_GROUP or f.type_ == T_ENUM) and f.type_name == null) return Error.InvalidData;
         if ((f.type_ == T_MESSAGE or f.type_ == T_GROUP) and f.type_name != null) {
             const name = f.type_name.?;
-            f.msg_type = (try self.resolveMessage(scope, name)) orelse return Error.InvalidData;
+            f.msg_type = (try self.resolveMessage(scope, name, 0)) orelse return Error.InvalidData;
         }
         if (f.type_ == T_ENUM and f.type_name != null) {
             const name = f.type_name.?;
-            const idx = (try self.resolveEnum(scope, name)) orelse return Error.InvalidData;
+            const idx = (try self.resolveEnum(scope, name, 0)) orelse return Error.InvalidData;
             f.enum_type = idx;
             f.enum_closed = if (f.enum_open != 0) f.enum_open == 2 else self.enum_closed.items[idx];
         }
         if (f.label == L_REPEATED and isPackableType(f.type_) and !f.has_packed_option) {
             f.is_packed = proto3;
         }
+        if (f.is_packed and (f.label != L_REPEATED or !isPackableType(f.type_))) return Error.InvalidData;
         if (f.type_ == T_STRING) {
             const utf8: i32 = if (f.utf8 != 0)
                 f.utf8
@@ -616,7 +632,12 @@ const Linker = struct {
                 f.label == L_REQUIRED or !proto3 or f.proto3_optional);
     }
 
-    fn resolveMessage(self: *Linker, scope: []const u8, name: []const u8) !?usize {
+    fn resolveMessage(self: *Linker, scope: []const u8, name: []const u8, depth: u32) !?usize {
+        // The prefix recursion below is one frame per dotted component and
+        // each scope step arena-allocates a joined candidate: bound both so
+        // a hostile name (100k components) fails instead of blowing the
+        // stack or the arena. Real type names are nowhere near these caps.
+        if (depth > 100 or scope.len > 8192 or name.len > 8192) return null;
         if (name.len > 0 and name[0] == '.') return self.message_by_name.get(name[1..]);
         var s: []const u8 = scope;
         while (true) {
@@ -626,14 +647,15 @@ const Linker = struct {
                 const head = name[0..dot];
                 const rest = name[dot + 1 ..];
                 const prefix = if (s.len == 0) try self.a.dupe(u8, head) else try join(self.a, s, head);
-                if (self.message_by_name.contains(prefix)) return self.resolveMessage(prefix, rest);
+                if (self.message_by_name.contains(prefix)) return self.resolveMessage(prefix, rest, depth + 1);
             }
             if (s.len == 0) return null;
             if (std.mem.lastIndexOfScalar(u8, s, '.')) |cut| s = s[0..cut] else s = "";
         }
     }
 
-    fn resolveEnum(self: *Linker, scope: []const u8, name: []const u8) !?usize {
+    fn resolveEnum(self: *Linker, scope: []const u8, name: []const u8, depth: u32) !?usize {
+        if (depth > 100 or scope.len > 8192 or name.len > 8192) return null;
         if (name.len > 0 and name[0] == '.') return self.enum_by_name.get(name[1..]);
         var s: []const u8 = scope;
         while (true) {
@@ -643,7 +665,7 @@ const Linker = struct {
                 const head = name[0..dot];
                 const rest = name[dot + 1 ..];
                 const prefix = if (s.len == 0) try self.a.dupe(u8, head) else try join(self.a, s, head);
-                if (self.enum_by_name.contains(prefix)) return self.resolveEnum(prefix, rest);
+                if (self.enum_by_name.contains(prefix)) return self.resolveEnum(prefix, rest, depth + 1);
             }
             if (s.len == 0) return null;
             if (std.mem.lastIndexOfScalar(u8, s, '.')) |cut| s = s[0..cut] else s = "";
@@ -779,7 +801,11 @@ fn finishDef(
     std.mem.sort(Field, fields.items, {}, lessThan);
     var max_number: u32 = 0;
     var has_required = false;
-    for (fields.items) |f| {
+    for (fields.items, 0..) |f, i| {
+        // Adjacent after the sort: the C core rejects a duplicate field
+        // number at link; accepting it here would decode the number to
+        // whichever field the slot map kept last.
+        if (i > 0 and fields.items[i - 1].number == f.number) return Error.InvalidData;
         if (f.number > max_number) max_number = f.number;
         if (f.presence == .required) has_required = true;
     }
@@ -793,7 +819,21 @@ fn finishDef(
         d.slot_by_fnum = null;
     }
     d.by_name = .empty;
-    for (fields.items, 0..) |f, i| try d.by_name.put(a, f.name, i);
+    // Two passes, like the C core's name_map: regular fields claim their
+    // name first (a duplicate regular name is rejected, as at C add time),
+    // then extensions fill only names still free. An extension may share a
+    // short name with a regular field or another extension (MessageSet
+    // holders do), and plain-name lookup must find the regular field, else
+    // the first extension in field-number order.
+    for (fields.items, 0..) |f, i| {
+        if (f.full_name != null) continue;
+        if (d.by_name.contains(f.name)) return Error.InvalidData;
+        try d.by_name.put(a, f.name, i);
+    }
+    for (fields.items, 0..) |f, i| {
+        if (f.full_name == null) continue;
+        if (!d.by_name.contains(f.name)) try d.by_name.put(a, f.name, i);
+    }
     d.oneof_by_name = .empty;
     var it = oneofs.iterator();
     while (it.next()) |entry| {

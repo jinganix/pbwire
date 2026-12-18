@@ -7,11 +7,18 @@
 
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 import 'package:pbwire/pbwire.dart';
 
 import 'gen/matrix3.dart';
+
+/// An 8-byte image for the empty-message layout below.
+final class _EmptyLayout extends Struct {
+  @Uint64()
+  external int word;
+}
 
 var _checks = 0;
 
@@ -190,5 +197,118 @@ void main(List<String> args) {
     layoutSchema.close();
   }
 
+  // Lifetime and argument guards: a released arena, a closed layout
+  // schema and implausible layout tables must throw here, never reach the
+  // C side as a wild size/offset or a freed handle.
+  {
+    final once = PbwArena(16);
+    once.release();
+    once.release(); // second release: no-op, not a double free
+    check(true, 'PbwArena double release is a no-op');
+    check(_pbwireThrows(() => once.wire), 'released arena wire throws');
+    check(_argThrows(() => PbwArena(-1)), 'negative wireLength rejected');
+    check(_argThrows(() => PbwArena(0, extra: -1)), 'negative arena extra rejected');
+    check(_argThrows(() => PbwArena(0x4000000000000000)), 'overflowing wireLength rejected');
+    check(_pbwireThrows(() => PbwLayoutSchema.fromBytes(Uint8List.fromList([1, 2, 3]))),
+        'bad layout descriptor set rejected');
+    // An empty message (no rows) registers and round-trips as zero bytes:
+    // the shim must not read its zero-row allocation as out-of-memory.
+    final emptySet = Uint8List.fromList([
+      0x0a, 9, // FileDescriptorSet.file
+      0x22, 7, // FileDescriptorProto.message_type
+      0x0a, 5, 69, 109, 112, 116, 121, // DescriptorProto.name = "Empty"
+    ]);
+    final emptySchema = PbwLayoutSchema.fromBytes(emptySet);
+    final emptyType = emptySchema.type('Empty', const <PbwField>[], sizeOf<_EmptyLayout>());
+    final emptyImg = calloc<_EmptyLayout>(1);
+    check(PbwireLayout.encode(emptyImg, emptyType).isEmpty, 'empty layout encodes to zero bytes');
+    final emptyArena = PbwArena(0);
+    PbwireLayout.decodeInto(Uint8List(0), emptyImg, emptyType, emptyArena);
+    check(true, 'empty layout decodes zero bytes');
+    emptyArena.release();
+    calloc.free(emptyImg);
+    emptySchema.close();
+
+    final ls2 = PbwLayoutSchema.load(desc);
+    check(_argThrows(() => ls2.type('structtest.Inner3', inner3LayoutRows, -1)),
+        'negative layout size rejected');
+    check(
+        _argThrows(() => ls2.type(
+            'structtest.Inner3',
+            [
+              PbwField(number: 1, kind: PbwKind.string_, offset: -1, type: 9, wire: 2),
+            ],
+            sizeOf<Inner3Layout>())),
+        'negative layout offset rejected');
+    check(
+        _argThrows(() => ls2.type(
+            'structtest.Inner3',
+            [
+              PbwField(number: 1, kind: PbwKind.string_, offset: 1 << 40, type: 9, wire: 2),
+            ],
+            sizeOf<Inner3Layout>())),
+        'layout offset outside the image rejected');
+    // A slot that starts inside the image but ends past it (a string row
+    // is an 8-byte pointer slot) must not reach the C codec.
+    check(
+        _argThrows(() => ls2.type(
+            'structtest.Inner3',
+            [
+              PbwField(
+                  number: 1,
+                  kind: PbwKind.string_,
+                  offset: sizeOf<Inner3Layout>() - 4,
+                  type: 9,
+                  wire: 2),
+            ],
+            sizeOf<Inner3Layout>())),
+        'layout slot wider than the remaining image rejected');
+    // An offset near Int.max wraps `offset + width` negative on the VM, so a
+    // sum-based bound would read as "fits"; the subtraction form rejects it.
+    check(
+        _argThrows(() => ls2.type(
+            'structtest.Inner3',
+            [
+              PbwField(
+                  number: 1,
+                  kind: PbwKind.string_,
+                  offset: 0x7FFFFFFFFFFFFFFF,
+                  type: 9,
+                  wire: 2),
+            ],
+            sizeOf<Inner3Layout>())),
+        'wrapping layout offset rejected');
+    ls2.type('structtest.Inner3', inner3LayoutRows, sizeOf<Inner3Layout>());
+    final t2 = ls2.type('structtest.Scalars3', scalars3LayoutRows, sizeOf<Scalars3Layout>());
+    final img = calloc<Uint8>(sizeOf<Scalars3Layout>()).cast<Scalars3Layout>();
+    img.ref.i32 = 1;
+    ls2.close();
+    check(_pbwireThrows(() => PbwireLayout.encode(img, t2)),
+        'layout encode after schema close throws');
+    final arena2 = PbwArena(16);
+    check(_pbwireThrows(() => PbwireLayout.decodeInto(Uint8List.fromList([8, 1]), img, t2, arena2)),
+        'layout decode after schema close throws');
+    arena2.release();
+    calloc.free(img);
+  }
+
   stdout.writeln('layout: OK ($_checks checks)');
+}
+
+bool _argThrows(void Function() op) {
+  try {
+    op();
+    return false;
+  } on ArgumentError {
+    return true;
+  }
+}
+
+bool _pbwireThrows(void Function() op) {
+  try {
+    op();
+    return false;
+  } on PbwireException {
+    return true;
+  }
 }

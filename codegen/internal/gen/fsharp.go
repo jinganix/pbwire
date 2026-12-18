@@ -236,6 +236,7 @@ func writeFSharpMessage(b *strings.Builder, f *model.File, m model.Message) {
 		b.WriteString("        msg.Encode()\n\n")
 		fmt.Fprintf(b, "    let load (_msg: Message) : %s = ()\n\n", cls)
 		fmt.Fprintf(b, "    let decode (wire: byte[]) : %s =\n", cls)
+		b.WriteString("        if isNull (box wire) then raise (ArgumentNullException(\"wire\"))\n")
 		b.WriteString("        use msg = ty().Decode(ReadOnlySpan wire)\n")
 		b.WriteString("        load msg\n\n")
 		return
@@ -281,6 +282,7 @@ func writeFSharpMessage(b *strings.Builder, f *model.File, m model.Message) {
 	}
 	b.WriteString("\n        }\n\n")
 	fmt.Fprintf(b, "    let decode (wire: byte[]) : %s =\n", cls)
+	b.WriteString("        if isNull (box wire) then raise (ArgumentNullException(\"wire\"))\n")
 	b.WriteString("        use msg = ty().Decode(ReadOnlySpan wire)\n")
 	b.WriteString("        load msg\n\n")
 }

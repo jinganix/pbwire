@@ -44,18 +44,33 @@ func Generate(fd protoreflect.FileDescriptor) (string, string, error) {
 /* checkNames rejects two types that flatten to one C identifier: proto
  * names Foo.Bar and Foo_Bar are distinct, "foo_bar_t" is not. */
 func (g *generator) checkNames() error {
+	/* Keys are the actual typedef names: message and enum types carry a
+	 * _t suffix, oneof union types carry _u and no _t. Comparing the
+	 * suffix-stripped bases would reject valid pairs such as a message
+	 * M_kind_u next to M's oneof `kind` (m_kind_u_t vs m_kind_u). */
 	seenTypes := map[string]string{}
 	for _, m := range g.messages {
-		n := cname(m)
+		n := cname(m) + "_t"
 		if prev, ok := seenTypes[n]; ok {
-			return fmt.Errorf("%s and %s both map to C type %s_t", prev, m.FullName(), n)
+			return fmt.Errorf("%s and %s both map to C type %s", prev, m.FullName(), n)
 		}
 		seenTypes[n] = string(m.FullName())
+		for i := 0; i < m.Oneofs().Len(); i++ {
+			od := m.Oneofs().Get(i)
+			if od.IsSynthetic() {
+				continue
+			}
+			un := cname(m) + "_" + snake(string(od.Name())) + "_u"
+			if prev, ok := seenTypes[un]; ok {
+				return fmt.Errorf("%s and oneof %s both map to C type %s", prev, od.FullName(), un)
+			}
+			seenTypes[un] = string(od.FullName())
+		}
 	}
 	for _, e := range g.enums {
-		n := cname(e)
+		n := cname(e) + "_t"
 		if prev, ok := seenTypes[n]; ok {
-			return fmt.Errorf("%s and %s both map to C type %s_t", prev, e.FullName(), n)
+			return fmt.Errorf("%s and %s both map to C type %s", prev, e.FullName(), n)
 		}
 		seenTypes[n] = string(e.FullName())
 	}
@@ -155,7 +170,7 @@ func (g *generator) collect() error {
 		return err
 	}
 	g.collectExtDeps()
-	return nil
+	return g.checkMembers()
 }
 
 // collectExtensions groups the file's extensions by extendee. Extension rows
@@ -228,6 +243,69 @@ func (g *generator) extFields(m protoreflect.MessageDescriptor) []protoreflect.F
 // extendee), or the codec rejects the table.
 func (g *generator) tableLen(m protoreflect.MessageDescriptor) int {
 	return m.Fields().Len() + len(g.extFields(m))
+}
+
+/* checkMembers rejects two struct members that flatten to one C name:
+ * a field literally named has_x or n_y collides with the has_/n_ peer of
+ * x/y, which protoc allows. Without the check the generated header
+ * simply does not compile. */
+func (g *generator) checkMembers() error {
+	for _, m := range g.messages {
+		seen := map[string]string{}
+		add := func(name, what string) error {
+			if prev, ok := seen[name]; ok {
+				return fmt.Errorf("%s and %s both map to C member %q of %s", prev, what, name, m.FullName())
+			}
+			seen[name] = what
+			return nil
+		}
+		for i := 0; i < m.Oneofs().Len(); i++ {
+			od := m.Oneofs().Get(i)
+			if od.IsSynthetic() {
+				continue
+			}
+			oname := snake(string(od.Name()))
+			if err := add(oname, string(od.FullName())); err != nil {
+				return err
+			}
+			if err := add(oname+"_case", string(od.FullName())); err != nil {
+				return err
+			}
+			useen := map[string]bool{}
+			for j := 0; j < od.Fields().Len(); j++ {
+				f := od.Fields().Get(j)
+				member := snake(string(f.Name()))
+				if useen[member] {
+					return fmt.Errorf("%s: oneof members both map to C member %q", f.FullName(), member)
+				}
+				useen[member] = true
+			}
+		}
+		fields := make([]protoreflect.FieldDescriptor, 0, g.tableLen(m))
+		for i := 0; i < m.Fields().Len(); i++ {
+			fields = append(fields, m.Fields().Get(i))
+		}
+		fields = append(fields, g.extFields(m)...)
+		for _, f := range fields {
+			if realOneof(f) != nil {
+				continue /* rides the union, checked above */
+			}
+			member := snake(string(f.Name()))
+			if err := add(member, string(f.FullName())); err != nil {
+				return err
+			}
+			if f.IsList() || f.IsMap() {
+				if err := add("n_"+member, string(f.FullName())); err != nil {
+					return err
+				}
+			} else if g.needsHas(f) {
+				if err := add("has_"+member, string(f.FullName())); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // realOneof returns the oneof a field belongs to, or nil for plain fields
@@ -640,9 +718,18 @@ func (g *generator) writeMessages(b *strings.Builder) error {
 	return nil
 }
 
-/* writeTables emits each table after every table it references: an initializer
- * may name the same table (a recursive message) but not one still undeclared,
- * and ISO C has no forward declaration for a `static const` array. */
+/* writeTables first declares every table with its final size, so an
+ * initializer may name any table -- self-references and mutual recursion
+ * included -- before its definition below. Without them the DFS order emits
+ * one side of a mutual-recursion pair first, referencing a table not yet
+ * declared.
+ *
+ * In C the declarations are tentative definitions. In C++ a sized
+ * `static const T name[N];` is a definition of a const object without an
+ * initializer (ill-formed), so C++ gets an `extern inline` declaration of
+ * each table and `inline` definitions (C++17 inline variables merge across
+ * translation units, unlike a plain extern declaration whose definition
+ * would be emitted once per TU). */
 func (g *generator) writeTables(b *strings.Builder) error {
 	const (
 		unvisited = 0
@@ -675,7 +762,11 @@ func (g *generator) writeTables(b *strings.Builder) error {
 			}
 		}
 		state[m.FullName()] = done
+		fmt.Fprintf(b, "#ifdef __cplusplus\n")
+		fmt.Fprintf(b, "inline const pbw_struct_field_t %s_fields[] = {\n", cname(m))
+		fmt.Fprintf(b, "#else\n")
 		fmt.Fprintf(b, "static const pbw_struct_field_t %s_fields[] = {\n", cname(m))
+		fmt.Fprintf(b, "#endif\n")
 		if g.tableLen(m) == 0 {
 			/* ISO C forbids an empty initializer list: a message with no
 			 * field still gets one (unused) row, and the wrappers pass 0. */
@@ -695,6 +786,20 @@ func (g *generator) writeTables(b *strings.Builder) error {
 		fmt.Fprintf(b, "};\n")
 		fmt.Fprintf(b, "\n")
 		return nil
+	}
+	for _, m := range g.messages {
+		sz := g.tableLen(m)
+		if sz == 0 {
+			sz = 1 /* the placeholder row below */
+		}
+		fmt.Fprintf(b, "#ifdef __cplusplus\n")
+		fmt.Fprintf(b, "extern inline const pbw_struct_field_t %s_fields[%d];\n", cname(m), sz)
+		fmt.Fprintf(b, "#else\n")
+		fmt.Fprintf(b, "static const pbw_struct_field_t %s_fields[%d];\n", cname(m), sz)
+		fmt.Fprintf(b, "#endif\n")
+	}
+	if len(g.messages) > 0 {
+		fmt.Fprintf(b, "\n")
 	}
 	for _, m := range g.messages {
 		if err := emit(m); err != nil {

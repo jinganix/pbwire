@@ -138,6 +138,19 @@ export function effectiveDepth(lim: Limits | undefined): number {
 }
 
 export function checkBytes(lim: Limits | undefined, n: number, what: string): void {
+    if (lim !== undefined) {
+        // A negative or fractional cap is a caller bug: refusing it here
+        // keeps a negative maxBytes from silently disabling the cap (the
+        // addon rejects the same values). Absent fields stay uncapped.
+        if (lim.maxBytes !== undefined && lim.maxBytes !== null &&
+            (!Number.isInteger(lim.maxBytes) || lim.maxBytes < 0)) {
+            throw new CoreError('maxBytes must be a non-negative integer', 1);
+        }
+        if (lim.maxDepth !== undefined && lim.maxDepth !== null &&
+            (!Number.isInteger(lim.maxDepth) || lim.maxDepth < 0)) {
+            throw new CoreError('maxDepth must be a non-negative integer', 1);
+        }
+    }
     if (lim !== undefined && lim.maxBytes > 0 && n > lim.maxBytes) {
         throw new CoreError(what + ' exceeds the ' + lim.maxBytes + '-byte limit', 5);
     }
@@ -604,7 +617,11 @@ function parseField(b: Uint8Array, off: number, len: number): PField {
             skip(r, wt);
         }
     }
-    if (f.name === null || f.type === 0 || f.number === 0) {
+    // The C core's PBW_MAX_FIELD_NUMBER (2^29 - 1): a negative number wraps
+    // the tag bytes (field -1 encodes as field 31), and an oversized one
+    // builds a tag the reference rejects, so a malformed set fails here like
+    // every twin core.
+    if (f.name === null || f.type === 0 || f.number < 1 || f.number > 536870911) {
         throw new CoreError('field without name/type/number');
     }
     if (f.type < T_DOUBLE || f.type > T_SINT64) {
@@ -705,7 +722,9 @@ function linkMessage(
     }
     for (const e of m.extensions) {
         linkField(e, scope, proto3, fileUtf8, byName, enums, null);
-        e.fullName = e.name === null ? null : scope === '' ? e.name : scope + '.' + e.name;
+        // The declaring message qualifies the extension, not its parent
+        // scope: two holders may declare same-named extensions.
+        e.fullName = e.name === null ? null : m.fullName === '' ? e.name : m.fullName + '.' + e.name;
     }
 }
 
@@ -1102,6 +1121,22 @@ class Builder {
 
 function finishDef(d: MsgDef, fs: Field[], oneofs: Map<POneof, number>): void {
     fs.sort((a, b) => a.number - b.number);
+    // The C core rejects a duplicate number or duplicate regular-field name
+    // at load (ds_add_field): two fields sharing a number would decode into
+    // two slots and encode twice, and a repeated name shadows the first in
+    // byName. Extensions key on their global name, so same-short-named
+    // extensions from different declaring scopes stay distinct.
+    const seenNames = new Set<string>();
+    for (let i = 0; i < fs.length; i++) {
+        if (i > 0 && fs[i].number === fs[i - 1].number) {
+            throw new CoreError('duplicate field number ' + fs[i].number + ' in ' + d.fullName);
+        }
+        const key = fs[i].fullName === null ? fs[i].name : fs[i].fullName;
+        if (seenNames.has(key)) {
+            throw new CoreError('duplicate field name ' + fs[i].name + ' in ' + d.fullName);
+        }
+        seenNames.add(key);
+    }
     let max = 0;
     let req = false;
     for (const f of fs) {

@@ -166,7 +166,7 @@ A wire view keeps a frozen shared copy of the bytes it was decoded from (Ruby's
 copy-on-write makes this free for large strings), so later writes to the input
 String do not change the message. A borrowed sub-message returned by `get` is
 owned by its parent: it keeps the parent alive and refuses to be used after the
-parent is closed.
+parent is closed or after the parent replaces the field that stored it.
 
 ### Contexts and pools
 

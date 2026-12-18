@@ -664,7 +664,11 @@ String utf8Decode(Uint8List b, int off, int len) {
       units.add(c);
       i++;
     } else if ((c & 0xe0) == 0xc0 && i + 1 < end && (b[i + 1] & 0xc0) == 0x80) {
-      units.add(((c & 0x1f) << 6) | (b[i + 1] & 0x3f));
+      final v = ((c & 0x1f) << 6) | (b[i + 1] & 0x3f);
+      // Overlong (C0/C1): one malformed unit, like the 3/4-byte branches
+      // below. Decoding it to its ASCII face would alias a NUL/'a' out of
+      // bytes neither utf8Valid nor the reference accept.
+      units.add(v < 0x80 ? 0xfffd : v);
       i += 2;
     } else if ((c & 0xf0) == 0xe0 &&
         i + 2 < end &&

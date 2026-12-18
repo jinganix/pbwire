@@ -56,8 +56,9 @@ consults `__index`/`__pairs`), so no reentrant call can reset the arena
 mid-use, and Lua states are single-threaded anyway. The one exception is the
 decode -> table direction: building those tables allocates, which can run a
 pending `__gc` finalizer, and a finalizer that calls a method on the *same*
-schema resets the arena the outer walk is still reading. Keep schema use out
-of finalizers.
+schema resets the arena the outer walk is still reading. A generation check
+turns that reentry into a Lua error (`schema reentered during decode`)
+instead of a corrupted table.
 
 Fields are read in whatever order the table carries them: the core emits
 fields in descriptor order no matter the insertion order, so equal tables

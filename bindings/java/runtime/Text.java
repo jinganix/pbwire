@@ -1,5 +1,6 @@
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Protobuf text format over the dynamic tree: prints the multi-line form the
@@ -213,7 +214,22 @@ public final class Text {
                 }
                 return;
             }
-            case GenericCodec.K_FLOAT:
+            case GenericCodec.K_FLOAT: {
+                /* Float's own shortest form: widening to double first would
+                 * print 0.1f as 0.10000000149011612, unlike the reference
+                 * text printer (and this binding's JSON printer). */
+                float fv = ((Number) v).floatValue();
+                if (Float.isNaN(fv)) {
+                    out.sb.append("nan");
+                } else if (fv == Float.POSITIVE_INFINITY) {
+                    out.sb.append("inf");
+                } else if (fv == Float.NEGATIVE_INFINITY) {
+                    out.sb.append("-inf");
+                } else {
+                    out.sb.append(Float.toString(fv));
+                }
+                return;
+            }
             case GenericCodec.K_DOUBLE: {
                 double d = ((Number) v).doubleValue();
                 if (Double.isNaN(d)) {
@@ -1081,7 +1097,7 @@ public final class Text {
                 if (word == null) {
                     fail("expected a number");
                 }
-                String lower = word.toLowerCase();
+                String lower = word.toLowerCase(Locale.ROOT);
                 if (lower.equals("inf") || lower.equals("infinity")) {
                     value = Double.POSITIVE_INFINITY;
                 } else if (lower.equals("nan")) {

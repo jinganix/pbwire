@@ -22,6 +22,7 @@ from pure.descriptor import (  # noqa: E402
     EXPLICIT,
     IMPLICIT,
     K,
+    CoreError,
     MESSAGE_PRESENCE,
     REQUIRED,
 )
@@ -91,6 +92,42 @@ def test_matrix3():
     # The packed tag bytes are precomputed: field 17, wire type 2.
     assert bytes(by_name["nums"].tag) == b"\x8a\x01"
     assert by_name["inner"].tag_end is None
+
+
+def test_editions():
+    """Editions FeatureSet resolution: file, enum and field level (see
+    tests/data/editions_feat.proto and bindings/c/tests/data/editions2.proto).
+    Edition 2023 defaults are EXPLICIT presence, PACKED repeats, OPEN enums,
+    VERIFY utf8 and LENGTH_PREFIXED messages; every override below flips one.
+    """
+    feat = _type("editions_feat.desc", "ed.M").def_
+    by_name = {f.name: f for f in feat.fields}
+    # Field-level repeated_field_encoding=EXPANDED beats the 2023 PACKED
+    # default; the sibling `packed` keeps the default.
+    assert not by_name["unpacked"].packed and by_name["packed"].packed
+    assert by_name["unpacked"].wt == 0  # tag-per-element encoding
+    assert by_name["packed"].wt == 2
+    # field_presence=LEGACY_REQUIRED reads as a required field.
+    assert by_name["req"].presence == REQUIRED and feat.has_required
+    # enum_type=CLOSED at the enum level, OPEN on the sibling enum.
+    assert by_name["closed"].enum_closed
+    assert not by_name["opened"].enum_closed
+    # message_encoding=DELIMITED frames the field like a legacy group.
+    assert by_name["delim"].kind == K.GROUP and by_name["delim"].wt == 3
+    assert by_name["delim"].elem_wt == 3
+    assert by_name["delim"].msg_type.full_name == "ed.Sub"
+    # A plain 2023 scalar/enum keeps explicit presence, not proto3 implicit.
+    assert by_name["opened"].presence == EXPLICIT
+
+    # File-level features inherit down, and a field override still wins.
+    f = _type("editions2.desc", "ed2.F").def_
+    by_name = {x.name: x for x in f.fields}
+    assert by_name["a"].presence == IMPLICIT  # file field_presence=IMPLICIT
+    assert by_name["nums"].repeated and not by_name["nums"].packed  # EXPANDED
+    assert by_name["s"].kind == K.STRING and not by_name["s"].utf8  # NONE
+    assert by_name["e"].enum_closed  # file enum_type=CLOSED
+    assert by_name["e"].presence == EXPLICIT  # field override
+    assert not f.has_required
 
 
 DATA = os.path.join(HERE, "..", "..", "..", "..", "bindings", "c", "tests", "data")
@@ -165,8 +202,87 @@ def test_bad_descriptors():
             raise AssertionError("accepted a broken descriptor set")
 
 
+def test_malformed_field_numbers_and_duplicates():
+    """The C core's ds_add_field rules are mirrored: a field number outside
+    1..536870911 (a negative one wraps to field 31 in the tag bytes, an
+    oversized one builds a tag the reference rejects) and a duplicate number
+    or regular field name must fail the load, not encode wrong bytes."""
+
+    def vint(v):
+        out = b""
+        while v > 0x7F:
+            out += bytes([(v & 0x7F) | 0x80])
+            v >>= 7
+        return out + bytes([v])
+
+    def ld(num, payload):
+        return vint(num * 8 + 2) + vint(len(payload)) + payload
+
+    def set_with(fields):
+        msg = ld(1, b"M")
+        for number, name in fields:
+            f = ld(1, name.encode())
+            f += vint(3 * 8) + vint(number)
+            f += vint(4 * 8) + vint(1)
+            f += vint(5 * 8) + vint(5)
+            msg += ld(2, f)
+        file = ld(1, b"m.proto") + ld(2, b"m") + ld(4, msg) + ld(12, b"proto3")
+        return ld(1, file)
+
+    for fields in (((536870912, "f"),), ((2 ** 64 - 1, "f"),),
+                   ((1, "a"), (1, "b")), ((1, "a"), (2, "a"))):
+        try:
+            Schema.from_bytes(set_with(fields))
+        except CoreError:
+            pass
+        else:
+            raise AssertionError("accepted a malformed field set %r"
+                                 % (fields,))
+    assert Schema.from_bytes(set_with(((1, "a"), (2, "b")))).core.messages
+
+
+def test_message_scoped_extensions():
+    """Two holders each declare an extension of one extendee with the same
+    short name and different numbers (the conformance MessageSet shape).
+    They are distinct fields, told apart by the declaring message in
+    full_name, and a valid protoc output must load."""
+
+    def vint(v):
+        out = b""
+        while v > 0x7F:
+            out += bytes([(v & 0x7F) | 0x80])
+            v >>= 7
+        return out + bytes([v])
+
+    def ld(num, payload):
+        return vint(num * 8 + 2) + vint(len(payload)) + payload
+
+    def extension(number):
+        f = ld(1, b"f")
+        f += ld(2, b".m.M")
+        f += vint(3 * 8) + vint(number)
+        f += vint(4 * 8) + vint(1)
+        f += vint(5 * 8) + vint(5)
+        return f
+
+    def holder(name, number):
+        return ld(1, name.encode()) + ld(6, extension(number))
+
+    extendee = ld(1, b"M")
+    file = (ld(1, b"x.proto") + ld(2, b"m") + ld(4, extendee)
+            + ld(4, holder("A", 1)) + ld(4, holder("B", 2))
+            + ld(12, b"proto2"))
+    schema = Schema.from_bytes(ld(1, file))
+    fields = schema.core.messages["m.M"].fields
+    exts = [f for f in fields if f.full_name is not None]
+    assert [f.full_name for f in exts] == ["m.A.f", "m.B.f"], exts
+    assert [f.number for f in exts] == [1, 2]
+
+
 TESTS = [test_matrix3, test_proto2, test_groups, test_oneof_and_map,
-         test_extensions, test_bad_descriptors]
+         test_extensions, test_editions,
+         test_malformed_field_numbers_and_duplicates,
+         test_message_scoped_extensions, test_bad_descriptors]
 
 
 def main():

@@ -31,6 +31,14 @@ public static class Decoder
     /// <summary>Decodes a message body that already starts at <paramref name="off"/> and ends at off+len.</summary>
     public static Msg DecodeSlice(MsgDef def, byte[] bytes, int off, int len, Limits? limits = null)
     {
+        // Validate the slice before building the reader: an overrun used to
+        // run the cursor past the array (IndexOutOfRangeException), and an
+        // off+len int overflow wrapped the end negative, decoding as a
+        // silently empty message.
+        if (off < 0 || len < 0 || (long)off + len > bytes.Length)
+        {
+            throw new CoreException("decode slice out of range", 1);
+        }
         Limits.CheckBytes(limits, len, "message");
         var r = new R(bytes, off, off + len) { Cap = Limits.EffectiveDepth(limits) };
         var m = new Msg(def);
@@ -134,6 +142,19 @@ public static class Decoder
         (m.Unknown ??= []).Add(raw);
     }
 
+    /// <summary>A closed enum's unknown number leaves the field and is kept as
+    /// an unknown field, like the reference parsers.</summary>
+    private static bool ClosedUnknown(FieldDef f, object v) =>
+        f.Kind == K.Enum && f.EnumClosed && f.EnumType is not null
+        && !f.EnumType.ByNumber.ContainsKey((int)v);
+
+    private static void AddUnknown(Msg m, R r, int fieldStart)
+    {
+        var raw = new byte[r.Pos - fieldStart];
+        Array.Copy(r.B, fieldStart, raw, 0, raw.Length);
+        (m.Unknown ??= []).Add(raw);
+    }
+
     private static void ReadKnown(Msg m, R r, FieldDef f, int s, int wt, int fieldStart, int depth)
     {
         if (f.Repeated)
@@ -148,7 +169,7 @@ public static class Decoder
             {
                 if (wt == Wt.Len)
                 {
-                    ReadPacked(r, f, arr);
+                    ReadPacked(m, r, f, arr);
                     if (arr.Count == 0)
                     {
                         // An empty packed run adds nothing: presence follows
@@ -157,7 +178,13 @@ public static class Decoder
                     }
                     return;
                 }
-                arr.Add(ReadNumSingle(r, f.Kind));
+                var item = ReadNumSingle(r, f.Kind);
+                if (ClosedUnknown(f, item))
+                {
+                    AddUnknown(m, r, fieldStart);
+                    return;
+                }
+                arr.Add(item);
                 return;
             }
             if (f.Kind == K.Message)
@@ -188,6 +215,11 @@ public static class Decoder
         if (Kinds.IsPackable(f.Kind))
         {
             var v = ReadNumSingle(r, f.Kind);
+            if (ClosedUnknown(f, v))
+            {
+                AddUnknown(m, r, fieldStart);
+                return;
+            }
             // Implicit presence is decided on the *field's* zero, not the raw
             // wire bits: an int32/uint32 varint wider than 32 bits truncates and
             // the reference then drops the field as an implicit zero.
@@ -274,8 +306,9 @@ public static class Decoder
         _ => false,
     };
 
-    /// <summary>One packed run of numeric elements into <paramref name="arr"/>.</summary>
-    private static void ReadPacked(R r, FieldDef f, List<object?> arr)
+    /// <summary>One packed run of numeric elements into <paramref name="arr"/>;
+    /// a closed enum's unknown items become unpacked unknown fields.</summary>
+    private static void ReadPacked(Msg m, R r, FieldDef f, List<object?> arr)
     {
         var len = Wire.RLen32(r);
         var end = r.Pos + len;
@@ -306,9 +339,21 @@ public static class Decoder
         }
         else
         {
+            var closed = f.Kind == K.Enum && f.EnumClosed && f.EnumType is not null;
+            var tag = closed ? Wire.TagBytes(f.Number, Wt.Varint) : null;
             while (r.Pos < end)
             {
-                arr.Add(ReadPackedVar(r, f.Kind));
+                var start = r.Pos;
+                var v = ReadPackedVar(r, f.Kind);
+                if (closed && v is int x && !f.EnumType!.ByNumber.ContainsKey(x))
+                {
+                    var raw = new byte[tag!.Length + (r.Pos - start)];
+                    Array.Copy(tag, 0, raw, 0, tag.Length);
+                    Array.Copy(r.B, start, raw, tag.Length, r.Pos - start);
+                    (m.Unknown ??= []).Add(raw);
+                    continue;
+                }
+                arr.Add(v);
             }
         }
         if (r.Pos != end)

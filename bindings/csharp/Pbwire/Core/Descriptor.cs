@@ -720,6 +720,13 @@ internal static class DescriptorParser
         {
             throw new CoreException("field without name/type/number");
         }
+        // The C core's range (PBW_MAX_FIELD_NUMBER): a wider number wraps in
+        // the tag bytes (536870912 encodes as field 0) and a negative one
+        // indexes the dense slot map below zero.
+        if (f.Number < 1 || f.Number > 536870911)
+        {
+            throw new CoreException("bad field number " + f.Number);
+        }
         if (f.Type < T.Double || f.Type > T.Sint64)
         {
             throw new CoreException("bad field type " + f.Type);
@@ -1053,7 +1060,7 @@ internal sealed class Builder
         {
             foreach (var m in f.Messages)
             {
-                BuildDef(m, 1);
+                BuildDef(m);
             }
         }
         // Extensions attach to their extendee after all defs exist.
@@ -1068,6 +1075,7 @@ internal sealed class Builder
                 AttachMessageExtensions(m);
             }
         }
+        DrainTodo(); // an extension field may have ensured a def first
         FinishTransitive();
         return _schema;
     }
@@ -1095,6 +1103,56 @@ internal sealed class Builder
         };
     }
 
+    // Defs are filled from a work list, not by recursing over field type
+    // references: a descriptor whose messages reference the next in a long
+    // chain (M0 -> M1 -> ... -> M30000) overflowed the stack here, and a
+    // stack-overflow crash cannot be caught. Nested types keep their
+    // parser-capped depth; reference chains have no depth bound in the C
+    // core either, they resolve in a second pass.
+    private readonly HashSet<PMessage> _filled = [];
+    private readonly Stack<PMessage> _todo = [];
+
+    private MsgDef EnsureDef(PMessage m)
+    {
+        if (_schema.Messages.TryGetValue(m.FullName, out var d))
+        {
+            return d;
+        }
+        d = new MsgDef
+        {
+            FullName = m.FullName,
+            MapEntry = m.MapEntry,
+            ReservedNames = m.ReservedNames.ToArray(),
+        };
+        _schema.Messages[m.FullName] = d; // before fields: recursion-safe
+        _todo.Push(m);
+        return d;
+    }
+
+    private void DrainTodo()
+    {
+        while (_todo.Count > 0)
+        {
+            var cur = _todo.Pop();
+            if (!_filled.Add(cur))
+            {
+                continue;
+            }
+            var d = _schema.Messages[cur.FullName];
+            var fs = new List<FieldDef>();
+            var oneofs = new Dictionary<POneof, int>();
+            foreach (var f in cur.Fields)
+            {
+                fs.Add(BuildField(f, oneofs));
+            }
+            FinishDef(d, fs, oneofs);
+            foreach (var n in cur.Nested)
+            {
+                EnsureDef(n);
+            }
+        }
+    }
+
     private void BuildEnums(PMessage m, int depth)
     {
         if (depth > Wire.MaxDepth)
@@ -1111,34 +1169,10 @@ internal sealed class Builder
         }
     }
 
-    private MsgDef BuildDef(PMessage m, int depth)
+    private MsgDef BuildDef(PMessage m)
     {
-        if (depth > Wire.MaxDepth)
-        {
-            throw new CoreException("descriptor nesting exceeds " + Wire.MaxDepth);
-        }
-        if (_schema.Messages.TryGetValue(m.FullName, out var done))
-        {
-            return done;
-        }
-        var d = new MsgDef
-        {
-            FullName = m.FullName,
-            MapEntry = m.MapEntry,
-            ReservedNames = m.ReservedNames.ToArray(),
-        };
-        _schema.Messages[m.FullName] = d; // before fields: recursion-safe
-        var fs = new List<FieldDef>();
-        var oneofs = new Dictionary<POneof, int>();
-        foreach (var f in m.Fields)
-        {
-            fs.Add(BuildField(f, oneofs));
-        }
-        FinishDef(d, fs, oneofs);
-        foreach (var n in m.Nested)
-        {
-            BuildDef(n, depth + 1);
-        }
+        var d = EnsureDef(m);
+        DrainTodo();
         return d;
     }
 
@@ -1190,7 +1224,7 @@ internal sealed class Builder
             Packed = packed,
             Oneof = oneof,
             Presence = presence,
-            MsgType = f.MessageType is null ? null : BuildDef(f.MessageType, 1),
+            MsgType = f.MessageType is null ? null : EnsureDef(f.MessageType),
             EnumType = f.EnumType is null ? null : _schema.Enums.GetValueOrDefault(f.EnumType.FullName),
             EnumClosed = f.EnumClosed,
             Utf8 = f.Type == T.String && f.Utf8 == 2,
@@ -1274,6 +1308,15 @@ internal sealed class Builder
     private static void FinishDef(MsgDef d, List<FieldDef> fs, Dictionary<POneof, int> oneofs)
     {
         fs.Sort((a, b) => a.Number - b.Number);
+        // protoc never emits these, but a hand-made descriptor set must fail
+        // like the C core's add_field instead of encoding a field twice.
+        for (var i = 1; i < fs.Count; i++)
+        {
+            if (fs[i].Number == fs[i - 1].Number)
+            {
+                throw new CoreException("duplicate field number " + fs[i].Number + " in " + d.FullName);
+            }
+        }
         var max = 0;
         var req = false;
         foreach (var f in fs)
@@ -1302,6 +1345,17 @@ internal sealed class Builder
         {
             d.SlotByFnum = null;
         }
+        // Regular fields keep the name check; extensions may share a name
+        // with a field or each other (the C core identifies them by number
+        // only, and their full names differ by scope).
+        var regularNames = new HashSet<string>();
+        foreach (var f in fs)
+        {
+            if (f.FullName is null && !regularNames.Add(f.Name))
+            {
+                throw new CoreException("duplicate field name " + f.Name + " in " + d.FullName);
+            }
+        }
         d.ByName = [];
         for (var i = 0; i < fs.Count; i++)
         {
@@ -1317,35 +1371,49 @@ internal sealed class Builder
 
     private void FinishTransitive()
     {
-        var changed = true;
-        while (changed)
+        // Reverse BFS from the defs that carry a Required field: a chain of
+        // referencing messages propagates one step per pass in the old
+        // fixpoint loop, which is O(n^2) on a long reference chain.
+        var rev = new Dictionary<MsgDef, List<MsgDef>>();
+        foreach (var d in _schema.Messages.Values)
         {
-            changed = false;
-            foreach (var d in _schema.Messages.Values)
+            foreach (var f in d.Fields)
             {
-                if (!d.DeepRequired && NeedsRequired(d))
+                if (f.Kind is K.Message or K.Group && f.MsgType is not null)
                 {
-                    d.DeepRequired = true;
-                    changed = true;
+                    if (!rev.TryGetValue(f.MsgType, out var preds))
+                    {
+                        rev[f.MsgType] = preds = [];
+                    }
+                    preds.Add(d);
                 }
             }
         }
-    }
-
-    private static bool NeedsRequired(MsgDef d)
-    {
-        foreach (var f in d.Fields)
+        var queue = new Queue<MsgDef>();
+        foreach (var d in _schema.Messages.Values)
         {
-            if (f.Presence == Presence.Required)
+            if (d.HasRequired && !d.DeepRequired)
             {
-                return true;
-            }
-            if (f.Kind is K.Message or K.Group && f.MsgType is not null && f.MsgType.DeepRequired)
-            {
-                return true;
+                d.DeepRequired = true;
+                queue.Enqueue(d);
             }
         }
-        return false;
+        while (queue.Count > 0)
+        {
+            var x = queue.Dequeue();
+            if (!rev.TryGetValue(x, out var preds))
+            {
+                continue;
+            }
+            foreach (var p in preds)
+            {
+                if (!p.DeepRequired)
+                {
+                    p.DeepRequired = true;
+                    queue.Enqueue(p);
+                }
+            }
+        }
     }
 }
 
@@ -1357,6 +1425,7 @@ public static class Descriptor
     /// <summary>Parses and links a FileDescriptorSet into a compiled schema.</summary>
     public static CoreSchema LoadSchema(byte[] bytes, Limits? limits = null)
     {
+        ArgumentNullException.ThrowIfNull(bytes);
         Limits.CheckBytes(limits, bytes.Length, "descriptor set");
         List<PFile> files;
         try

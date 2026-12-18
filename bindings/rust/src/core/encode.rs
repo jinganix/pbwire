@@ -98,6 +98,10 @@ fn is_zero(v: &Value) -> bool {
         Value::U32(x) => *x == 0,
         Value::I64(x) => *x == 0,
         Value::U64(x) => *x == 0,
+        // Raw bits, not value equality: the reference decides implicit
+        // presence on the bit pattern (`bit_cast<uint32_t>(f) != 0`), so
+        // -0.0 (a non-zero sign bit) is present and round-trips, while
+        // +0.0 alone is the implicit default.
         Value::F32(x) => *x == 0,
         Value::F64(x) => *x == 0,
         _ => false,

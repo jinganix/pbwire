@@ -69,7 +69,12 @@ pub const Schema = struct {
     }
 
     pub fn fromBytesLimits(alloc: std.mem.Allocator, bytes: []const u8, limits: Limits) !Schema {
-        const core = descriptor.loadSchema(alloc, bytes, limits) catch return Error.InvalidData;
+        // A byte-cap rejection stays LimitExceeded (the caller can shed or
+        // retry); every other load failure is malformed input.
+        const core = descriptor.loadSchema(alloc, bytes, limits) catch |err| switch (err) {
+            error.LimitExceeded => return Error.LimitExceeded,
+            else => return Error.InvalidData,
+        };
         return .{ .core = core };
     }
 

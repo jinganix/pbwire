@@ -96,6 +96,7 @@ void main(List<String> args) {
   _matrix3Object();
   _matrix3Decode();
   _matrix2();
+  _closedEnum();
   _groups();
   _oneof();
   _unknowns();
@@ -165,6 +166,15 @@ void _matrix2() {
   // first field of the fixture is `id`, so drop it.
   check(statusOf(() => type.decode(Uint8List.sublistView(bin, 2))) == 6,
       'a missing required field fails with status 6');
+}
+
+void _closedEnum() {
+  final type = typeOf('matrix2.desc', 'structtest.Scalars2');
+  // id (required) = 1, then shade (closed proto2 enum) = 9 (undeclared).
+  final wire = u8([0x08, 0x01, 0x40, 0x09]);
+  final m = type.decode(wire);
+  check(getField(m, 'shade') == null, 'closed enum unknown leaves the field');
+  check(same(type.encode(m), wire), 'closed enum unknown re-emits verbatim');
 }
 
 void _groups() {
@@ -296,12 +306,23 @@ void _limits() {
   final bin = fixture('matrix3.bin');
   check(statusOf(() => type.decode(bin, const Limits(maxBytes: 10))) == 5,
       'the byte cap fails with status 5');
-  check(
-      same(
-          type.encode(
-              type.decode(bin, Limits(maxBytes: bin.length))),
-          bin),
+  check(same(type.encode(type.decode(bin, Limits(maxBytes: bin.length))), bin),
       'a cap at the exact size still decodes');
+  // A negative cap is rejected, never read as "no cap" (the wire length of
+  // bin far exceeds any sane reading of -1 as a bound).
+  check(statusOf(() => type.decode(bin, const Limits(maxBytes: -1))) != null,
+      'negative maxBytes rejected');
+  check(statusOf(() => type.decode(bin, const Limits(maxDepth: -1))) != null,
+      'negative maxDepth rejected');
+  // decodeSlice bounds are validated, not indexed through.
+  check(
+      statusOf(() => type.decodeSlice(bin, -1, 4)) != null, 'decodeSlice negative offset rejected');
+  check(
+      statusOf(() => type.decodeSlice(bin, 0, -1)) != null, 'decodeSlice negative length rejected');
+  check(
+      statusOf(() => type.decodeSlice(bin, 4, bin.length)) != null, 'decodeSlice overrun rejected');
+  check(same(type.encode(type.decodeSlice(bin, 0, bin.length)), bin),
+      'decodeSlice of the whole buffer round-trips');
 
   // A self-nesting message from a synthetic descriptor: eight levels of `kid`
   // must be rejected by a cap of four and accepted by the default.
@@ -362,20 +383,32 @@ void _limits() {
       pastCap,
     ]);
   }
-  check(statusOf(() => deep.decode(pastCap)) == 4,
-      '101 nestings trip the cap');
+  check(statusOf(() => deep.decode(pastCap)) == 4, '101 nestings trip the cap');
+
+  // Cycles in the plain-map surface hit the same cap instead of the stack:
+  // a cyclic map recurses in fromObject, a cyclic Msg tree in toObject.
+  final cyclic = <String, Object?>{};
+  cyclic['kid'] = cyclic;
+  check(statusOf(() => deep.encodeObject(cyclic)) != null,
+      'a cyclic plain map is rejected, not a stack overflow');
+  final cycMsg = deep.newMessage();
+  cycMsg.v[0] = cycMsg;
+  check(statusOf(() => toObject(cycMsg)) != null, 'a cyclic Msg tree is rejected by toObject');
+  check(
+      deep.encodeObject({
+        'kid': {'kid': <String, Object?>{}}
+      }).isNotEmpty,
+      'finite nested maps still encode');
 }
 
 void _mapsAndExtensions() {
   final maps = typeOf('maptest.desc', 'structtest.Maps');
   final mapBin = fixture('maptest.bin');
-  check(same(maps.encode(maps.decode(mapBin)), mapBin),
-      'maptest fixture round trips');
+  check(same(maps.encode(maps.decode(mapBin)), mapBin), 'maptest fixture round trips');
 
   final ext = typeOf('extensiontest.desc', 'exttest.HasExt');
   final extBin = fixture('extensiontest.bin');
-  check(same(ext.encode(ext.decode(extBin)), extBin),
-      'extensiontest fixture round trips');
+  check(same(ext.encode(ext.decode(extBin)), extBin), 'extensiontest fixture round trips');
 }
 
 void _rawPayload() {

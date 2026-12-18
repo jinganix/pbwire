@@ -567,14 +567,21 @@ pack_bytes(ErlNifEnv *env, ERL_NIF_TERM term, ep_enc_t *enc, ep_field_t *field)
 }
 
 static inline ERL_NIF_TERM
-pack_string_list(ErlNifEnv *env, ERL_NIF_TERM term, ep_enc_t *enc, ep_field_t *field)
+pack_string_list(ErlNifEnv *env, ERL_NIF_TERM term, ep_enc_t *enc, ep_field_t *field, uint32_t depth)
 {
     ErlNifBinary bin;
     ERL_NIF_TERM head, tail, ret;
 
+    /* Nested iolists recurse here; an attacker-built term can nest
+     * arbitrarily deep, so cap the C recursion instead of overflowing
+     * the scheduler stack. */
+    if (depth >= EP_MAX_DECODE_DEPTH) {
+        raise_exception(env, term);
+    }
+
     while (enif_get_list_cell(env, term, &head, &tail)) {
         if (enif_is_list(env, head)) {
-            check_ret(ret, pack_string_list(env, head, enc, field));
+            check_ret(ret, pack_string_list(env, head, enc, field, depth + 1));
         } else if (enif_is_binary(env, head) && enif_inspect_binary(env, head, &bin)) {
             if (bin.size > 0) {
                 enc_reserve(env, enc, bin.size);
@@ -636,7 +643,7 @@ pack_string(ErlNifEnv *env, ERL_NIF_TERM term, ep_enc_t *enc, ep_field_t *field)
                 p++;
             }
         } else {
-            check_ret(ret, pack_string_list(env, term, enc, field));
+            check_ret(ret, pack_string_list(env, term, enc, field, 0));
         }
 
         payload_len = (size_t)(enc->p - (enc->mem + length_at + MAX_UINT64_ENCODED_SIZE));
@@ -913,7 +920,7 @@ pack_field(ErlNifEnv *env, ERL_NIF_TERM term, ep_enc_t *enc, ep_field_t *field)
 }
 
 static inline ERL_NIF_TERM
-pack_unknown_item(ErlNifEnv *env, ERL_NIF_TERM item, ep_enc_t *enc)
+pack_unknown_item(ErlNifEnv *env, ERL_NIF_TERM item, ep_enc_t *enc, uint32_t depth)
 {
     int32_t arity;
     const ERL_NIF_TERM *array;
@@ -975,6 +982,12 @@ pack_unknown_item(ErlNifEnv *env, ERL_NIF_TERM item, ep_enc_t *enc)
         }
         enc->p += bin.size;
     } else if (array[0] == state->atom_group) {
+        /* Group items recurse; decoded unknowns never nest past
+         * EP_MAX_GROUP_DEPTH, so hand-built terms beyond it raise
+         * instead of overflowing the C stack. */
+        if (depth >= EP_MAX_GROUP_DEPTH) {
+            raise_exception(env, item);
+        }
         if (!enif_is_list(env, array[2])) {
             raise_exception(env, item);
         }
@@ -982,7 +995,7 @@ pack_unknown_item(ErlNifEnv *env, ERL_NIF_TERM item, ep_enc_t *enc)
         *(enc->sentinel) |= WIRE_TYPE_START_GROUP;
         head = array[2];
         while (enif_get_list_cell(env, head, &head, &tail)) {
-            check_ret(ret, pack_unknown_item(env, head, enc));
+            check_ret(ret, pack_unknown_item(env, head, enc, depth + 1));
             head = tail;
         }
         check_ret(ret, check_proper_list_tail(env, tail));
@@ -1007,7 +1020,7 @@ pack_unknown_fields(ErlNifEnv *env, ERL_NIF_TERM term, ep_enc_t *enc)
     }
 
     while (enif_get_list_cell(env, term, &head, &tail)) {
-        check_ret(ret, pack_unknown_item(env, head, enc));
+        check_ret(ret, pack_unknown_item(env, head, enc, 0));
         term = tail;
     }
 
@@ -1077,7 +1090,9 @@ encode(ErlNifEnv *env, ERL_NIF_TERM term, ep_tdata_t *tdata)
      * Cache entries store only payload field count, so validate arity-1.
      */
     spot->node = get_node_by_name(spot->array[0], state->cache);
-    if (spot->node == NULL || arity <= 0 || (uint32_t)(arity - 1) != spot->node->size) {
+    /* Only msg/group nodes carry ep_field_t fields; an enum node at the
+     * top would be walked with the wrong stride and read out of bounds. */
+    if (spot->node == NULL || (spot->node->n_type != node_msg && spot->node->n_type != node_group) || arity <= 0 || (uint32_t)(arity - 1) != spot->node->size) {
         raise_exception(env, spot->array[0]);
     }
     (spot->array)++;

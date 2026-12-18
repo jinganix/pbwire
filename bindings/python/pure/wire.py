@@ -56,7 +56,7 @@ class Writer:
 
 
 class Reader:
-    """Cursor over an input slice. Reset per decode, never allocated per call."""
+    """Cursor over an input slice, allocated fresh per decode."""
 
     __slots__ = ("b", "pos", "end", "cap")
 

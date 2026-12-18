@@ -164,8 +164,9 @@ too, which is how protobuf's wire format works).
 
 ## Ownership and threads
 
-A `Schema` and a root `Message` own native memory: `close` frees it, and a
-finalizer catches the ones that are not closed. A `MsgType` keeps its
+A `Schema` owns native memory and is freed by its GC finalizer (`close` on
+it is a no-op); a root `Message` owns its tree and must be closed
+explicitly -- there is no finalizer on it, so an unclosed root leaks. A `MsgType` keeps its
 `Schema` (and a `Message` its `MsgType`, a nested message its parent)
 reachable, so garbage collection cannot free the schema under a live handle;
 an explicit `close` is still the caller's promise that nothing else uses it.

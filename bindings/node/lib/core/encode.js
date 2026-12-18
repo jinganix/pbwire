@@ -16,8 +16,12 @@ exports.encode = encode;
 const descriptor_1 = require("./descriptor");
 const tree_1 = require("./tree");
 const wire_1 = require("./wire");
-/* One workspace buffer: an encode pays no allocation but the result copy. */
+/* One workspace buffer: an encode pays no allocation but the result copy.
+ * A getter on the source object runs user JS mid-walk; a reentrant encode
+ * would reset `pos` under the outer walk and silently corrupt its bytes, so
+ * the workspace is single-entry and a reentrant call fails loudly instead. */
 const WORKSPACE = new wire_1.W();
+let workspaceBusy = false;
 const TE = new TextEncoder();
 /** Char count at and above which `TextEncoder.encodeInto` beats the JS loop
  * (measured crossover ~20-40 chars; 64 stays clearly in the win zone). */
@@ -29,10 +33,19 @@ function encodeObjectDirect(def, obj) {
     if (obj === null || typeof obj !== 'object') {
         throw new wire_1.CoreError(def.fullName + ': needs an object');
     }
+    if (workspaceBusy) {
+        throw new wire_1.CoreError('reentrant encode');
+    }
     const w = WORKSPACE;
-    w.pos = 0;
-    encodeDirect(def, obj, w, 0);
-    return w.b.slice(0, w.pos);
+    workspaceBusy = true;
+    try {
+        w.pos = 0;
+        encodeDirect(def, obj, w, 0);
+        return w.b.slice(0, w.pos);
+    }
+    finally {
+        workspaceBusy = false;
+    }
 }
 /**
  * Fused build+encode: the `fromObject` conversion and the `encodeInto` field
@@ -42,6 +55,11 @@ function encodeObjectDirect(def, obj) {
  * — and the failures — are identical.
  */
 function encodeDirect(def, src, w, depth) {
+    // Same refusal as the tree path's fromObject: a non-object nested value
+    // (42, null) must fail here too, not encode as an empty message.
+    if (src === null || typeof src !== 'object') {
+        throw new wire_1.CoreError(def.fullName + ': needs an object');
+    }
     if (depth > wire_1.MAX_DEPTH) {
         throw new wire_1.CoreError('nesting exceeds ' + wire_1.MAX_DEPTH, 4);
     }
@@ -154,7 +172,7 @@ function writeDirectRep(w, def, f, v, depth) {
     try {
         arr = new Array(v.length);
         for (let i = 0; i < v.length; i++) {
-            arr[i] = (0, tree_1.fromJs)(f, v[i]);
+            arr[i] = (0, tree_1.fromJs)(f, v[i], depth + 1);
         }
     }
     catch (e) {
@@ -182,7 +200,7 @@ function writeDirectMessage(w, def, f, v, depth) {
         // Groups are rare: build the tree and use the shared path.
         let m;
         try {
-            m = (0, tree_1.fromObject)(f.msgType, v);
+            m = (0, tree_1.fromObject)(f.msgType, v, depth + 1);
         }
         catch (e) {
             throw wrapFieldError(def, f, e);
@@ -240,10 +258,19 @@ function writerForKind(kind) {
     return t;
 }
 function encode(m) {
+    if (workspaceBusy) {
+        throw new wire_1.CoreError('reentrant encode');
+    }
     const w = WORKSPACE;
-    w.pos = 0;
-    encodeInto(m, w, 0);
-    return w.b.slice(0, w.pos);
+    workspaceBusy = true;
+    try {
+        w.pos = 0;
+        encodeInto(m, w, 0);
+        return w.b.slice(0, w.pos);
+    }
+    finally {
+        workspaceBusy = false;
+    }
 }
 function isZero(v) {
     return v === 0 || v === 0n;

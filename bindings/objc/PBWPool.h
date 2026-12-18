@@ -28,7 +28,10 @@ NS_ASSUME_NONNULL_BEGIN
 /* Exclusive use until released; nil when out of memory. */
 - (nullable PBWContext *)acquire;
 
-/* Releases a context from -acquire back to the freelist (already reset). */
+/* Releases a context from -acquire back to the freelist (already reset).
+ * Releasing a context this pool did not hand out (a standalone one, or
+ * another pool's) is a no-op: the wrapper stays live for its real owner.
+ * Dropping an acquired wrapper without releasing returns it here too. */
 - (void)releaseContext:(PBWContext *)context;
 
 /* Idle contexts held now (sizing/debugging, the printf side). */

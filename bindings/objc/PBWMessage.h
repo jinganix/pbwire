@@ -14,7 +14,9 @@
    A message owns the C tree it was created from (messageByName:, decode:) and
    frees it in -dealloc. A nested message is a view into its parent's tree: it
    does not free anything, and it retains the parent so the view cannot outlive
-   the storage. */
+   the storage. Clearing or replacing the field frees the subtree, though:
+   a view of a cleared/replaced field reads as absent (nil/No) and fails to
+   encode instead of following the freed tree. */
 
 #import <Foundation/Foundation.h>
 
@@ -48,7 +50,8 @@ NS_ASSUME_NONNULL_BEGIN
 /* Store a value of a singular field, replacing the previous one; nil clears
  * it. Accepted classes: NSNumber for numeric/bool/enum fields, NSString for
  * string (written as UTF-8) and NSData for bytes. Fails with PBW_ERR_TYPE for
- * another class, an out-of-range 32-bit value, or a message field (use
+ * another class, a floating-point NSNumber for an integer field, an
+ * out-of-range 32-bit value, or a message field (use
  * addMessageForField:); PBW_ERR_NOT_FOUND for an unknown field; and
  * PBW_ERR_INVALID for a repeated field (use addValue:forField:error:). */
 - (BOOL)setValue:(nullable id)value
@@ -64,7 +67,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSUInteger)countForField:(NSString *)name;
 
 /* Every item of a repeated field as an NSArray (same objects as
- * valueForField:atIndex:); nil when the field is not repeated. */
+ * valueForField:atIndex:); nil when the field is not repeated. Items that
+ * read as nil (a string element with invalid UTF-8) are omitted, since an
+ * NSArray cannot hold nil: prefer atIndex: when positions must line up
+ * with countForField:. */
 - (nullable NSArray *)valuesForField:(NSString *)name;
 
 /* Replaces a repeated field with the items of an array (nil clears it).
@@ -81,8 +87,10 @@ NS_ASSUME_NONNULL_BEGIN
 
 /* Replaces a map field with the entries of a dictionary (nil clears it).
  * Keys are NSString for string keys and NSNumber otherwise; values follow
- * setValue:forField:error:. A NO return can leave the field partially
- * written (the old entries are cleared first). */
+ * setValue:forField:error:, except that a message-valued map takes a
+ * PBWMessage of the value type (the shape entriesForField: returns). A NO
+ * return can leave the field partially written (the old entries are
+ * cleared first). */
 - (BOOL)setEntries:(nullable NSDictionary *)entries
           forField:(NSString *)name
              error:(NSError **)error;
@@ -211,7 +219,9 @@ NS_ASSUME_NONNULL_BEGIN
  * The retained wrapper keeps the workspace alive, but NOT its contents: the
  * message becomes invalid on the context's next reset (including the implicit
  * reset of -[PBWPool releaseContext:]), which frees the chunks it points into.
- * It is read-only: setters fail the way the C API fails them. */
+ * It is read-only: setters fail the way the C API fails them, clearing a
+ * field included (a nil setValue:/empty setValues:/setEntries: is an error,
+ * not a silent no-op). */
 - (nullable PBWMessage *)decode:(NSData *)data
                     withContext:(PBWContext *)context
                           error:(NSError **)error;

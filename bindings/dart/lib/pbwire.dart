@@ -258,6 +258,8 @@ final class PbwireLibrary {
         schemaError =
             lib.lookupFunction<_SchemaErrorNative, _SchemaErrorDart>('pbw_schema_error'),
         schemaFind = lib.lookupFunction<_SchemaFindNative, _SchemaFindDart>('pbw_schema_find'),
+        descriptorIsEnum =
+            lib.lookupFunction<_Int32Native, _Int32Dart>('pbw_descriptor_is_enum'),
         descriptorName =
             lib.lookupFunction<_NameNative, _NameDart>('pbw_descriptor_name'),
         findField =
@@ -402,6 +404,7 @@ final class PbwireLibrary {
   final _SchemaFreeDart schemaFree;
   final _SchemaErrorDart schemaError;
   final _SchemaFindDart schemaFind;
+  final _Int32Dart descriptorIsEnum;
   final _NameDart descriptorName;
   final _FindFieldDart findField;
   final _NameDart fieldName;
@@ -512,7 +515,14 @@ Pointer<Uint8> _copyIn(List<int> bytes) {
     return nullptr.cast();
   }
   final buf = malloc<Uint8>(bytes.length);
-  buf.asTypedList(bytes.length).setAll(0, bytes);
+  try {
+    buf.asTypedList(bytes.length).setAll(0, bytes);
+  } catch (_) {
+    // A List<int> element outside 0..255 throws here; free the copy or
+    // every rejected call leaks it.
+    malloc.free(buf);
+    rethrow;
+  }
   return buf;
 }
 
@@ -529,6 +539,11 @@ final class Schema {
   Pointer<Void> _handle;
   bool _closed = false;
 
+  /// Visits in flight on this schema: pbw_visit_limits walks the descriptor
+  /// table, so freeing it from inside a visit callback (the one place user
+  /// code runs mid-call) would leave the C scan reading freed memory.
+  int _visitDepth = 0;
+
   void _ensureOpen() {
     if (_closed || _handle == nullptr) {
       throw PbwireException(-1, 'schema is closed');
@@ -541,7 +556,11 @@ final class Schema {
     if (!file.existsSync()) {
       throw PbwireException(-1, 'cannot read $path');
     }
-    return Schema.fromBytes(file.readAsBytesSync());
+    try {
+      return Schema.fromBytes(file.readAsBytesSync());
+    } on FileSystemException catch (e) {
+      throw PbwireException(-1, 'cannot read $path: ${e.message}');
+    }
   }
 
   /// Loads descriptor-set bytes; use `--include_imports` so every type resolves.
@@ -614,6 +633,9 @@ final class Schema {
       if (status != 0) {
         throw _statusError(status);
       }
+      if (inDesc.value == nullptr || outDesc.value == nullptr) {
+        throw PbwireException(-1, 'service resolve: no type returned');
+      }
       return (input: Type._(this, inDesc.value), output: Type._(this, outDesc.value));
     } finally {
       malloc.free(svc);
@@ -632,6 +654,9 @@ final class Schema {
       if (desc == nullptr) {
         throw PbwireException(-1, 'no such message type: $fullName');
       }
+      if (_lib.descriptorIsEnum(desc) != 0) {
+        throw PbwireException(-1, '$fullName is an enum, not a message');
+      }
       return Type._(this, desc);
     } finally {
       malloc.free(name);
@@ -639,6 +664,9 @@ final class Schema {
   }
 
   void close() {
+    if (_visitDepth > 0) {
+      throw PbwireException(-1, 'schema cannot be closed during a visit callback');
+    }
     if (_handle != nullptr) {
       _closed = true;
       _finalizer.detach(this);
@@ -791,13 +819,22 @@ final class Type {
       // the outer scan must still find its own state afterwards.
       final previous = _visitUser;
       _visitUser = state;
+      _schema._visitDepth++;
       try {
-        final status = _lib.visit(_desc, data.cast(), wire.length,
-            limits.cast(), native.nativeFunction, nullptr, failOff);
+        final status = _lib.visit(_desc, data.cast(), wire.length, limits.cast(),
+            native.nativeFunction, nullptr, failOff);
+        /* A callback exception travels back in the state (the C side only
+         * sees the stop), and must surface as itself, not as a visit
+         * status. */
+        final error = state.error;
+        if (error != null) {
+          Error.throwWithStackTrace(error, state.stackTrace ?? StackTrace.current);
+        }
         if (status != 0 && !state.stopped) {
           throw _statusError(status);
         }
       } finally {
+        _schema._visitDepth--;
         _visitUser = previous;
       }
     } finally {
@@ -875,10 +912,12 @@ final class Type {
     final data = _copyIn(payload);
     final out = calloc<Pointer<Void>>();
     try {
-      final status =
-          _lib.anyPack(_desc, url, data.cast(), payload.length, out);
+      final status = _lib.anyPack(_desc, url, data.cast(), payload.length, out);
       if (status != 0) {
         throw _statusError(status);
+      }
+      if (out.value == nullptr) {
+        throw PbwireException(-1, 'anyPack: no message returned');
       }
       return Message._root(this, out.value);
     } finally {
@@ -900,6 +939,9 @@ final class Type {
       if (status != 0) {
         throw _statusError(status);
       }
+      if (out.value == nullptr) {
+        throw PbwireException(-1, 'timestampFromMillis: no message returned');
+      }
       return Message._root(this, out.value);
     } finally {
       calloc.free(out);
@@ -916,15 +958,30 @@ final class Type {
       if (status != 0) {
         throw _statusError(status);
       }
+      if (out.value == nullptr) {
+        throw PbwireException(-1, 'durationFromMillis: no message returned');
+      }
       return Message._root(this, out.value);
     } finally {
       calloc.free(out);
     }
   }
 
+  /// The field belongs to this type (same schema, same descriptor): the
+  /// number-based calls (setMessage/clear) would otherwise act on a
+  /// same-numbered field of this type when handed another type's Field,
+  /// mutating before any kind check could reject it.
+  Field _ownField(Field field) {
+    if (!identical(field._type._schema, _schema) || field._type._desc != _desc) {
+      throw PbwireException(-1, 'field belongs to a different message type');
+    }
+    return field;
+  }
+
   /// The message type of a MESSAGE/GROUP field, for nested access.
   Type? nestedType(Field field) {
     _ensureOpen();
+    _ownField(field);
     final desc = _lib.fieldMessageType(field._ptr);
     return desc == nullptr ? null : Type._(_schema, desc);
   }
@@ -954,28 +1011,40 @@ class _VisitState {
   final Type type;
   final bool Function(VisitField field) cb;
   bool stopped = false;
+  Object? error;
+  StackTrace? stackTrace;
 }
 
 _VisitState? _visitUser;
 
-int _visitTrampoline(Pointer<Void> ud, Pointer<Void> field, int number,
-    int wireType, Pointer<_VisitValue> value) {
+int _visitTrampoline(
+    Pointer<Void> ud, Pointer<Void> field, int number, int wireType, Pointer<_VisitValue> value) {
   final state = _visitUser;
   if (state == null) {
     return 1;
   }
-  final v = value.ref;
-  Uint8List? data;
-  if (v.data != nullptr) {
-    data = Uint8List.fromList(
-        v.data.asTypedList(v.len)); // copied: the wire outlives the callback
-  }
-  final name = field == nullptr ? '' : _lib.fieldName(field).toDartString();
-  if (!state.cb(VisitField(name, number, wireType, v.u64, data))) {
+  try {
+    final v = value.ref;
+    Uint8List? data;
+    if (v.data != nullptr) {
+      data =
+          Uint8List.fromList(v.data.asTypedList(v.len)); // copied: the wire outlives the callback
+    }
+    final name = field == nullptr ? '' : _lib.fieldName(field).toDartString();
+    if (!state.cb(VisitField(name, number, wireType, v.u64, data))) {
+      state.stopped = true;
+      return 1;
+    }
+    return 0;
+  } catch (e, st) {
+    /* NativeCallable would otherwise turn a callback throw into the bare
+     * exceptionalReturn (default 1) and lose the real error; park it and
+     * let visit() rethrow it after the C scan unwinds. */
+    state.error = e;
+    state.stackTrace = st;
     state.stopped = true;
     return 1;
   }
-  return 0;
 }
 
 final class Field {
@@ -1014,7 +1083,8 @@ final class Field {
 
 /// One dynamic message. A root owns its tree; a nested message borrows it.
 final class Message {
-  Message._(this._type, this._handle, this._owned, this._parent) {
+  Message._(this._type, this._handle, this._owned, this._parent, this._epoch, this._parentEpoch,
+      this._cells) {
     if (_owned) {
       _finalizer.attach(this, _handle, detach: this);
     }
@@ -1025,16 +1095,40 @@ final class Message {
   final Type _type;
 
   /// Keeps the parent (and its tree) alive while a nested message is in use.
-  // ignore: unused_field
   final Message? _parent;
   final bool _owned;
   Pointer<Void> _handle;
 
-  static Message _root(Type type, Pointer<Void> handle) =>
-      Message._(type, handle, true, null);
+  /// Bumped by every successful mutation of this message (set/clear/
+  /// setMessage). A view or Value taken earlier snapshots its parent's (or
+  /// owner's) epoch and refuses to read once it moves: clear/replace frees
+  /// the native subtree the view points into (and a later allocation can
+  /// hand the same address to a new subtree), and appending to a repeated
+  /// field can move its element array. The parent-chain close check alone
+  /// cannot see any of that.
+  ///
+  /// The epoch is a one-element cell shared by every wrapper of the same
+  /// native message under one root (registered by native address on the
+  /// root): getMessage twice returns two wrappers for one subtree, and a
+  /// mutation through the second must invalidate views taken through the
+  /// first, or they read freed memory.
+  final List<int> _epoch;
+  final int _parentEpoch;
 
-  static Message _view(Type type, Pointer<Void> handle, Message parent) =>
-      Message._(type, handle, false, parent);
+  /// Epoch cells by native address; only the root wrapper carries the map.
+  final Map<int, List<int>>? _cells;
+
+  static Message _root(Type type, Pointer<Void> handle) =>
+      Message._(type, handle, true, null, [0], -1, <int, List<int>>{});
+
+  static Message _view(Type type, Pointer<Void> handle, Message parent) {
+    var top = parent;
+    while (top._parent != null) {
+      top = top._parent!;
+    }
+    final cell = top._cells!.putIfAbsent(handle.address, () => [0]);
+    return Message._(type, handle, false, parent, cell, parent._epoch[0], null);
+  }
 
   Type get type => _type;
 
@@ -1052,36 +1146,52 @@ final class Message {
         throw PbwireException(-1, 'parent message is closed');
       }
     }
+    /* Every ancestor link must still see the epoch its child snapshot at
+     * creation; a mismatch anywhere up the chain means a subtree on the
+     * path was cleared, replaced or appended to after this view was
+     * taken. This message's own mutations bump its own epoch, which no
+     * link compares against itself. */
+    for (Message? c = this; c != null && c._parent != null; c = c._parent) {
+      if (c._parentEpoch != c._parent!._epoch[0]) {
+        throw PbwireException(-1, 'message changed since this view was taken');
+      }
+    }
   }
 
   /* ---------------------------------------------------------------- setting */
 
-  /// Any integer or enum field; the value is stored as raw 64-bit bits.
-  Message setInt(Object field, int value) =>
-      _store(_resolve(field), _lib.valueNewInt(value));
-
-  Message setBool(Object field, bool value) =>
-      _store(_resolve(field), _lib.valueNewBool(value ? 1 : 0));
-
-  Message setFloat(Object field, double value) =>
-      _store(_resolve(field), _lib.valueNewFloat(value));
-
-  Message setDouble(Object field, double value) =>
-      _store(_resolve(field), _lib.valueNewDouble(value));
-
-  Message setString(Object field, String value) {
-    final native = value.toNativeUtf8();
-    try {
-      return _store(_resolve(field), _lib.valueNewString(native));
-    } finally {
-      malloc.free(native);
-    }
+  /* Every setter resolves and checks the message and field before creating
+   * the native value: a value created for a closed message (or a field of a
+   * closed schema) would leak, since _store only frees values it rejects
+   * itself. */
+  Field _prepare(Object field) {
+    final resolved = _resolve(field);
+    _check();
+    resolved._check();
+    return resolved;
   }
 
+  /// Any integer or enum field; the value is stored as raw 64-bit bits.
+  Message setInt(Object field, int value) => _store(_prepare(field), _lib.valueNewInt(value));
+
+  Message setBool(Object field, bool value) =>
+      _store(_prepare(field), _lib.valueNewBool(value ? 1 : 0));
+
+  Message setFloat(Object field, double value) =>
+      _store(_prepare(field), _lib.valueNewFloat(value));
+
+  Message setDouble(Object field, double value) =>
+      _store(_prepare(field), _lib.valueNewDouble(value));
+
+  // A protobuf string may contain an embedded NUL: store it through the
+  // length-delimited bytes constructor, not the C-string one.
+  Message setString(Object field, String value) => setBytes(field, utf8.encode(value));
+
   Message setBytes(Object field, List<int> value) {
+    final resolved = _prepare(field);
     final data = _copyIn(value);
     try {
-      return _store(_resolve(field), _lib.valueNewBytes(data.cast(), value.length));
+      return _store(resolved, _lib.valueNewBytes(data.cast(), value.length));
     } finally {
       if (data != nullptr) {
         malloc.free(data);
@@ -1098,6 +1208,7 @@ final class Message {
     if (ptr == nullptr || type == null) {
       throw PbwireException(-1, 'set ${resolved.name}: not a message field');
     }
+    _epoch[0]++; // creating/appending a subtree may move earlier views' storage
     return Message._view(type, ptr, this);
   }
 
@@ -1114,12 +1225,14 @@ final class Message {
       _lib.valueFree(value);
       throw PbwireException(status, 'set ${field.name}: ${_statusError(status).message}');
     }
+    _epoch[0]++;
     return this;
   }
 
   void clear(Object field) {
     _check();
     _lib.messageClear(_handle, _resolve(field).number);
+    _epoch[0]++;
   }
 
   /* ---------------------------------------------------------------- reading */
@@ -1154,12 +1267,8 @@ final class Message {
   }
 
   String? getString(Object field) {
-    final value = _value(_resolve(field));
-    if (value == null) {
-      return null;
-    }
-    final ptr = _lib.valueString(value);
-    return ptr == nullptr ? null : ptr.toDartString();
+    final bytes = getBytes(field);
+    return bytes == null ? null : utf8.decode(bytes);
   }
 
   Uint8List? getBytes(Object field) {
@@ -1210,7 +1319,7 @@ final class Message {
     if (item == nullptr) {
       return null;
     }
-    return Value._(item, this, _type.nestedType(resolved));
+    return Value._(item, this, _type.nestedType(resolved), _epoch[0]);
   }
 
   /* ------------------------------------------------------------------- wire */
@@ -1224,9 +1333,23 @@ final class Message {
       if (status != 0) {
         throw _statusError(status);
       }
-      final bytes = Uint8List.fromList(out.value.asTypedList(len.value));
-      _lib.free(out.value.cast());
-      return bytes;
+      final n = len.value;
+      if (n < 0) {
+        throw PbwireException(-1, 'encode: bad length from the core');
+      }
+      if (out.value == nullptr) {
+        if (n == 0) {
+          return Uint8List(0);
+        }
+        throw PbwireException(-1, 'encode: no buffer from the core');
+      }
+      /* Freed in finally: a throw from the copy must not leak the core's
+       * buffer. */
+      try {
+        return Uint8List.fromList(out.value.asTypedList(n));
+      } finally {
+        _lib.free(out.value.cast());
+      }
     } finally {
       calloc.free(out);
       malloc.free(len);
@@ -1234,23 +1357,7 @@ final class Message {
   }
 
   /// Encoded bytes (one allocation by the core, one copy into a Dart list).
-  Uint8List encode() {
-    _check();
-    final out = calloc<Pointer<Uint8>>();
-    final len = malloc<IntPtr>();
-    try {
-      final status = _lib.encode(_handle, out, len);
-      if (status != 0) {
-        throw _statusError(status);
-      }
-      final bytes = Uint8List.fromList(out.value.asTypedList(len.value));
-      _lib.free(out.value.cast());
-      return bytes;
-    } finally {
-      calloc.free(out);
-      malloc.free(len);
-    }
-  }
+  Uint8List encode() => _encodeWith(_lib.encode);
 
   /// Canonical encoding: map entries sorted by key, like the reference.
   Uint8List encodeDeterministic() => _encodeWith(_lib.encodeDeterministic);
@@ -1262,13 +1369,15 @@ final class Message {
   /// move it, so allocate with `package:ffi`'s `malloc`.
   int encodeTo(Pointer<Uint8> out, int cap) {
     _check();
+    if (out == nullptr) {
+      throw ArgumentError.value(out, 'out', 'must not be null');
+    }
     if (cap < 1) {
       throw ArgumentError.value(cap, 'cap', 'needs at least one byte');
     }
     final len = malloc<IntPtr>();
     try {
-      final status =
-          _lib.encodeTo(_handle, out.cast(), cap, len);
+      final status = _lib.encodeTo(_handle, out.cast(), cap, len);
       if (status != 0) {
         throw _statusError(status);
       }
@@ -1298,8 +1407,20 @@ final class Message {
       if (status != 0) {
         throw _statusError(status);
       }
-      final bytes = Uint8List.fromList(out.value.asTypedList(len.value));
-      _lib.free(out.value.cast());
+      final n = len.value;
+      if (n < 0 || (out.value == nullptr && n != 0)) {
+        throw PbwireException(-1, 'printText: bad buffer from the core');
+      }
+      final Uint8List bytes;
+      if (out.value == nullptr) {
+        bytes = Uint8List(0);
+      } else {
+        try {
+          bytes = Uint8List.fromList(out.value.asTypedList(n));
+        } finally {
+          _lib.free(out.value.cast());
+        }
+      }
       return utf8.decode(bytes);
     } finally {
       calloc.free(out);
@@ -1400,7 +1521,7 @@ final class Message {
   }
 
   Field _resolve(Object field) => switch (field) {
-        Field f => f,
+        Field f => _type._ownField(f),
         String name => _type.field(name),
         _ => throw ArgumentError.value(field, 'field', 'Field or field name expected'),
       };
@@ -1408,15 +1529,20 @@ final class Message {
 
 /// A field value; only repeated items need it, hence the tiny surface.
 final class Value {
-  Value._(this._ptr, this._owner, this._type);
+  Value._(this._ptr, this._owner, this._type, this._epoch);
 
   final Pointer<Void> _ptr;
   final Message _owner;
   final Type? _type;
+  final int _epoch;
 
-  /* The value lives in the owner's arena: check it before every read. */
+  /* The value lives in the owner's arena: check it (and that the owner has
+   * not changed since this Value was taken) before every read. */
   Pointer<Void> get _handle {
     _owner._check();
+    if (_epoch != _owner._epoch[0]) {
+      throw PbwireException(-1, 'value is stale: its field changed');
+    }
     return _ptr;
   }
 
@@ -1426,8 +1552,8 @@ final class Value {
   double asDouble() => _lib.valueDouble(_handle);
 
   String? asString() {
-    final ptr = _lib.valueString(_handle);
-    return ptr == nullptr ? null : ptr.toDartString();
+    final bytes = asBytes();
+    return bytes == null ? null : utf8.decode(bytes);
   }
 
   Uint8List? asBytes() {
@@ -1764,6 +1890,11 @@ final class PbwLayoutSchema {
         throw _dartStatus(status);
       }
       _handle = out.value;
+    } catch (_) {
+      /* The constructor will not complete, so no close() can ever release
+       * the name arena: do it here or leak it on every failed load. */
+      _names.releaseAll();
+      rethrow;
     } finally {
       malloc.free(data);
       calloc.free(out);
@@ -1787,10 +1918,64 @@ final class PbwLayoutSchema {
     if (existing != null) {
       return existing;
     }
+    /* The rows and size go to C unchecked and become offsets into the
+     * caller's image: a negative size makes the shim memset that many
+     * bytes, a negative offset reads/writes wild memory. Reject anything
+     * that is not a plausible layout before it crosses the boundary. */
+    if (size <= 0) {
+      throw ArgumentError.value(size, 'size', 'layout size must be positive');
+    }
+    void checkName(String name, String what) {
+      for (final unit in name.codeUnits) {
+        if (unit > 0x7f) {
+          throw ArgumentError.value(name, what, 'proto names are ASCII');
+        }
+      }
+    }
+
+    checkName(message, 'message');
+    for (final row in rows) {
+      if (row.number < 1 || row.number > 536870911) {
+        throw ArgumentError.value(row.number, 'rows', 'field number out of range 1..536870911');
+      }
+      if (row.offset < 0 || row.has < 0 || row.count < 0 || row.cs < 0) {
+        throw ArgumentError.value(
+            row.offset, 'rows', 'offsets (offset/has/count/cs) must be non-negative');
+      }
+      /* Non-negative is not enough: every slot must land inside the image
+       * (has/cs are 4-byte words, count a pointer word; 0 is the absent
+       * sentinel for has/count/cs, never a checked slot). The value slot
+       * has its kind's width (codegen/parser twin: repeated slots are a
+       * pointer, bytes an inline ptr+len pair): offset=size-1 for an
+       * 8-byte kind would otherwise walk off the image in C. */
+      final slotWidth = row.repeated
+          ? 8
+          : switch (row.kind) {
+              PbwKind.boolean => 1,
+              PbwKind.int32 || PbwKind.uint32 || PbwKind.float32 || PbwKind.enumeration => 4,
+              PbwKind.bytes => 16,
+              _ => 8,
+            };
+      /* Subtraction form: `offset + width` wraps on the VM for an offset
+       * near Int.max, which would read as "fits" and hand C an out-of-bounds
+       * slot. offset >= 0 and width <= size are implied by `offset > size -
+       * width` once the right side cannot be negative. */
+      if (row.offset > size - slotWidth ||
+          (row.has != 0 && row.has > size - 4) ||
+          (row.count != 0 && row.count > size - 8) ||
+          (row.cs != 0 && row.cs > size - 4)) {
+        throw ArgumentError.value(
+            row.offset, 'rows', 'field slot lies outside the $size-byte layout');
+      }
+      if (row.type < 0 || row.type > 0xff || row.wire < 0 || row.wire > 0xff) {
+        throw ArgumentError.value(row.type, 'rows', 'type/wire must fit in a byte');
+      }
+      checkName(row.child, 'rows');
+    }
     final native = _names.allocate<Utf8>(message.length + 1);
     native.cast<Uint8>().asTypedList(message.length + 1).setAll(0, message.codeUnits);
-    final raw = _names.allocate<PbwDartRow>(
-        (rows.length == 0 ? 1 : rows.length) * sizeOf<PbwDartRow>());
+    final raw =
+        _names.allocate<PbwDartRow>((rows.length == 0 ? 1 : rows.length) * sizeOf<PbwDartRow>());
     final childNames = <Pointer<Utf8>>[];
     for (var i = 0; i < rows.length; i++) {
       final row = rows[i];
@@ -1858,12 +2043,26 @@ final class PbwType {
   final int size;
 
   Pointer<Void> _handle;
-  final Pointer<Pointer<Uint8>> _out;
-  final Pointer<IntPtr> _outLen;
+  Pointer<Pointer<Uint8>> _out;
+  Pointer<IntPtr> _outLen;
+  bool _closed = false;
+
+  void _checkOpen() {
+    if (_closed || _handle == nullptr || _out == nullptr) {
+      throw PbwireException(-1, 'layout type is closed (its schema closed)');
+    }
+  }
 
   void _release() {
+    if (_closed) {
+      return;
+    }
+    _closed = true;
+    _handle = nullptr;
     calloc.free(_out);
+    _out = nullptr;
     calloc.free(_outLen);
+    _outLen = nullptr;
   }
 }
 
@@ -1876,23 +2075,59 @@ final class PbwArena {
   PbwArena(int wireLength, {int extra = 0})
       : wireLength = wireLength,
         _arenaOffset = (wireLength + 7) & ~7,
-        _arenaBytes = wireLength * 4 + 65536 + extra,
-        _block = malloc<Uint8>(((wireLength + 7) & ~7) + wireLength * 4 + 65536 + extra);
+        _arenaBytes = wireLength * 4 + 65536 + extra {
+    /* The total (aligned wire + 4x arena + slack) sizes one malloc whose
+     * tail the C side writes into: a negative or overflowing length would
+     * allocate a small block and hand C offsets past it. Bound the inputs
+     * so the arithmetic cannot wrap on a 64-bit int. */
+    if (wireLength < 0) {
+      throw ArgumentError.value(wireLength, 'wireLength', 'must be >= 0');
+    }
+    if (extra < 0) {
+      throw ArgumentError.value(extra, 'extra', 'must be >= 0');
+    }
+    const maxTotal = 0x7FFFFFFFFFFFFFFF;
+    if (wireLength > (maxTotal - 65536 - extra - 7) ~/ 5) {
+      throw ArgumentError.value(wireLength, 'wireLength', 'too large for one arena block');
+    }
+    _block = malloc<Uint8>(_arenaOffset + _arenaBytes);
+  }
 
   final int wireLength;
   final int _arenaOffset;
   final int _arenaBytes;
-  final Pointer<Uint8> _block;
+  late final Pointer<Uint8> _block;
+  bool _released = false;
+
+  void _checkUsable() {
+    if (_released) {
+      throw PbwireException(-1, 'PbwArena is released');
+    }
+  }
 
   /// Where `decodeInto` copies the wire bytes (8-byte aligned).
-  Pointer<Uint8> get wire => _block;
+  Pointer<Uint8> get wire {
+    _checkUsable();
+    return _block;
+  }
 
   /// The C bump arena inside the same block (`pbw_struct_arena_new_mem`).
-  Pointer<Uint8> get arena => _block + _arenaOffset;
+  Pointer<Uint8> get arena {
+    _checkUsable();
+    return _block + _arenaOffset;
+  }
 
   int get arenaBytes => _arenaBytes;
 
-  void release() => malloc.free(_block);
+  /// Frees the block. Idempotent: a second release is a no-op, never a
+  /// double free.
+  void release() {
+    if (_released) {
+      return;
+    }
+    _released = true;
+    malloc.free(_block);
+  }
 }
 
 /// One FFI call per op over the generated layout image.
@@ -1902,6 +2137,7 @@ final class PbwireLayout {
   /// Encodes one flat image into wire bytes. The returned list is a fresh
   /// `Uint8List`: the C buffer is reused by the next call of the same type.
   static Uint8List encode<T extends Struct>(Pointer<T> message, PbwType type) {
+    type._checkOpen();
     final status = _dartLib.encode(type._handle, message.cast(), type._out, type._outLen);
     if (status != 0) {
       throw _dartStatus(status);
@@ -1919,9 +2155,10 @@ final class PbwireLayout {
   /// [into] before releasing the arena.
   static void decodeInto<T extends Struct>(
       Uint8List wire, Pointer<T> into, PbwType type, PbwArena arena) {
+    type._checkOpen();
+    arena._checkUsable();
     if (wire.length > arena.wireLength) {
-      throw PbwireException(-1,
-          'wire is ${wire.length} bytes, the arena has ${arena.wireLength}');
+      throw PbwireException(-1, 'wire is ${wire.length} bytes, the arena has ${arena.wireLength}');
     }
     arena.wire.asTypedList(wire.length).setAll(0, wire);
     final status = _dartLib.decode(

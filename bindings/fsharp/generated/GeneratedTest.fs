@@ -77,6 +77,10 @@ let main argv =
     check (m.opt_str = Some "opt") "opt_str"
     check (m.flags = [ true; false; true ]) "flags"
 
+    // A null wire array is a caller error, never a silently empty message
+    // (the same rule the facade's `parse` enforces).
+    check (try Matrix3.Structtest_Scalars3.decode (Unchecked.defaultof<byte[]>) |> ignore; false with :? ArgumentNullException -> true) "null wire not refused"
+
     let empty = Matrix3.Structtest_Scalars3.encode Matrix3.Structtest_Scalars3.defaultValue
     check (empty.Length = 0) "empty generated message encodes to nothing"
     let zero =

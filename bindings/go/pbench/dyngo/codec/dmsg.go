@@ -126,8 +126,12 @@ func (t *DType) Decode(wire []byte) (*DMsg, error) {
 // Encode serializes the tree.
 func (t *DType) Encode(m *DMsg) ([]byte, error) { return m.Encode() }
 
-// Encode serializes the tree into a fresh slice the caller owns.
+// Encode serializes the tree into a fresh slice the caller owns. A nil
+// tree encodes as absent (empty), like the shipped runtime.
 func (m *DMsg) Encode() ([]byte, error) {
+	if m == nil {
+		return []byte{}, nil
+	}
 	t := m.typ.tableFor()
 	cap0 := t.capHint()
 	if cap0 < 256 {
@@ -143,7 +147,12 @@ func (m *DMsg) Encode() ([]byte, error) {
 
 // UnknownBytes returns the fields this message retained that its schema does
 // not declare, as raw wire bytes including their tags.
-func (m *DMsg) UnknownBytes() []byte { return m.unknown }
+func (m *DMsg) UnknownBytes() []byte {
+	if m == nil {
+		return nil
+	}
+	return m.unknown
+}
 
 // buildTable turns the plan into the shared engine's row form. Rows land in
 // field-number order (C4): the engine emits table order, and the wire is

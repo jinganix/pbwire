@@ -4,4 +4,4 @@
 PKG_CPPFLAGS = -I../../../../include -I../../../../src
 VPATH = ../../../../src
 OBJECTS = pbwire_r.o wire.o arena.o schema.o message.o encode.o decode.o \
-	ctx.o descriptor_set.o json.o stream.o
+	ctx.o descriptor_set.o text.o json.o stream.o wkt.o

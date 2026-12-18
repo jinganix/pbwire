@@ -99,6 +99,254 @@ fn deepType(alloc: std.mem.Allocator) !core.Schema {
     return core.Schema.fromBytes(alloc, set);
 }
 
+const FieldSpec = struct {
+    name: []const u8,
+    number_raw: u64,
+    type_: u64,
+    type_name: ?[]const u8 = null,
+    label_raw: u64 = 1,
+    is_packed: ?bool = null,
+    oneof_index: ?u64 = null,
+};
+
+fn buildSet(alloc: std.mem.Allocator, specs: []const FieldSpec) ![]u8 {
+    var msg: std.ArrayListUnmanaged(u8) = .empty;
+    defer msg.deinit(alloc);
+    const mname = try ld(alloc, 1, "M");
+    defer alloc.free(mname);
+    try msg.appendSlice(alloc, mname);
+    for (specs) |s| {
+        var fld: std.ArrayListUnmanaged(u8) = .empty;
+        defer fld.deinit(alloc);
+        const fn_ = try ld(alloc, 1, s.name);
+        defer alloc.free(fn_);
+        try fld.appendSlice(alloc, fn_);
+        const fnum = try vint(alloc, 3, s.number_raw);
+        defer alloc.free(fnum);
+        try fld.appendSlice(alloc, fnum);
+        const flab = try vint(alloc, 4, s.label_raw);
+        defer alloc.free(flab);
+        try fld.appendSlice(alloc, flab);
+        if (s.oneof_index) |oi| {
+            const foi = try vint(alloc, 9, oi);
+            defer alloc.free(foi);
+            try fld.appendSlice(alloc, foi);
+        }
+        if (s.is_packed) |pk| {
+            // FieldOptions.packed (field 2), carried by options (field 8).
+            const opt = try vint(alloc, 2, if (pk) @as(u64, 1) else 0);
+            defer alloc.free(opt);
+            const fopt = try ld(alloc, 8, opt);
+            defer alloc.free(fopt);
+            try fld.appendSlice(alloc, fopt);
+        }
+        const fty = try vint(alloc, 5, s.type_);
+        defer alloc.free(fty);
+        try fld.appendSlice(alloc, fty);
+        if (s.type_name) |tn| {
+            const ftn = try ld(alloc, 6, tn);
+            defer alloc.free(ftn);
+            try fld.appendSlice(alloc, ftn);
+        }
+        const field = try ld(alloc, 2, fld.items);
+        defer alloc.free(field);
+        try msg.appendSlice(alloc, field);
+    }
+    const message = try ld(alloc, 4, msg.items);
+    defer alloc.free(message);
+    var file: std.ArrayListUnmanaged(u8) = .empty;
+    defer file.deinit(alloc);
+    const fname = try ld(alloc, 1, "x.proto");
+    defer alloc.free(fname);
+    try file.appendSlice(alloc, fname);
+    const fsyn = try ld(alloc, 12, "proto3");
+    defer alloc.free(fsyn);
+    try file.appendSlice(alloc, fsyn);
+    try file.appendSlice(alloc, message);
+    return ld(alloc, 1, file.items);
+}
+
+test "malformed descriptors are rejected, not crashed on" {
+    const alloc = std.testing.allocator;
+    // Negative field number (varint 0xFFFFFFFF reads back as i32 -1) and a
+    // number past the 2^29-1 field range: both invalid, neither a panic.
+    {
+        const set = try buildSet(alloc, &.{.{ .name = "a", .number_raw = 0xFFFF_FFFF, .type_ = 5 }});
+        defer alloc.free(set);
+        try std.testing.expectError(core.Error.InvalidData, core.Schema.fromBytes(alloc, set));
+    }
+    {
+        const set = try buildSet(alloc, &.{.{ .name = "a", .number_raw = 536_870_912, .type_ = 5 }});
+        defer alloc.free(set);
+        try std.testing.expectError(core.Error.InvalidData, core.Schema.fromBytes(alloc, set));
+    }
+    // Duplicate field number in one message (the C core rejects at link).
+    {
+        const set = try buildSet(alloc, &.{
+            .{ .name = "a", .number_raw = 1, .type_ = 5 },
+            .{ .name = "b", .number_raw = 1, .type_ = 5 },
+        });
+        defer alloc.free(set);
+        try std.testing.expectError(core.Error.InvalidData, core.Schema.fromBytes(alloc, set));
+    }
+    // Packed on a singular field, and on a repeated non-packable field:
+    // the C core rejects both at link; accepting them would silently
+    // decode the field in its unpacked form instead.
+    {
+        const set = try buildSet(alloc, &.{.{ .name = "a", .number_raw = 1, .type_ = 5, .is_packed = true }});
+        defer alloc.free(set);
+        try std.testing.expectError(core.Error.InvalidData, core.Schema.fromBytes(alloc, set));
+    }
+    {
+        const set = try buildSet(alloc, &.{.{ .name = "a", .number_raw = 1, .type_ = 9, .label_raw = 3, .is_packed = true }});
+        defer alloc.free(set);
+        try std.testing.expectError(core.Error.InvalidData, core.Schema.fromBytes(alloc, set));
+    }
+    // A repeated field cannot be a oneof member (its decode path never
+    // clears a sibling case, so both would encode together).
+    {
+        const set = try buildSet(alloc, &.{.{ .name = "a", .number_raw = 1, .type_ = 5, .label_raw = 3, .oneof_index = 0 }});
+        defer alloc.free(set);
+        try std.testing.expectError(core.Error.InvalidData, core.Schema.fromBytes(alloc, set));
+    }
+    // A message/group/enum field without a type name has nothing to
+    // decode into; the C core rejects it at link.
+    {
+        const set = try buildSet(alloc, &.{.{ .name = "a", .number_raw = 1, .type_ = 11 }});
+        defer alloc.free(set);
+        try std.testing.expectError(core.Error.InvalidData, core.Schema.fromBytes(alloc, set));
+    }
+    {
+        const set = try buildSet(alloc, &.{.{ .name = "a", .number_raw = 1, .type_ = 14 }});
+        defer alloc.free(set);
+        try std.testing.expectError(core.Error.InvalidData, core.Schema.fromBytes(alloc, set));
+    }
+    // A relative type name with a hundred thousand components must fail
+    // cleanly, not recurse until the stack blows.
+    {
+        var tn: std.ArrayListUnmanaged(u8) = .empty;
+        defer tn.deinit(alloc);
+        for (0..50_000) |_| try tn.appendSlice(alloc, "a.");
+        try tn.appendSlice(alloc, "B");
+        const set = try buildSet(alloc, &.{.{ .name = "a", .number_raw = 1, .type_ = 11, .type_name = tn.items }});
+        defer alloc.free(set);
+        try std.testing.expectError(core.Error.InvalidData, core.Schema.fromBytes(alloc, set));
+    }
+}
+
+fn fieldBytes(alloc: std.mem.Allocator, name: []const u8, number: u64, type_: u64, type_name: ?[]const u8, extendee: ?[]const u8) ![]u8 {
+    var fld: std.ArrayListUnmanaged(u8) = .empty;
+    defer fld.deinit(alloc);
+    const fn_ = try ld(alloc, 1, name);
+    defer alloc.free(fn_);
+    try fld.appendSlice(alloc, fn_);
+    if (extendee) |ex| {
+        const fe = try ld(alloc, 2, ex);
+        defer alloc.free(fe);
+        try fld.appendSlice(alloc, fe);
+    }
+    const fnum = try vint(alloc, 3, number);
+    defer alloc.free(fnum);
+    try fld.appendSlice(alloc, fnum);
+    const flab = try vint(alloc, 4, 1);
+    defer alloc.free(flab);
+    try fld.appendSlice(alloc, flab);
+    const fty = try vint(alloc, 5, type_);
+    defer alloc.free(fty);
+    try fld.appendSlice(alloc, fty);
+    if (type_name) |tn| {
+        const ftn = try ld(alloc, 6, tn);
+        defer alloc.free(ftn);
+        try fld.appendSlice(alloc, ftn);
+    }
+    return fld.toOwnedSlice(alloc);
+}
+
+fn extensionSet(alloc: std.mem.Allocator) ![]u8 {
+    // Package ms: Item{x}, Set{regular item #5} plus two holders that each
+    // declare an "item" message extension of Set (#4 and #6), the
+    // MessageSetCorrect shape: same short name, distinct full names.
+    const item_x = try fieldBytes(alloc, "x", 1, 5, null, null);
+    defer alloc.free(item_x);
+    const item_f = try ld(alloc, 2, item_x);
+    defer alloc.free(item_f);
+    const item_nm = try ld(alloc, 1, "Item");
+    defer alloc.free(item_nm);
+    var item_msg: std.ArrayListUnmanaged(u8) = .empty;
+    defer item_msg.deinit(alloc);
+    try item_msg.appendSlice(alloc, item_nm);
+    try item_msg.appendSlice(alloc, item_f);
+    const item = try ld(alloc, 4, item_msg.items);
+    defer alloc.free(item);
+
+    const reg = try fieldBytes(alloc, "item", 5, 11, ".ms.Item", null);
+    defer alloc.free(reg);
+    const reg_f = try ld(alloc, 2, reg);
+    defer alloc.free(reg_f);
+    const set_nm = try ld(alloc, 1, "Set");
+    defer alloc.free(set_nm);
+    var set_msg: std.ArrayListUnmanaged(u8) = .empty;
+    defer set_msg.deinit(alloc);
+    try set_msg.appendSlice(alloc, set_nm);
+    try set_msg.appendSlice(alloc, reg_f);
+    const set = try ld(alloc, 4, set_msg.items);
+    defer alloc.free(set);
+
+    var file: std.ArrayListUnmanaged(u8) = .empty;
+    defer file.deinit(alloc);
+    const fname = try ld(alloc, 1, "ms.proto");
+    defer alloc.free(fname);
+    try file.appendSlice(alloc, fname);
+    const fpkg = try ld(alloc, 2, "ms");
+    defer alloc.free(fpkg);
+    try file.appendSlice(alloc, fpkg);
+    try file.appendSlice(alloc, item);
+    try file.appendSlice(alloc, set);
+
+    for ([_]struct { name: []const u8, number: u64 }{ .{ .name = "HolderA", .number = 4 }, .{ .name = "HolderB", .number = 6 } }) |holder| {
+        const ext = try fieldBytes(alloc, "item", holder.number, 11, ".ms.Item", ".ms.Set");
+        defer alloc.free(ext);
+        const ext_f = try ld(alloc, 6, ext);
+        defer alloc.free(ext_f);
+        const hnm = try ld(alloc, 1, holder.name);
+        defer alloc.free(hnm);
+        var hmsg: std.ArrayListUnmanaged(u8) = .empty;
+        defer hmsg.deinit(alloc);
+        try hmsg.appendSlice(alloc, hnm);
+        try hmsg.appendSlice(alloc, ext_f);
+        const hm = try ld(alloc, 4, hmsg.items);
+        defer alloc.free(hm);
+        try file.appendSlice(alloc, hm);
+    }
+    return ld(alloc, 1, file.items);
+}
+
+test "schema byte limit reports LimitExceeded, not InvalidData" {
+    const alloc = std.testing.allocator;
+    const set = try buildSet(alloc, &.{.{ .name = "a", .number_raw = 1, .type_ = 5 }});
+    defer alloc.free(set);
+    try std.testing.expectError(core.Error.LimitExceeded, core.Schema.fromBytesLimits(alloc, set, .{ .max_bytes = 1 }));
+}
+
+test "message-declared extensions keep their declaring scope" {
+    const alloc = std.testing.allocator;
+    const set = try extensionSet(alloc);
+    defer alloc.free(set);
+    var schema = try core.Schema.fromBytes(alloc, set);
+    defer schema.deinit();
+    const ty = try schema.messageType("ms.Set");
+    const def = ty.defn();
+    try std.testing.expectEqual(@as(usize, 3), def.fields.len);
+    // Qualified by the declaring message, so the two holders' "item"
+    // extensions stay tellable apart.
+    try std.testing.expectEqualStrings("ms.HolderA.item", def.fields[0].full_name.?);
+    try std.testing.expectEqual(@as(u32, 4), def.fields[0].number);
+    try std.testing.expectEqualStrings("ms.HolderB.item", def.fields[2].full_name.?);
+    try std.testing.expectEqual(@as(u32, 6), def.fields[2].number);
+    // Plain-name lookup finds the regular field, like the C name_map.
+    try std.testing.expectEqual(@as(u32, 5), (try ty.field("item")).number);
+}
+
 test "descriptor" {
     const alloc = std.testing.allocator;
 

@@ -234,6 +234,107 @@ pbwire_pool_release(pool, pc)
 ok(pbwire_pool_idle(pool) == 1L, "release parks the context")
 ok(fails(invisible(pbwire_context_encode(pc, schema, msg, full))), "released context raises")
 
+## Regression: empty atomic vectors for singular numeric fields used to read
+## element 0 out of bounds and segfault the host process; length>1 vectors
+## for a singular field (or one repeated list item) silently truncated to
+## element 0. Both must now raise.
+ok(fails(pbwire_encode(schema, msg, list(i32 = integer(0)))),
+   "empty integer vector for int32 fails (was a segfault)")
+ok(fails(pbwire_encode(schema, msg, list(f64 = numeric(0)))),
+   "empty numeric vector for double fails (was a segfault)")
+ok(fails(pbwire_encode(schema, msg, list(nums = list(integer(0))))),
+   "empty repeated list item fails (was a segfault)")
+ok(fails(pbwire_encode(schema, msg, list(name = c("a", "b")))),
+   "length-2 string for a singular field fails")
+ok(fails(pbwire_encode(schema, msg, list(i32 = c(1L, 2L)))),
+   "length-2 integer for a singular field fails")
+ok(fails(pbwire_encode(schema, msg, list(nums = list(c(1L, 2L))))),
+   "length-2 item in a repeated list fails")
+
+## Regression: repeated bytes/enum given as character vectors encoded element
+## 0 for every slot ("aa","aa" / 1,1). Element k must encode at slot k.
+eschema <- pbwire_load("../../tests/data/edge.desc")
+eback <- pbwire_decode(eschema, "edge.Edge",
+                       pbwire_encode(eschema, "edge.Edge",
+                                     list(blobs = c("aa", "bb"))))
+ok(identical(lapply(eback$blobs, rawToChar), list("aa", "bb")),
+   "repeated bytes character vector encodes per element")
+ok(fails(pbwire_encode(eschema, "edge.Edge", list(blobs = c("aa", NA)))),
+   "NA in a repeated bytes character vector fails")
+m2schema <- pbwire_load("../node/tests/data/legacy.desc")
+cback <- pbwire_decode(m2schema, "legacy.Legacy",
+                       pbwire_encode(m2schema, "legacy.Legacy",
+                                     list(colors = c("GREEN", "RED"))))
+ok(identical(cback$colors, c(1L, 0L)),
+   "repeated enum character vector resolves per element")
+
+## Regression: millis entry points cast the R numeric straight to int64_t,
+## which is undefined for NA/Inf/out-of-range (NA became a millis-0
+## timestamp). Non-finite input must raise; overflow must error via the core.
+ok(fails(pbwire_timestamp_from_millis(aschema, "google.protobuf.Timestamp", NA_real_)),
+   "timestamp from NA millis fails")
+ok(fails(pbwire_timestamp_from_millis(aschema, "google.protobuf.Timestamp", Inf)),
+   "timestamp from Inf millis fails")
+ok(fails(pbwire_duration_from_millis(aschema, "google.protobuf.Duration", NA)),
+   "duration from NA millis fails")
+ok(pbwire_msg_timestamp_millis(
+     pbwire_timestamp_from_millis(aschema, "google.protobuf.Timestamp", 1e30)) == 2^63,
+   "timestamp from out-of-range millis clamps to INT64_MAX (no UB cast)")
+ok(fails(pbwire_encode_to(schema, msg, list(name = "alice"), 1e30)),
+   "encode_to with an overflowing cap fails cleanly")
+
+## Regression: encode_sink validated chunk only after the empty-wire call,
+## so a bad chunk still fired the sink (or passed when it returned TRUE).
+sinkcalled <- FALSE
+ok(fails(pbwire_encode_sink(schema, msg, list(),
+                            function(chunk) { sinkcalled <<- TRUE; TRUE }, 0L)) &&
+   !sinkcalled,
+   "encode_sink rejects a bad chunk before firing on an empty message")
+
+## Regression: scalar entry points took element 0 of a length>1 vector
+## (Rf_asReal / STRING_ELT(., 0) / LOGICAL(.)[0]), silently ignoring the
+## rest, and a factor read as its integer codes instead of its labels.
+ok(fails(pbwire_encode(schema, c(msg, msg), list(name = "a"))),
+   "length-2 type name fails")
+ok(fails(pbwire_decode(schema, msg, c("", ""))),
+   "length-2 wire string fails")
+ok(fails(pbwire_from_json(schema, msg, c("{}", "{}"))),
+   "length-2 JSON text fails")
+ok(fails(pbwire_timestamp_from_millis(aschema, "google.protobuf.Timestamp", c(1501, 1502))),
+   "length-2 millis fails")
+ok(fails(pbwire_encode_to(schema, msg, full, c(999999, 4))),
+   "length-2 cap fails")
+ok(fails(pbwire_encode_number(schema, c(number, number), full)),
+   "length-2 message number fails")
+ok(fails(pbwire_new_pool(c(1L, 2L), 0)),
+   "length-2 pool bound fails")
+ok(fails(pbwire_context_retain_cap(ctx, c(1, 2))),
+   "length-2 retain cap fails")
+ok(fails(pbwire_decode(schema, msg, wire, list(max_bytes = c(999999, 4)))),
+   "length-2 limit fails")
+ok(fails(pbwire_from_json(schema, msg, '{"nope":1}', c(TRUE, FALSE))),
+   "length-2 ignore flag fails")
+ok(fails(pbwire_msg_to_text(built, c(TRUE, FALSE))),
+   "length-2 print_unknown flag fails")
+ok(fails(pbwire_encode(schema, msg, list(i32 = factor(7)))),
+   "factor for int32 fails (codes are not values)")
+ok(fails(pbwire_encode(schema, msg, list(color = factor("COLOR_RED")))),
+   "factor for enum fails")
+ok(fails(pbwire_encode_sink(schema, msg, full, function(chunk) TRUE, c(2L, 3L))),
+   "length-2 sink chunk fails")
+ok(fails(pbwire_encode_sink(schema, msg, list(), function(chunk) NA)),
+   "sink returning NA on an empty wire aborts")
+
+## Regression: an R list can carry a field name twice; the second value
+## silently replaced the first (singular and repeated alike, and in a
+## limits list). Duplicate names must raise instead of dropping data.
+ok(fails(pbwire_encode(schema, msg, list(name = "first", name = "second"))),
+   "duplicate singular field name fails")
+ok(fails(pbwire_encode(schema, msg, list(nums = c(1L, 2L), nums = c(3L)))),
+   "duplicate repeated field name fails")
+ok(fails(pbwire_decode(schema, msg, wire, list(max_bytes = 4, max_bytes = 999999))),
+   "duplicate limit fails")
+
 if (failures > 0L) {
   cat(failures, "failures\n")
   quit(status = 1)

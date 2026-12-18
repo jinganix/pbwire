@@ -44,6 +44,7 @@ module Xfile_UsesDep =
         }
 
     let decode (wire: byte[]) : Xfile_UsesDep =
+        if isNull (box wire) then raise (ArgumentNullException("wire"))
         use msg = ty().Decode(ReadOnlySpan wire)
         load msg
 

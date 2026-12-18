@@ -1,4 +1,6 @@
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
@@ -34,6 +36,7 @@ public final class TestPbwire {
             unknownField(schema);
             malformedWire(schema);
             unknownPreserved(schema);
+            nullValueSet(schema);
             unpackedRepeated(schema);
             singularMerge(schema);
             retainCap(schema);
@@ -47,6 +50,10 @@ public final class TestPbwire {
 
         schemaError();
         hostileLength();
+        hostileDescriptorFields();
+        deepTypeChain();
+        requiredChain();
+        streamFeedOverflow();
         bufferLimits();
         schemaLoadLimits();
         System.out.println(checks + " checks passed");
@@ -489,6 +496,210 @@ public final class TestPbwire {
             check(false, "GenericCodec default load must stay capped");
         } catch (PbwireException expected) {
             check(expected.status() == 5, "GenericCodec oversized set hits LIMIT");
+        }
+    }
+
+    /* A null String/byte[] set must fail at the set, not poison the slot
+     * and die with a NullPointerException at encode time. */
+    private static void nullValueSet(Schema schema) {
+        MessageType sample = schema.message("pbwire.test.Sample");
+        try (Message m = sample.newMessage()) {
+            try {
+                m.set("string_field", (String) null);
+                check(false, "a null string value must be rejected");
+            } catch (PbwireException expected) {
+                check(!m.has("string_field"), "a rejected null leaves the field unset");
+            }
+            try {
+                m.set("bytes_field", (byte[]) null);
+                check(false, "a null bytes value must be rejected");
+            } catch (PbwireException expected) {
+                check(!m.has("bytes_field"), "a rejected null leaves the field unset");
+            }
+            m.set("string_field", "ok");
+            check("ok".equals(m.getString("string_field")), "the slot still works after a rejected null");
+        }
+    }
+
+    /* feed(off, n) with off + n wrapping past Integer.MAX_VALUE used to
+     * slip the range check and die inside arraycopy. */
+    private static void streamFeedOverflow() {
+        GenericCodec.Stream st = new GenericCodec.Stream();
+        try {
+            st.feed(new byte[] {1}, Integer.MAX_VALUE, 1);
+            check(false, "a wrapped feed range must be rejected");
+        } catch (IllegalArgumentException expected) {
+            check(st.buffered() == 0, "a rejected feed buffers nothing");
+        }
+    }
+
+    /* Minimal hand-built FileDescriptorSet pieces for hostile field shapes
+     * protoc would never emit but an untrusted descriptor set can carry. */
+    private static byte[] varBytes(long v) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        while ((v & ~0x7FL) != 0) {
+            out.write((int) ((v & 0x7F) | 0x80));
+            v >>>= 7;
+        }
+        out.write((int) v);
+        return out.toByteArray();
+    }
+
+    private static byte[] wireField(int num, int wt, byte[] payload) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] tag = varBytes(((long) num << 3) | wt);
+        out.write(tag, 0, tag.length);
+        out.write(payload, 0, payload.length);
+        return out.toByteArray();
+    }
+
+    private static byte[] lenField(int num, byte[] payload) {
+        return wireField(num, 2, concat(varBytes(payload.length), payload));
+    }
+
+    private static byte[] concat(byte[]... parts) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        for (byte[] p : parts) {
+            out.write(p, 0, p.length);
+        }
+        return out.toByteArray();
+    }
+
+    private static byte[] fieldProto(String name, long number, long label,
+            long type, String typeName, long oneofIndex) {
+        byte[] f = concat(lenField(1, name.getBytes(StandardCharsets.UTF_8)),
+                wireField(3, 0, varBytes(number)),
+                wireField(4, 0, varBytes(label)),
+                wireField(5, 0, varBytes(type)));
+        if (typeName != null) {
+            f = concat(f, lenField(6, typeName.getBytes(StandardCharsets.UTF_8)));
+        }
+        if (oneofIndex >= 0) {
+            f = concat(f, wireField(9, 0, varBytes(oneofIndex)));
+        }
+        return f;
+    }
+
+    private static byte[] oneMessageSet(byte[]... fieldProtos) {
+        byte[] msg = lenField(1, "M".getBytes(StandardCharsets.UTF_8));
+        for (byte[] f : fieldProtos) {
+            msg = concat(msg, lenField(2, f));
+        }
+        byte[] file = lenField(4, msg);
+        return lenField(1, file);
+    }
+
+    private static void rejectsDescriptor(byte[] set, String what) {
+        try {
+            Schema.fromBytes(set);
+            check(false, what + " must be rejected");
+        } catch (PbwireException expected) {
+            check(expected.status() > 0, what + " carries a pbw_status");
+        }
+    }
+
+    /* Field numbers outside 1..536870911 truncated into the dense slot
+     * table (ArrayIndexOutOfBounds) or wrapped tags; message/enum fields
+     * without a type name and extensions without an extendee died with
+     * NullPointerException; duplicates silently shadowed. The core
+     * rejects all of these at load. */
+    private static void hostileDescriptorFields() {
+        rejectsDescriptor(oneMessageSet(fieldProto("x", -1L, 1, 5, null, -1)),
+                "a negative field number");
+        rejectsDescriptor(oneMessageSet(fieldProto("x", 536870912L, 1, 5, null, -1)),
+                "a field number past 536870911");
+        rejectsDescriptor(oneMessageSet(fieldProto("x", 0L, 1, 5, null, -1)),
+                "field number zero");
+        rejectsDescriptor(oneMessageSet(fieldProto("x", 1, 1, 5, null, -1),
+                fieldProto("y", 1, 1, 5, null, -1)), "duplicate field numbers");
+        rejectsDescriptor(oneMessageSet(fieldProto("x", 1, 1, 5, null, -1),
+                fieldProto("x", 2, 1, 5, null, -1)), "duplicate field names");
+        rejectsDescriptor(oneMessageSet(fieldProto("x", 1, 1, 11, null, -1)),
+                "a message field without a type name");
+        rejectsDescriptor(oneMessageSet(fieldProto("x", 1, 1, 14, null, -1)),
+                "an enum field without a type name");
+        rejectsDescriptor(oneMessageSet(fieldProto("x", 1, 1L + (1L << 32), 5, null, -1)),
+                "a label past 2^32 truncating to OPTIONAL");
+        rejectsDescriptor(oneMessageSet(fieldProto("x", 1, 1, 9L + (1L << 32), null, -1)),
+                "a type past 2^32 truncating to STRING");
+        rejectsDescriptor(oneMessageSet(fieldProto("x", 1, 1, 5, null, 4294967295L)),
+                "a oneof index of 2^32-1 truncating to the -1 sentinel");
+        /* Field 0 and 6-byte tags inside the descriptor itself: strict
+         * tags, like the message decoders. */
+        byte[] zeroTagMsg = concat(lenField(1, "M".getBytes(StandardCharsets.UTF_8)),
+                wireField(0, 2, concat(varBytes(1), new byte[] {120})));
+        rejectsDescriptor(lenField(1, lenField(4, zeroTagMsg)),
+                "a field-0 descriptor tag");
+        byte[] longTagMsg = concat(varBytes((1L << 35) | 0x0A), varBytes(1),
+                new byte[] {'M'});
+        rejectsDescriptor(lenField(1, lenField(4, longTagMsg)),
+                "a 6-byte descriptor tag");
+        rejectsDescriptor(oneMessageSet(fieldProto("", 1, 1, 5, null, -1)),
+                "an empty field name");
+        /* A repeated oneof member: stores never clear a sibling, so the
+         * pair would encode together. Needs a declared oneof. */
+        byte[] msg = concat(lenField(1, "M".getBytes(StandardCharsets.UTF_8)),
+                lenField(8, lenField(1, "o".getBytes(StandardCharsets.UTF_8))),
+                lenField(2, fieldProto("x", 1, 3, 5, null, 0)));
+        rejectsDescriptor(lenField(1, lenField(4, msg)), "a repeated oneof member");
+        /* An extension (file-level field 7) with no extendee. */
+        byte[] file = lenField(7, fieldProto("x", 1, 1, 5, null, -1));
+        rejectsDescriptor(lenField(1, file), "an extension without an extendee");
+        /* The largest legal number still loads and round-trips. */
+        try (Schema s = Schema.fromBytes(
+                oneMessageSet(fieldProto("x", 536870911L, 1, 5, null, -1)))) {
+            try (Message m = s.message("M").newMessage()) {
+                m.set(536870911, 7);
+                check(m.getInt(536870911) == 7, "field 536870911 round-trips");
+            }
+        }
+    }
+
+    /* A chain of distinct message types linked only by field references
+     * (M0.x -> M1 -> ... -> Mn) recursed in buildDef and overflowed the
+     * JVM stack at ~10k links, well under the 1 MiB load cap. The build is
+     * iterative now; containment nesting stays parser-capped. */
+    private static void deepTypeChain() {
+        int n = 30000;
+        byte[] file = new byte[0];
+        for (int i = 0; i < n; i++) {
+            byte[] f = i + 1 < n
+                    ? fieldProto("x", 1, 1, 11, ".M" + (i + 1), -1)
+                    : fieldProto("x", 1, 1, 5, null, -1);
+            byte[] msg = concat(lenField(1, ("M" + i).getBytes(StandardCharsets.UTF_8)),
+                    lenField(2, f));
+            file = concat(file, lenField(4, msg));
+        }
+        try (Schema s = Schema.fromBytes(lenField(1, file), new Limits(0, 0))) {
+            check(s.message("M0") != null, "a 30000-deep type chain loads");
+            check(s.message("M" + (n - 1)) != null, "the chain tail loads");
+        }
+    }
+
+    /* M2.id is required; M1.x -> M2, M0.x -> M1: the transitive required
+     * closure must reach M0 (worklist propagation, once a rescan loop). */
+    private static void requiredChain() {
+        byte[] m2 = concat(lenField(1, "M2".getBytes(StandardCharsets.UTF_8)),
+                lenField(2, fieldProto("id", 1, 2, 5, null, -1)));
+        byte[] m1 = concat(lenField(1, "M1".getBytes(StandardCharsets.UTF_8)),
+                lenField(2, fieldProto("x", 1, 1, 11, ".M2", -1)));
+        byte[] m0 = concat(lenField(1, "M0".getBytes(StandardCharsets.UTF_8)),
+                lenField(2, fieldProto("x", 1, 1, 11, ".M1", -1)));
+        byte[] file = concat(lenField(4, m0), lenField(4, m1), lenField(4, m2));
+        try (Schema s = Schema.fromBytes(lenField(1, file))) {
+            MessageType t0 = s.message("M0");
+            byte[] hollow = lenField(1, lenField(1, new byte[0]));
+            try (Message m = t0.decode(hollow)) {
+                check(false, "hollow required chain must fail");
+            } catch (PbwireException e) {
+                check(e.status() == 6, "chain required reports status 6");
+            }
+            byte[] full = lenField(1,
+                    lenField(1, wireField(1, 0, varBytes(7))));
+            try (Message m = t0.decode(full)) {
+                check(m.getMessage("x").getMessage("x").getInt("id") == 7,
+                        "required chain decodes when present");
+            }
         }
     }
 

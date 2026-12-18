@@ -74,20 +74,38 @@ public static class Wire
 
     public static void Ensure(W w, int extra)
     {
-        if (w.Pos + extra > w.B.Length)
+        // Long arithmetic: Pos + extra can overflow int for payloads past
+        // 2 GiB, which used to read as "fits" and then write out of bounds.
+        if (extra < 0)
         {
-            Grow(w, w.Pos + extra);
+            throw new CoreException("payload too large", 5);
+        }
+        var need = (long)w.Pos + extra;
+        if (need > w.B.Length)
+        {
+            if (need > int.MaxValue)
+            {
+                throw new CoreException("payload too large", 5);
+            }
+            Grow(w, (int)need);
         }
     }
 
     private static void Grow(W w, int need)
     {
-        var n = w.B.Length * 2;
+        // Double in 64-bit: int doubling wraps through 0 once the buffer
+        // passes 1 GiB (and never starts from a zero-length buffer), which
+        // used to spin forever instead of growing or failing.
+        long n = w.B.Length == 0 ? 256 : w.B.Length;
         while (n < need)
         {
             n *= 2;
         }
-        var next = new byte[n];
+        if (n > int.MaxValue)
+        {
+            throw new CoreException("payload too large", 5);
+        }
+        var next = new byte[(int)n];
         Array.Copy(w.B, next, w.Pos);
         w.B = next;
     }

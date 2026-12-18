@@ -14,7 +14,9 @@ import java.nio.file.Path;
  */
 public final class Schema implements AutoCloseable {
     private final GenericCodec.Schema schema;
-    private boolean closed;
+    /* Volatile: a schema is shared between threads, so a close() on one
+     * thread must become visible to checkOpen() on the others. */
+    private volatile boolean closed;
 
     private Schema(GenericCodec.Schema schema) {
         this.schema = schema;

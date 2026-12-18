@@ -322,6 +322,48 @@ test('limits: byte cap and nesting cap', () => {
     );
 });
 
+test('plain-object walks hit the nesting cap instead of the stack', () => {
+    // deep.Node is self-nesting (`kid`): 100 nested levels encode on both
+    // the direct and the tree path; the 101st is refused, as on the wire.
+    const nest = (levels) => {
+        let value = {};
+        for (let i = 0; i < levels; i++) value = { kid: value };
+        return value;
+    };
+    const deep = deepType();
+    assert.doesNotThrow(() => deep.encodeObjectDirect(nest(100)));
+    assert.doesNotThrow(() => deep.encodeObject(nest(100)));
+    assert.throws(() => deep.encodeObjectDirect(nest(101)), /nesting exceeds/);
+    assert.throws(() => deep.encodeObject(nest(101)), /nesting exceeds/);
+    // A cycle through the recursive type ends at the same cap.
+    const cyclic = {};
+    cyclic.kid = cyclic;
+    assert.throws(() => deep.encodeObject(cyclic), /nesting exceeds/);
+    assert.throws(() => deep.encodeObjectDirect(cyclic), /nesting exceeds/);
+    // A hand-built cyclic Msg tree is refused by toObject, not a RangeError.
+    const m = deep.newMessage();
+    m.v[0] = m;
+    assert.throws(() => toObject(m), /nesting exceeds/);
+});
+
+test('a getter reentering the shared workspace cannot corrupt the outer encode', () => {
+    const type = typeOf('matrix3.desc', 'structtest.Scalars3');
+    const plain = { i32: 1 };
+    let innerError = null;
+    Object.defineProperty(plain, 'str', { enumerable: true,
+        get() {
+            try { type.encodeObjectDirect({ str: 'inner' }); }
+            catch (e) { innerError = e; }
+            return 'outer';
+        } });
+    const wire = type.encodeObjectDirect(plain);
+    assert.match(innerError.message, /reentrant encode/);
+    // The inner call reset `pos` under the outer walk: without the guard the
+    // already-written i32 bytes were silently replaced by the inner ones.
+    assert.deepStrictEqual(type.decodeObjectDirect(wire),
+                           { i32: 1, str: 'outer' });
+});
+
 test('maptest and extensiontest fixtures round trip', () => {
     const maps = typeOf('maptest.desc', 'structtest.Maps');
     const mapBin = fixture('maptest.bin');
@@ -434,6 +476,38 @@ test('stage B: direct encode is byte-identical to tree encode', () => {
     );
 });
 
+test('both paths refuse wrong-typed plain values instead of reinterpreting them', () => {
+    const type = typeOf('matrix3.desc', 'structtest.Scalars3');
+    const one = typeOf('oneoftest.desc', 'structtest.OneOfTest');
+    // Each of these used to silently become a different value on both paths
+    // (3.7 -> 3, 2^31 wraps, "false" -> true, 42 -> empty bytes), and a
+    // non-object nested value encoded as {} on the direct path while the
+    // tree path threw. The addon refuses the same values; so does the core.
+    const bad = [
+        [type, { i32: 3.7 }], [type, { i32: 2147483648 }], [type, { i32: '5' }],
+        [type, { u32: -1 }], [type, { flag: 1 }], [type, { flag: 'false' }],
+        [type, { str: 42 }], [type, { str: {} }], [type, { f32: '1.5' }],
+        [type, { i64: 9223372036854775808n }], [type, { i64: true }],
+        [type, { inner: 42 }], [type, { inners: [null] }], [type, { inners: [42] }],
+        [one, { blob: 42 }], [one, { blob: 'ab' }], [one, { blob: [1, 300] }],
+    ];
+    for (const [t, obj] of bad) {
+        const label = JSON.stringify(obj, (k, v) => (typeof v === 'bigint' ? v.toString() : v));
+        assert.throws(() => t.encodeObject(obj), CoreError, label);
+        assert.throws(() => t.encodeObjectDirect(obj), CoreError, label);
+    }
+    // Values that were always legitimate keep working on both paths.
+    const okBelow = { str: 'x', flag: false };
+    assert.deepEqual(Buffer.from(type.encodeObjectDirect(okBelow)),
+                     Buffer.from(type.encodeObject(okBelow)));
+    assert.deepEqual(Buffer.from(one.encodeObjectDirect({ blob: [1, 2] })),
+                     Buffer.from(one.encodeObject({ blob: Uint8Array.from([1, 2]) })));
+    // A negative cap fails closed instead of silently uncapping.
+    const wire = type.encodeObject({ str: 'x' });
+    assert.throws(() => type.decode(wire, { maxBytes: -1, maxDepth: 0 }), /maxBytes/);
+    assert.throws(() => type.decode(wire, { maxBytes: 0, maxDepth: -2 }), /maxDepth/);
+});
+
 test('stage B: TextEncoder long-string path is byte-exact', () => {
     const { stringThreshold } = require('../../lib/core/encode.js');
     assert.ok(stringThreshold() >= 16, 'a sane char threshold');
@@ -535,4 +609,27 @@ test('a synthetic descriptor set loads (self-nesting message)', () => {
     const node = schema.message('deep.Node');
     assert.equal(node.def.fields.length, 1);
     assert.equal(node.def.fields[0].msgType, node.def, 'the field points back at Node');
+});
+
+test('closed enum unknown numbers divert to unknown fields', () => {
+    const scalars = typeOf('matrix2.desc', 'structtest.Scalars2');
+    // id (required) = 1, then shade (closed proto2 enum) = 9 (undeclared).
+    const wire = u8(0x08, 0x01, 0x40, 0x09);
+    const msg = scalars.decode(wire);
+    assert.equal(getField(msg, 'shade'), undefined);
+    assert.deepEqual(Buffer.from(scalars.encode(msg)), Buffer.from(wire));
+    assert.equal(scalars.decodeObject(wire).shade, undefined);
+    assert.equal(scalars.decodeObjectDirect(wire).shade, undefined);
+    // A packed run keeps the declared values and diverts the rest, unpacked.
+    const legacy = Schema.fromFile(
+        path.join(__dirname, '..', 'data', 'legacy.desc'),
+    ).message('legacy.Legacy');
+    const packed = u8(0x12, 0x02, 0x09, 0x01); // colors: packed [9, 1]
+    const tree = legacy.decode(packed);
+    assert.deepEqual(toObject(tree).colors, [1]);
+    assert.deepEqual(
+        Buffer.from(legacy.encode(tree)),
+        Buffer.from(u8(0x10, 0x01, 0x10, 0x09)),
+    );
+    assert.deepEqual(legacy.decodeObjectDirect(packed).colors, [1]);
 });

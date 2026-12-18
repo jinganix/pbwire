@@ -19,7 +19,7 @@ defmodule Pbwire.Schema do
           {:scalar, atom()}
           | {:enum, module()}
           | {:message, module()}
-          | {:map, atom(), field_kind()}
+          | {:map_entry, module(), field_kind(), field_kind()}
           | {:oneof, atom(), [map()]}
 
   @type field :: %{
@@ -37,7 +37,6 @@ defmodule Pbwire.Schema do
           name: atom(),
           syntax: :proto2 | :proto3,
           fields: [field()],
-          by_key: %{atom() => field()},
           enum_values: %{integer() => atom()} | nil
         }
 
@@ -49,13 +48,27 @@ defmodule Pbwire.Schema do
   @spec build([module()]) :: {:ok, {list(), %{module() => spec()}}} | {:error, String.t()}
   def build(modules) when is_list(modules) do
     with {:ok, specs} <- collect(modules) do
-      {:ok, {defs(specs), specs}}
+      # An empty table would hand the NIF an empty defs list it rejects
+      # with a bare badarg; say so as an error tuple.
+      if map_size(specs) == 0 do
+        {:error, "no loadable message or enum modules given"}
+      else
+        {:ok, {defs(specs), specs}}
+      end
     end
   end
 
   @doc "The `:pbwire.set_opts/1` list for the given `Pbwire.load_schema/2` opts."
   @spec nif_opts(keyword()) :: keyword()
   def nif_opts(opts) do
+    # A mistyped limit name (max_byte:) must not silently drop the cap.
+    unknown =
+      Keyword.keys(opts) -- [:with_utf8, :string_as_list, :retain_cap, :max_bytes, :max_depth]
+
+    if unknown != [] do
+      raise ArgumentError, "Pbwire.load_schema/2: unknown option(s) #{inspect(unknown)}"
+    end
+
     [with_utf8: Keyword.get(opts, :with_utf8, true)] ++
       if(Keyword.has_key?(opts, :string_as_list),
         do: [string_as_list: Keyword.fetch!(opts, :string_as_list)],
@@ -105,17 +118,38 @@ defmodule Pbwire.Schema do
     else
       with {:ok, props} <- message_props(mod) do
         cond do
-          props.map? -> {:ok, specs, []}
+          # Map entries are real defs, not the NIF's synthetic {:map, ...}:
+          # the synthetic entry rejects an absent message value on decode
+          # (the oracle reads it as nil), while an explicit entry message
+          # decodes that slot to :undefined and carries the entry syntax's
+          # own presence for its key/value fields.
+          props.map? -> message_spec(mod, props, specs)
           props.enum? -> {:ok, Map.put(specs, mod, enum_spec(mod, props)), []}
           true -> message_spec(mod, props, specs)
         end
       end
     end
+  rescue
+    # A module whose __message_props__/0 returns a shape this translation
+    # cannot walk (missing keys, tags with no field props, ...) is reported
+    # like a non-generated module instead of crashing the caller.
+    e ->
+      {:error,
+       "#{inspect(mod)} is not an elixir-protobuf generated module: #{Exception.message(e)}"}
   end
 
   defp message_props(mod) do
     if Code.ensure_loaded?(mod) and function_exported?(mod, :__message_props__, 0) do
-      {:ok, mod.__message_props__()}
+      case mod.__message_props__() do
+        %{} = props
+        when is_map_key(props, :map?) and is_map_key(props, :enum?) and
+               is_map_key(props, :field_props) and is_map_key(props, :ordered_tags) and
+               is_map_key(props, :oneof) ->
+          {:ok, props}
+
+        _ ->
+          {:error, "#{inspect(mod)} is not an elixir-protobuf generated module"}
+      end
     else
       {:error, "#{inspect(mod)} is not an elixir-protobuf generated module"}
     end
@@ -136,27 +170,48 @@ defmodule Pbwire.Schema do
         fields: fields,
         keys: List.to_tuple(Enum.map(fields, &field_key(&1))),
         flds: List.to_tuple(fields),
-        by_key: %{},
         enum_values: nil
       }
 
-      {:ok, Map.put(specs, mod, %{spec | by_key: Map.new(fields, &{field_key(&1), &1})}), refs}
+      {:ok, Map.put(specs, mod, spec), refs}
     end
   end
 
   defp enum_spec(mod, props) do
-    values =
+    # field_props is keyed by number, so an alias (allow_alias: two names,
+    # one number) keeps only its canonical name there; field_tags still has
+    # every name. Encoding an alias atom must resolve to the canonical
+    # name (see enum_aliases below); decode already resolves the number
+    # to the canonical name the oracle picks.
+    canonical =
       props.field_props
-      |> Enum.map(fn {fnum, fp} -> {fnum, fp.name_atom} end)
-      |> Map.new()
+      |> Enum.map(fn {fnum, fp} -> {fp.name_atom, fnum} end)
+      |> Enum.sort_by(fn {_name, fnum} -> fnum end)
+
+    known = MapSet.new(canonical, fn {name, _fnum} -> name end)
+
+    aliases =
+      props
+      |> Map.get(:field_tags, %{})
+      |> Enum.filter(fn {name, _fnum} -> not MapSet.member?(known, name) end)
+      |> Enum.map(fn {name, fnum} -> {name, fnum} end)
+      |> Enum.sort_by(fn {_name, fnum} -> fnum end)
+
+    values = Map.new(canonical, fn {name, fnum} -> {fnum, name} end)
 
     %{
       mod: mod,
       name: mod,
       syntax: props_syntax(props),
       fields: [],
-      by_key: %{},
-      enum_values: values
+      enum_values: values,
+      # The NIF rejects a defs list with two names for one number, so alias
+      # names never reach it: Pbwire maps an alias atom to its canonical
+      # name (enum_aliases) before encoding instead.
+      enum_aliases:
+        aliases
+        |> Enum.filter(fn {_name, fnum} -> Map.has_key?(values, fnum) end)
+        |> Map.new(fn {name, fnum} -> {name, values[fnum]} end)
     }
   end
 
@@ -263,8 +318,9 @@ defmodule Pbwire.Schema do
   defp field_kind(%{embedded?: true, type: mod}) when is_atom(mod),
     do: {:ok, {{:message, mod}, [mod]}}
 
-  defp field_kind(%{type: type}) when is_atom(type), do: {:ok, {{:scalar, type}, []}}
-  defp field_kind(%{name_atom: key}), do: {:error, "unsupported field type for #{inspect(key)}"}
+  # Anything else (a group type, a type this translation does not know) is
+  # reported here instead of reaching the NIF as an invalid scalar type.
+  defp field_kind(fp), do: scalar_kind(fp, "field")
 
   defp map_kind(entry) do
     with {:ok, props} <- message_props(entry),
@@ -272,7 +328,7 @@ defmodule Pbwire.Schema do
          val_fp = Map.fetch!(props.field_props, 2),
          {:ok, {key_kind, _}} <- scalar_kind(key_fp, "map key"),
          {:ok, {val_kind, refs}} <- value_kind(val_fp) do
-      {:ok, {{:map, key_kind, val_kind}, refs}}
+      {:ok, {{:map_entry, entry, key_kind, val_kind}, [entry | refs]}}
     else
       {:error, _} = err -> err
     end
@@ -356,18 +412,19 @@ defmodule Pbwire.Schema do
          packed?: packed
        }) do
     opts = if packed, do: [:packed], else: []
-    {:field, key, fnum, rnum, nif_type(kind), occ, opts}
+    # Required fields go to the NIF as :optional: the NIF materializes an
+    # absent required field as a zero value ([]/0), which the Elixir layer
+    # cannot tell from a present zero, while :undefined maps to the nil the
+    # oracle leaves there. Pbwire.encode_field/3 enforces required presence
+    # on the way out instead.
+    {:field, key, fnum, rnum, nif_type(kind), nif_occurrence(occ), opts}
   end
+
+  defp nif_occurrence(:required), do: :optional
+  defp nif_occurrence(occ), do: occ
 
   defp nif_type({:scalar, type}), do: type
   defp nif_type({:enum, mod}), do: {:enum, mod}
   defp nif_type({:message, mod}), do: {:msg, mod}
-  defp nif_type({:map, key, val}), do: {:map, key_scalar(key), nif_map_value(val)}
-
-  defp key_scalar({:scalar, type}), do: type
-
-  defp nif_map_value({:scalar, type}), do: type
-  defp nif_map_value({:enum, mod}), do: {:enum, mod}
-  defp nif_map_value({:message, mod}), do: {:msg, mod}
-  defp nif_map_value({:map, key, val}), do: {:map, key_scalar(key), nif_map_value(val)}
+  defp nif_type({:map_entry, entry, _, _}), do: {:msg, entry}
 end

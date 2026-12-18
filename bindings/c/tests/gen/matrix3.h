@@ -60,12 +60,31 @@ struct structtest_scalars3 {
     size_t n_flags;
 };
 
+#ifdef __cplusplus
+extern inline const pbw_struct_field_t structtest_inner3_fields[2];
+#else
+static const pbw_struct_field_t structtest_inner3_fields[2];
+#endif
+#ifdef __cplusplus
+extern inline const pbw_struct_field_t structtest_scalars3_fields[22];
+#else
+static const pbw_struct_field_t structtest_scalars3_fields[22];
+#endif
+
+#ifdef __cplusplus
+inline const pbw_struct_field_t structtest_inner3_fields[] = {
+#else
 static const pbw_struct_field_t structtest_inner3_fields[] = {
+#endif
     {1, PBW_SF_STRING, 0, offsetof(structtest_inner3_t, name), 0, 0, 0, 0, NULL, 0, PBW_TYPE_STRING, 2, 0, 0, 0, 0},
     {2, PBW_SF_INT32, 0, offsetof(structtest_inner3_t, value), 0, 0, 0, 0, NULL, 0, PBW_TYPE_INT32, 0, 0, 0, 0, 0},
 };
 
+#ifdef __cplusplus
+inline const pbw_struct_field_t structtest_scalars3_fields[] = {
+#else
 static const pbw_struct_field_t structtest_scalars3_fields[] = {
+#endif
     {1, PBW_SF_INT32, 0, offsetof(structtest_scalars3_t, i32), 0, 0, 0, 0, NULL, 0, PBW_TYPE_INT32, 0, 0, 0, 0, 0},
     {2, PBW_SF_INT64, 0, offsetof(structtest_scalars3_t, i64), 0, 0, 0, 0, NULL, 0, PBW_TYPE_INT64, 0, 0, 0, 0, 0},
     {3, PBW_SF_UINT32, 0, offsetof(structtest_scalars3_t, u32), 0, 0, 0, 0, NULL, 0, PBW_TYPE_UINT32, 0, 0, 0, 0, 0},

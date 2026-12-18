@@ -8,6 +8,11 @@ push!(LOAD_PATH, joinpath(@__DIR__, "..", "runtime"))
 using Pbwire
 using Test
 
+# Generated layout structs for the shim-arm checks below, in their own
+# module so their `encode`/`decode` do not collide with this file's.
+module LayoutGen end
+Base.include(LayoutGen, joinpath(@__DIR__, "gen", "matrix3_pbwire.jl"))
+
 const C_DATA = joinpath(@__DIR__, "..", "..", "c", "tests", "data")
 const CORE_DATA = joinpath(@__DIR__, "..", "..", "..", "tests", "data")
 
@@ -73,6 +78,12 @@ end
     let tmp = new_message(ty)
         @test !has(tmp, "i32")
         close(tmp)
+    end
+    # A forgotten root is freed by the finalizer, not leaked until exit.
+    let tmp = new_message(ty)
+        finalize(tmp)
+        @test tmp.handle == C_NULL
+        close(tmp) # idempotent after the finalizer
     end
     @test Pbwire.count(decoded, "nums") == 3
     @test as_int(at(decoded, "nums", 2)) == -5
@@ -212,6 +223,11 @@ end
         @test_throws PbwireError decode_limits(ty, w, 1, 0)
         @test_throws PbwireError parse_json(ty, js, false, 1, 0)
         @test_throws PbwireError parse_text(ty, tx, 1, 0)
+        # Negative limits are a PbwireError, not a conversion InexactError.
+        @test_throws PbwireError decode_limits(ty, w, -1, 0)
+        @test_throws PbwireError decode_limits(ty, w, 0, -1)
+        @test_throws PbwireError parse_json(ty, js, false, -1, 0)
+        @test_throws PbwireError parse_text(ty, tx, 0, -1)
         @test parse_json(ty, js, false, length(js) + 1, 0) isa Message
         # A workspace decode: read-only tree, byte-identical re-encode, and the
         # next decode on the same context replaces it.
@@ -228,8 +244,67 @@ end
         end)
         @test seen[] > 0
         @test service_count(schema) == 0
+        @test_throws PbwireError service_at(schema, 0)
+        @test_throws PbwireError service_at(schema, 1)
+        @test_throws PbwireError service_at(schema, big(2)^100)
         @test_throws PbwireError resolve_method(schema, "no.Such", "Nope")
         close(m)
+    end
+
+    # A string field may carry an embedded NUL on the wire (valid UTF-8);
+    # reads must be length-aware, not C-string reads, or the suffix is lost
+    # and to_dict -> encode_dict stops round-tripping.
+    let m = new_message(ty)
+        set_bytes!(m, "str", UInt8[0x61, 0x00, 0x62, 0x63])
+        set_bytes!(m, "tags", UInt8[0x61, 0x00, 0x62])
+        w = encode(m)
+        close(m)
+        back = decode(ty, w)
+        @test get_string(back, "str") == "a\0bc"
+        @test as_string(at(back, "tags", 1)) == "a\0b"
+        @test encode_dict(ty, to_dict(back)) == w
+        @test at(back, "tags", 0) === nothing
+        @test at(back, "tags", -1) === nothing
+        @test at(back, "tags", big(2)^100) === nothing
+        close(back)
+    end
+
+    # The flat-layout shim: decode the oracle into the generated image,
+    # re-encode it, decode an empty wire, and refuse a row table compiled
+    # for a different struct (its offsets would walk off the image).
+    let ls = layout_schema(schema)
+        layout_type(ls, "structtest.Inner3", LayoutGen.Inner3Layout,
+            LayoutGen.inner3LayoutRows)
+        plan = layout_plan(ls, "structtest.Scalars3", LayoutGen.Scalars3Layout,
+            LayoutGen.scalars3LayoutRows)
+        back = decode_layout(oracle, LayoutGen.Scalars3Layout, plan)
+        @test back.i32 == Int32(-2147483648)
+        @test unsafe_string(back.str) == "hello"
+        @test back.color == Int32(2)
+        @test unsafe_load(back.inner).value == Int32(42)
+        @test back.numsCount == 3 && unsafe_load(back.nums, 2) == Int32(-5)
+        again = decode_layout(encode_layout(LayoutGen.Scalars3Layout,
+            back, plan), LayoutGen.Scalars3Layout, plan)
+        @test again.i32 == Int32(-2147483648) &&
+              unsafe_string(again.str) == "hello"
+        empty_img = decode_layout(UInt8[], LayoutGen.Scalars3Layout, plan)
+        @test empty_img.i32 == 0 && empty_img.numsCount == 0
+    end
+    let ls2 = layout_schema(from_file(joinpath(C_DATA, "matrix3.desc")))
+        layout_type(ls2, "structtest.Inner3", LayoutGen.Inner3Layout,
+            LayoutGen.inner3LayoutRows)
+        @test_throws PbwireError layout_type(ls2, "structtest.Scalars3",
+            LayoutGen.Inner3Layout, LayoutGen.scalars3LayoutRows)
+        # An aux slot starting inside the image but running past its end
+        # (has is a 4-byte int at sizeof-2) is refused too: the codec would
+        # write outside the image.
+        bad = copy(LayoutGen.scalars3LayoutRows)
+        r = bad[20] # opt_i32, the row carrying a has slot
+        bad[20] = Pbwire.LayoutRow(r.number, r.kind, r.repeated, r.offset,
+            UInt64(sizeof(LayoutGen.Scalars3Layout) - 2), r.count, r.type,
+            r.wire, r.packed, r.required, r.oneof, r.cs, r.child)
+        @test_throws PbwireError layout_type(ls2, "structtest.Scalars3",
+            LayoutGen.Scalars3Layout, bad)
     end
 
     close(edge_schema)

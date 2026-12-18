@@ -183,7 +183,7 @@ pbw_dart_type_new(pbw_dart_schema *schema, const char *message,
         return PBW_ERR_INVALID;
     }
     desc = pbw_schema_find(schema->schema, message);
-    if (desc == NULL) {
+    if (desc == NULL || pbw_descriptor_is_enum(desc)) {
         return PBW_ERR_INVALID;
     }
     if (dart_find_type(schema, message) != NULL) {
@@ -194,7 +194,9 @@ pbw_dart_type_new(pbw_dart_schema *schema, const char *message,
         return PBW_ERR_NOMEM;
     }
     type->name = (char *)malloc(strlen(message) + 1);
-    type->rows = (pbw_struct_field_t *)calloc(nrows, sizeof(*type->rows));
+    /* nrows == 0 (an empty message's layout) must not read as NOMEM on a
+     * libc whose calloc(0) returns NULL. */
+    type->rows = (pbw_struct_field_t *)calloc(nrows ? nrows : 1, sizeof(*type->rows));
     if (type->name == NULL || type->rows == NULL) {
         free(type->name);
         free(type->rows);
@@ -305,15 +307,3 @@ pbw_dart_decode(pbw_dart_type *type, const uint8_t *wire, size_t wire_len,
     return status;
 }
 
-void
-pbw_dart_type_free(pbw_dart_type *type)
-{
-    if (type == NULL) {
-        return;
-    }
-    pbw_struct_codec_free(type->codec);
-    pbw_struct_buf_free(&type->buf);
-    free(type->rows);
-    free(type->name);
-    free(type);
-}

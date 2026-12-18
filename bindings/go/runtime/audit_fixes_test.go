@@ -320,6 +320,25 @@ func TestImportModelNegativeZero(t *testing.T) {
 	}
 }
 
+// A nil element in a repeated message slice imports as an empty
+// message instead of panicking in a getter or a foreign Encode closure
+// that type-asserts its argument (generated RepMsgAt returns nil for it).
+func TestImportModelNilRepeatedElement(t *testing.T) {
+	s := mustLoad(t, "testdata/matrix3.desc")
+	typ := mustType(t, s, "structtest.Scalars3")
+	src := &matrix3.Scalars3{Inners: []*matrix3.Inner3{nil, {Name: "kid", Value: 1}}}
+	tree, err := typ.ImportModel(src, matrix3.Scalars3Meta)
+	mustSet(t, err)
+	kids, err := tree.GetMessageSlice("inners")
+	mustSet(t, err)
+	if len(kids) != 2 || kids[0] == nil {
+		t.Fatalf("inners = %v, want 2 elements with a non-nil empty first", kids)
+	}
+	if _, err := tree.Encode(); err != nil {
+		t.Fatalf("encode imported nil element: %v", err)
+	}
+}
+
 // Deterministic encode sorts map entries; a nil element sorts as a missing
 // key instead of panicking.
 func TestDeterministicNilMapElement(t *testing.T) {
@@ -912,5 +931,221 @@ func TestDelimitedExtension(t *testing.T) {
 	mustSet(t, err)
 	if !bytes.Equal(wire, wire2) {
 		t.Fatalf("delimited ext re-encode: %x vs %x", wire, wire2)
+	}
+}
+
+// Two regular fields sharing a name are refused at load, like the C core:
+// byName would keep only the later one, so field("a") silently meant one of
+// two declared fields.
+func TestLoadDuplicateFieldName(t *testing.T) {
+	fd := &descriptorpb.FileDescriptorProto{
+		Name:    jstrp("dup.proto"),
+		Package: jstrp("dup"),
+		Syntax:  jstrp("proto3"),
+		MessageType: []*descriptorpb.DescriptorProto{msgOf("M", nil,
+			jfield("a", 1, jlabelOpt, descriptorpb.FieldDescriptorProto_TYPE_INT32, ""),
+			jfield("a", 2, jlabelOpt, descriptorpb.FieldDescriptorProto_TYPE_INT32, ""))},
+	}
+	raw, err := proto.Marshal(&descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{fd}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.Load(raw); err == nil {
+		t.Fatal("Load accepted two regular fields named a")
+	}
+}
+
+// A crafted descriptor carrying a negative oneof_index used to panic Load
+// with an index-out-of-range: the bounds check only tested the upper end.
+func TestLoadNegativeOneofIndex(t *testing.T) {
+	neg := int32(-1)
+	s, err := func() (*runtime.Schema, error) {
+		raw, merr := proto.Marshal(&descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{{
+			Name:    jstrp("n.proto"),
+			Package: jstrp("n"),
+			MessageType: []*descriptorpb.DescriptorProto{{
+				Name: jstrp("M"),
+				Field: []*descriptorpb.FieldDescriptorProto{{
+					Name: jstrp("a"), Number: ji32p(1), Label: labp(jlabelOpt),
+					Type: typp(descriptorpb.FieldDescriptorProto_TYPE_INT32), OneofIndex: &neg,
+				}},
+				OneofDecl: []*descriptorpb.OneofDescriptorProto{{Name: jstrp("o")}},
+			}},
+		}}})
+		if merr != nil {
+			return nil, merr
+		}
+		return runtime.Load(raw)
+	}()
+	if err != nil {
+		t.Fatalf("Load with negative oneof_index: %v", err)
+	}
+	if _, err := s.Type("n.M"); err != nil {
+		t.Fatalf("negative oneof_index should load as a plain field: %v", err)
+	}
+}
+
+// Nil trees encode as absent on the plain path; the deterministic and
+// unknown-bytes entry points used to dereference the nil receiver.
+func TestNilTreeEntryPoints(t *testing.T) {
+	s := mustLoad(t, "testdata/matrix3.desc")
+	typ := mustType(t, s, "structtest.Scalars3")
+	if out, err := typ.EncodeDeterministic(nil); err != nil || len(out) != 0 {
+		t.Fatalf("EncodeDeterministic(nil) = %x, %v; want empty, nil", out, err)
+	}
+	var m *runtime.DMsg
+	if got := m.UnknownBytes(); got != nil {
+		t.Fatalf("nil UnknownBytes = %x, want nil", got)
+	}
+}
+
+// Recursive Node over a hand-built model table, for the converter depth cap.
+type auditNode struct {
+	Next *auditNode
+	V    int32
+}
+
+func auditNodeMeta() *runtime.Table {
+	var meta *runtime.Table
+	meta = runtime.NewTable("audit.Node", []*runtime.Field{
+		{
+			Name: "next", Num: 1, Wire: runtime.WireLen, Kind: runtime.KindMessage,
+			Sub:    func() *runtime.Table { return meta },
+			GetMsg: func(msg any) any { return msg.(*auditNode).Next },
+			GetOrCreateMsg: func(msg any) any {
+				n := msg.(*auditNode)
+				if n.Next == nil {
+					n.Next = &auditNode{}
+				}
+				return n.Next
+			},
+			NewMsg: func() any { return &auditNode{} },
+		},
+		{
+			Name: "v", Num: 2, Wire: runtime.WireVarint, Kind: runtime.KindInt32,
+			GetI32: func(msg any) int32 { return msg.(*auditNode).V },
+			SetI32: func(msg any, v int32) { msg.(*auditNode).V = v },
+		},
+	})
+	return meta
+}
+
+func auditNodeType(t *testing.T) *runtime.DType {
+	t.Helper()
+	s := loadSet(t, &descriptorpb.FileDescriptorProto{
+		Name:    jstrp("node.proto"),
+		Package: jstrp("audit"),
+		MessageType: []*descriptorpb.DescriptorProto{msgOf("Node", nil,
+			jfield("next", 1, jlabelOpt, descriptorpb.FieldDescriptorProto_TYPE_MESSAGE, ".audit.Node"),
+			jfield("v", 2, jlabelOpt, descriptorpb.FieldDescriptorProto_TYPE_INT32, ""))},
+	})
+	return mustType(t, s, "audit.Node")
+}
+
+// Cyclic model graphs (and trees nested past the cap) used to recurse in
+// ImportModel/ExportModel/IsInitialized without bound: a stack overflow is
+// not recoverable, so every entry point now stops at MaxDepth like encode.
+func TestConvertAndIsInitDepthCap(t *testing.T) {
+	typ := auditNodeType(t)
+	meta := auditNodeMeta()
+
+	cyc := &auditNode{}
+	cyc.Next = cyc
+	if _, err := typ.ImportModel(cyc, meta); !errors.Is(err, runtime.ErrDepth) {
+		t.Fatalf("cyclic ImportModel err = %v, want ErrDepth", err)
+	}
+
+	// A deep acyclic tree exports until the cap, then fails the same way.
+	root := typ.New()
+	cur := root
+	for i := 0; i < 5000; i++ {
+		child, err := cur.NewMessage("next")
+		mustSet(t, err)
+		cur = child
+	}
+	if root.IsInitialized() {
+		t.Fatal("IsInitialized past MaxDepth reported true")
+	}
+	if err := typ.ExportModel(root, &auditNode{}, meta); !errors.Is(err, runtime.ErrDepth) {
+		t.Fatalf("deep ExportModel err = %v, want ErrDepth", err)
+	}
+	if _, err := root.Encode(); !errors.Is(err, runtime.ErrDepth) {
+		t.Fatalf("deep Encode err = %v, want ErrDepth", err)
+	}
+}
+
+// fromMillis marked presence with a bare int64/int32 regardless of the
+// target field's width; on an explicit int32 field the engine's typed
+// getter then panicked on the mismatched pointer. A proto2-shaped
+// Timestamp (explicit int32 seconds/nanos) must round-trip instead.
+func TestMillisExplicitWidth(t *testing.T) {
+	s := loadSet(t, &descriptorpb.FileDescriptorProto{
+		Name:    jstrp("ts.proto"),
+		Package: jstrp("wktx"),
+		MessageType: []*descriptorpb.DescriptorProto{msgOf("Ts", nil,
+			jfield("seconds", 1, jlabelOpt, descriptorpb.FieldDescriptorProto_TYPE_INT32, ""),
+			jfield("nanos", 2, jlabelOpt, descriptorpb.FieldDescriptorProto_TYPE_INT64, ""))},
+	})
+	typ := mustType(t, s, "wktx.Ts")
+	m, err := runtime.TimestampFromMillis(typ, 1500)
+	mustSet(t, err)
+	if _, err := typ.Encode(m); err != nil {
+		t.Fatalf("encode explicit-width millis: %v", err)
+	}
+	ms, err := runtime.TimestampMillis(m)
+	mustSet(t, err)
+	if ms != 1500 {
+		t.Fatalf("millis round trip = %d, want 1500", ms)
+	}
+	// A seconds value wider than the field must fail, not truncate: 3e12 ms
+	// is 3e9 seconds, past int32.
+	if _, err := runtime.TimestampFromMillis(typ, 3000000000000); !errors.Is(err, runtime.ErrLimit) {
+		t.Fatalf("int32 seconds overflow err = %v, want ErrLimit", err)
+	}
+	// An int64 nanos past the sub-second range must not wrap into range.
+	big := typ.New()
+	mustSet(t, big.SetInt("seconds", 0))
+	mustSet(t, big.SetInt("nanos", int64(1)<<32+5))
+	if _, err := runtime.TimestampMillis(big); err == nil {
+		t.Fatal("int64 nanos 2^32+5 accepted as 5ns")
+	}
+}
+
+// The seconds side of the same width rule: an unsigned 64-bit seconds
+// past MaxInt64 used to wrap through int64 into a small negative and
+// convert to a bogus millisecond value instead of failing.
+func TestMillisUnsignedSeconds(t *testing.T) {
+	s := loadSet(t, &descriptorpb.FileDescriptorProto{
+		Name:    jstrp("tsu.proto"),
+		Package: jstrp("wktu"),
+		MessageType: []*descriptorpb.DescriptorProto{msgOf("Ts", nil,
+			jfield("seconds", 1, jlabelOpt, descriptorpb.FieldDescriptorProto_TYPE_UINT64, ""),
+			jfield("nanos", 2, jlabelOpt, descriptorpb.FieldDescriptorProto_TYPE_INT32, ""))},
+	})
+	typ := mustType(t, s, "wktu.Ts")
+	m := typ.New()
+	mustSet(t, m.SetUint("seconds", math.MaxUint64))
+	if _, err := runtime.TimestampMillis(m); !errors.Is(err, runtime.ErrLimit) {
+		t.Fatalf("uint64 seconds MaxUint64 err = %v, want ErrLimit", err)
+	}
+	// A uint32 seconds above MaxInt32 stays positive at its own width.
+	s2 := loadSet(t, &descriptorpb.FileDescriptorProto{
+		Name:    jstrp("tsu2.proto"),
+		Package: jstrp("wktu2"),
+		MessageType: []*descriptorpb.DescriptorProto{msgOf("Ts", nil,
+			jfield("seconds", 1, jlabelOpt, descriptorpb.FieldDescriptorProto_TYPE_UINT32, ""),
+			jfield("nanos", 2, jlabelOpt, descriptorpb.FieldDescriptorProto_TYPE_INT32, ""))},
+	})
+	m2 := mustType(t, s2, "wktu2.Ts").New()
+	mustSet(t, m2.SetUint("seconds", 3000000000))
+	ms, err := runtime.TimestampMillis(m2)
+	mustSet(t, err)
+	if ms != 3000000000000 {
+		t.Fatalf("uint32 seconds 3000000000 = %d ms, want 3000000000000", ms)
+	}
+	// A negative millisecond value cannot fit unsigned seconds: fail, not
+	// wrap to UINT32_MAX.
+	if _, err := runtime.TimestampFromMillis(mustType(t, s2, "wktu2.Ts"), -1); !errors.Is(err, runtime.ErrLimit) {
+		t.Fatalf("uint32 negative seconds err = %v, want ErrLimit", err)
 	}
 }

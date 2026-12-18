@@ -29,7 +29,11 @@ work); decoded maps use keywords. Singular integers are longs (`uint64` above
 doubles are doubles, bytes fields are byte arrays, nested messages are maps,
 and repeated fields are sequentials. Absent fields are absent from decoded
 maps; encoding skips nil values, writes fields in schema order, and throws on
-an unknown key or a wrong value kind. A field the schema does not declare has
+an unknown key, a wrong value kind, or an integer outside its kind's raw
+range (32-bit kinds accept -2^31..2^32-1 raw patterns, so `{:u32 -1}` works
+but `{:u32 4294967296}` is refused instead of wrapping to 0). Only
+unqualified keyword and string keys are accepted; a symbol or namespaced
+keyword key is refused rather than silently dropped. A field the schema does not declare has
 no name, so it decodes to nothing -- use the Java API directly if you need
 the raw unknown bytes.
 

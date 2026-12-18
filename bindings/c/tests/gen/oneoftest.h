@@ -35,11 +35,30 @@ struct structtest_one_of_test {
     int32_t id; /* optional */
 };
 
+#ifdef __cplusplus
+extern inline const pbw_struct_field_t structtest_sub_fields[1];
+#else
+static const pbw_struct_field_t structtest_sub_fields[1];
+#endif
+#ifdef __cplusplus
+extern inline const pbw_struct_field_t structtest_one_of_test_fields[5];
+#else
+static const pbw_struct_field_t structtest_one_of_test_fields[5];
+#endif
+
+#ifdef __cplusplus
+inline const pbw_struct_field_t structtest_sub_fields[] = {
+#else
 static const pbw_struct_field_t structtest_sub_fields[] = {
+#endif
     {1, PBW_SF_INT32, 0, offsetof(structtest_sub_t, v), 0, 0, 0, 0, NULL, 0, PBW_TYPE_INT32, 0, 0, 0, 0, 0},
 };
 
+#ifdef __cplusplus
+inline const pbw_struct_field_t structtest_one_of_test_fields[] = {
+#else
 static const pbw_struct_field_t structtest_one_of_test_fields[] = {
+#endif
     {1, PBW_SF_INT32, 0, offsetof(structtest_one_of_test_t, kind) + offsetof(structtest_one_of_test_kind_u, num), 0, 0, 0, 0, NULL, 0, PBW_TYPE_INT32, 0, 0, 0, 1, offsetof(structtest_one_of_test_t, kind_case)},
     {2, PBW_SF_STRING, 0, offsetof(structtest_one_of_test_t, kind) + offsetof(structtest_one_of_test_kind_u, text), 0, 0, 0, 0, NULL, 0, PBW_TYPE_STRING, 2, 0, 0, 1, offsetof(structtest_one_of_test_t, kind_case)},
     {3, PBW_SF_MESSAGE, 0, offsetof(structtest_one_of_test_t, kind) + offsetof(structtest_one_of_test_kind_u, sub), 0, 0, sizeof(structtest_sub_t), 0, structtest_sub_fields, 1, PBW_TYPE_MESSAGE, 2, 0, 0, 1, offsetof(structtest_one_of_test_t, kind_case)},

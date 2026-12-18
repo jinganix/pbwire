@@ -136,9 +136,17 @@ free_node(ep_node_t *node)
     size_t i;
     ep_field_t *field;
 
+    if (node == NULL) {
+        return;
+    }
+
+    /* Recursion here follows owned sub-nodes only: synthesized map
+     * entry nodes (depth-capped at parse time, see parse_map_type)
+     * and oneof member lists (never nested). Shared msg/group/enum
+     * sub-nodes are owned by the cache and freed from there once. */
     if (node->fields != NULL) {
         for (i = 0; i < node->size; i++) {
-            if (node->n_type == node_msg || node->n_type == node_map || node->n_type == node_group) {
+            if (node->n_type == node_msg || node->n_type == node_map || node->n_type == node_group || node->n_type == node_oneof) {
                 field = &(((ep_field_t *)node->fields)[i]);
                 if (field->type == field_map || field->type == field_oneof) {
                     if (field->sub_node != NULL) {
@@ -280,6 +288,13 @@ parse_enum_fields(ErlNifEnv *env, ERL_NIF_TERM term, ep_node_t *node)
      * and fields[0] (the implicit default) would be garbage. */
     node->size = (uint32_t)(field - (ep_enum_field_t *)node->fields);
 
+    /* A valueless enum (empty list, or options only) has no fields
+     * array at all; fill_default would dereference it for the zero
+     * default. Valid protos always declare at least one value. */
+    if (node->size == 0) {
+        raise_exception(env, term);
+    }
+
     qsort(node->fields, node->size, sizeof(ep_enum_field_t), sort_compare_enum_field);
     node->v_size = (uint32_t)(v_field - (ep_enum_field_t *)node->v_fields);
     qsort(node->v_fields, node->v_size, sizeof(ep_enum_field_t), sort_compare_enum_v_field);
@@ -385,6 +400,26 @@ parse_map_type(ErlNifEnv *env, ERL_NIF_TERM term, ep_field_t *field)
 
     if (arity != 3 || array[0] != state->atom_map) {
         raise_exception(env, term);
+    }
+
+    /* A map value may itself be a map, term-nested as deep as the caller
+     * cares to build it: parsing (and later freeing) such a chain
+     * recurses in C, so count the nesting iteratively up front and
+     * reject anything past the decode-depth budget before building
+     * any of it. Msg/group references are by name, so maps are the
+     * only schema chain that can nest this way. */
+    {
+        ERL_NIF_TERM v = array[2];
+        uint32_t depth = 1;
+        ERL_NIF_TERM *v_array;
+        int32_t v_arity;
+
+        while (enif_get_tuple(env, v, &v_arity, to_const(v_array)) && v_arity == 3 && v_array[0] == state->atom_map) {
+            if (++depth > EP_MAX_DECODE_DEPTH) {
+                raise_exception(env, term);
+            }
+            v = v_array[2];
+        }
     }
 
     field->type = field_map;
@@ -556,6 +591,20 @@ fill_oneof_field(ErlNifEnv *env, ERL_NIF_TERM term, ep_field_t *field)
     field->sub_node->n_type = node_oneof;
     field->sub_node->size = len;
     check_ret(ret, parse_oneof_fields(env, array[3], field->sub_node));
+    /* Members share the oneof's record slot: the decoder writes decoded
+     * values at member->rnum in the parent spot array, so a member naming
+     * any other slot (or 0, which underflows above) would write out of
+     * bounds there. Reject it at load time instead. */
+    {
+        uint32_t mi;
+        ep_field_t *member = (ep_field_t *)(field->sub_node->fields);
+
+        for (mi = 0; mi < field->sub_node->size; mi++, member++) {
+            if (member->rnum != field->rnum) {
+                raise_exception(env, term);
+            }
+        }
+    }
     field->fnum = ((ep_field_t *)(field->sub_node->fields))->fnum;
 
     return RET_OK;
@@ -875,8 +924,16 @@ do_prelink_nodes(ErlNifEnv *env, ep_cache_t *cache, ep_node_t *node)
             check_ret(ret, link_sub_node(env, cache, field));
         }
 
+        /* The v_fields loop exists for oneof members, which the fields
+         * loop cannot reach through their wrapper. Regular fields are
+         * already linked above; visiting them again would re-enter
+         * every nested map sub-node a second time per level, an
+         * exponential prelink walk on nested-map schemas. */
         for (i = 0; i < node->v_size; i++) {
             fnum_field = (ep_fnum_field_t *)(node->v_fields) + i;
+            if (!fnum_field->field->is_oneof) {
+                continue;
+            }
             check_ret(ret, link_sub_node(env, cache, fnum_field->field));
         }
     }

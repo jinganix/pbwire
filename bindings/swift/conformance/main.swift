@@ -33,7 +33,10 @@ func writeFrame(_ payload: [UInt8]) {
 
 func readExactly(_ n: Int) -> [UInt8]? {
     var out = [UInt8]()
-    out.reserveCapacity(n)
+    // Grow by bytes actually read, never by the claimed length: a hostile
+    // header must not force a multi-gigabyte reservation before any byte
+    // arrives (allocation failure in Swift traps the process).
+    out.reserveCapacity(Swift.min(n, 1 << 20))
     while out.count < n {
         let chunk = FileHandle.standardInput.readData(ofLength: n - out.count)
         if chunk.isEmpty { return nil }
@@ -44,8 +47,12 @@ func readExactly(_ n: Int) -> [UInt8]? {
 
 func readFrame() -> [UInt8]? {
     guard let header = readExactly(4) else { return nil }
-    let size = Int(header[0]) | Int(header[1]) << 8 | Int(header[2]) << 16 | Int(header[3]) << 24
-    return readExactly(size)
+    let size = UInt32(header[0]) | UInt32(header[1]) << 8 | UInt32(header[2]) << 16
+        | UInt32(header[3]) << 24
+    // Official-suite frames are a few MiB at most; anything past 64 MiB is
+    // not a request this runner sent, and reading it would only block.
+    guard size <= 64 << 20 else { return nil }
+    return readExactly(Int(size))
 }
 
 /// One request in, one response out. Never throws: a failure is a response

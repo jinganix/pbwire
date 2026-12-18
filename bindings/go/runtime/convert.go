@@ -20,7 +20,7 @@ func (t *DType) ImportModel(model any, meta *Table) (*DMsg, error) {
 		return nil, fmt.Errorf("codec: import without a model table")
 	}
 	d := t.New()
-	if err := importInto(model, meta, d, t); err != nil {
+	if err := importInto(model, meta, d, t, 0); err != nil {
 		return nil, err
 	}
 	return d, nil
@@ -37,11 +37,14 @@ func (t *DType) ExportModel(d *DMsg, model any, meta *Table) error {
 	if meta == nil {
 		return fmt.Errorf("codec: export without a model table")
 	}
-	return exportInto(d, model, meta, d.typ)
+	return exportInto(d, model, meta, d.typ, 0)
 }
 
 // importInto copies one message level from the model side to the tree side.
-func importInto(model any, meta *Table, d *DMsg, t *DType) error {
+func importInto(model any, meta *Table, d *DMsg, t *DType, depth int) error {
+	if depth > MaxDepth {
+		return ErrDepth
+	}
 	rt := t.tableFor()
 	for i, fp := range t.plan.Fields {
 		mrow := lookup(meta, fp.Number)
@@ -52,7 +55,7 @@ func importInto(model any, meta *Table, d *DMsg, t *DType) error {
 		if drow == nil {
 			return fmt.Errorf("codec: type %s has no field %d", t.plan.Full, fp.Number)
 		}
-		if err := importRow(t, i, model, mrow, d, drow); err != nil {
+		if err := importRow(t, i, model, mrow, d, drow, depth); err != nil {
 			return fmt.Errorf("codec: field %s: %w", fp.Name, err)
 		}
 	}
@@ -65,16 +68,16 @@ func importInto(model any, meta *Table, d *DMsg, t *DType) error {
 }
 
 // importRow copies one field from the model row to the tree row.
-func importRow(t *DType, i int, model any, mrow *Field, d *DMsg, drow *Field) error {
+func importRow(t *DType, i int, model any, mrow *Field, d *DMsg, drow *Field, depth int) error {
 	if mrow.Repeated {
-		return importRepeated(t, i, model, mrow, d, drow)
+		return importRepeated(t, i, model, mrow, d, drow, depth)
 	}
 	if mrow.Oneof {
 		v, ok := mrow.GetOneof(model)
 		if !ok {
 			return nil
 		}
-		cv, err := importOneofValue(t, i, v, mrow)
+		cv, err := importOneofValue(t, i, v, mrow, depth)
 		if err != nil {
 			return err
 		}
@@ -86,7 +89,7 @@ func importRow(t *DType, i int, model any, mrow *Field, d *DMsg, drow *Field) er
 		if sub == nil {
 			return nil
 		}
-		child, err := importMessage(t, i, sub, mrow)
+		child, err := importMessage(t, i, sub, mrow, depth)
 		if err != nil {
 			return err
 		}
@@ -98,12 +101,12 @@ func importRow(t *DType, i int, model any, mrow *Field, d *DMsg, drow *Field) er
 }
 
 // importRepeated copies one repeated field element by element.
-func importRepeated(t *DType, i int, model any, mrow *Field, d *DMsg, drow *Field) error {
+func importRepeated(t *DType, i int, model any, mrow *Field, d *DMsg, drow *Field, depth int) error {
 	if mrow.Kind == KindMessage {
 		n := mrow.RepMsgLen(model)
 		for k := 0; k < n; k++ {
 			sub := mrow.RepMsgAt(model, k)
-			child, err := importMessage(t, i, sub, mrow)
+			child, err := importMessage(t, i, sub, mrow, depth)
 			if err != nil {
 				return err
 			}
@@ -118,10 +121,16 @@ func importRepeated(t *DType, i int, model any, mrow *Field, d *DMsg, drow *Fiel
 
 // importMessage copies one nested message, crossing a package boundary
 // through the sibling's own wire form when the model row is foreign.
-func importMessage(t *DType, i int, sub any, mrow *Field) (*DMsg, error) {
+func importMessage(t *DType, i int, sub any, mrow *Field, depth int) (*DMsg, error) {
 	st, err := t.sub(i)
 	if err != nil {
 		return nil, err
+	}
+	// A nil element (a repeated slice holding nil) imports as an empty
+	// message, before either branch can hand nil to a getter or a
+	// foreign Encode closure that type-asserts its argument.
+	if sub == nil {
+		return st.New(), nil
 	}
 	if mrow.Foreign != nil {
 		raw, err := mrow.Foreign.Encode(sub)
@@ -130,11 +139,8 @@ func importMessage(t *DType, i int, sub any, mrow *Field) (*DMsg, error) {
 		}
 		return st.Decode(raw)
 	}
-	if sub == nil {
-		return st.New(), nil
-	}
 	child := st.New()
-	if err := importInto(sub, mrow.subTable(), child, st); err != nil {
+	if err := importInto(sub, mrow.subTable(), child, st, depth+1); err != nil {
 		return nil, err
 	}
 	return child, nil
@@ -143,15 +149,18 @@ func importMessage(t *DType, i int, sub any, mrow *Field) (*DMsg, error) {
 // importOneofValue converts a set oneof member for the tree side. Message
 // members arrive as generated structs and leave as value trees; scalars pass
 // through unwrapped.
-func importOneofValue(t *DType, i int, v any, mrow *Field) (any, error) {
+func importOneofValue(t *DType, i int, v any, mrow *Field, depth int) (any, error) {
 	if mrow.Kind != KindMessage {
 		return v, nil
 	}
-	return importMessage(t, i, v, mrow)
+	return importMessage(t, i, v, mrow, depth)
 }
 
 // exportInto copies one message level from the tree side to the model side.
-func exportInto(d *DMsg, model any, meta *Table, t *DType) error {
+func exportInto(d *DMsg, model any, meta *Table, t *DType, depth int) error {
+	if depth > MaxDepth {
+		return ErrDepth
+	}
 	rt := t.tableFor()
 	for i, fp := range t.plan.Fields {
 		mrow := lookup(meta, fp.Number)
@@ -162,7 +171,7 @@ func exportInto(d *DMsg, model any, meta *Table, t *DType) error {
 		if drow == nil {
 			return fmt.Errorf("codec: type %s has no field %d", t.plan.Full, fp.Number)
 		}
-		if err := exportRow(t, i, d, drow, model, mrow); err != nil {
+		if err := exportRow(t, i, d, drow, model, mrow, depth); err != nil {
 			return fmt.Errorf("codec: field %s: %w", fp.Name, err)
 		}
 	}
@@ -175,16 +184,16 @@ func exportInto(d *DMsg, model any, meta *Table, t *DType) error {
 }
 
 // exportRow copies one field from the tree row to the model row.
-func exportRow(t *DType, i int, d *DMsg, drow *Field, model any, mrow *Field) error {
+func exportRow(t *DType, i int, d *DMsg, drow *Field, model any, mrow *Field, depth int) error {
 	if mrow.Repeated {
-		return exportRepeated(t, i, d, drow, model, mrow)
+		return exportRepeated(t, i, d, drow, model, mrow, depth)
 	}
 	if mrow.Oneof {
 		v, ok := drow.GetOneof(d)
 		if !ok {
 			return nil
 		}
-		cv, err := exportOneofValue(t, i, v, mrow)
+		cv, err := exportOneofValue(t, i, v, mrow, depth)
 		if err != nil {
 			return err
 		}
@@ -200,13 +209,13 @@ func exportRow(t *DType, i int, d *DMsg, drow *Field, model any, mrow *Field) er
 		if target == nil {
 			return fmt.Errorf("codec: cannot create model submessage")
 		}
-		return exportMessage(t, i, sub.(*DMsg), target, mrow)
+		return exportMessage(t, i, sub.(*DMsg), target, mrow, depth)
 	}
 	return exportScalar(d, drow, model, mrow)
 }
 
 // exportRepeated copies one repeated field element by element.
-func exportRepeated(t *DType, i int, d *DMsg, drow *Field, model any, mrow *Field) error {
+func exportRepeated(t *DType, i int, d *DMsg, drow *Field, model any, mrow *Field, depth int) error {
 	if mrow.Kind == KindMessage {
 		n := drow.RepMsgLen(d)
 		for k := 0; k < n; k++ {
@@ -215,7 +224,7 @@ func exportRepeated(t *DType, i int, d *DMsg, drow *Field, model any, mrow *Fiel
 			if target == nil {
 				return fmt.Errorf("codec: cannot append model submessage")
 			}
-			if err := exportMessage(t, i, sub.(*DMsg), target, mrow); err != nil {
+			if err := exportMessage(t, i, sub.(*DMsg), target, mrow, depth); err != nil {
 				return err
 			}
 		}
@@ -226,7 +235,7 @@ func exportRepeated(t *DType, i int, d *DMsg, drow *Field, model any, mrow *Fiel
 
 // exportMessage copies one nested message, crossing a package boundary
 // through the sibling's own wire form when the model row is foreign.
-func exportMessage(t *DType, i int, sub *DMsg, target any, mrow *Field) error {
+func exportMessage(t *DType, i int, sub *DMsg, target any, mrow *Field, depth int) error {
 	st, err := t.sub(i)
 	if err != nil {
 		return err
@@ -238,11 +247,11 @@ func exportMessage(t *DType, i int, sub *DMsg, target any, mrow *Field) error {
 		}
 		return mrow.Foreign.Decode(target, raw)
 	}
-	return exportInto(sub, target, mrow.subTable(), st)
+	return exportInto(sub, target, mrow.subTable(), st, depth+1)
 }
 
 // exportOneofValue converts a set oneof member for the model side.
-func exportOneofValue(t *DType, i int, v any, mrow *Field) (any, error) {
+func exportOneofValue(t *DType, i int, v any, mrow *Field, depth int) (any, error) {
 	if mrow.Kind != KindMessage {
 		return v, nil
 	}
@@ -268,7 +277,7 @@ func exportOneofValue(t *DType, i int, v any, mrow *Field) (any, error) {
 		}
 		return target, nil
 	}
-	if err := exportInto(sub, target, mrow.subTable(), st); err != nil {
+	if err := exportInto(sub, target, mrow.subTable(), st, depth+1); err != nil {
 		return nil, err
 	}
 	return target, nil

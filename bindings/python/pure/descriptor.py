@@ -75,6 +75,20 @@ EXPLICIT = 1
 REQUIRED = 2
 MESSAGE_PRESENCE = 3
 
+# Editions FeatureSet fields, in wire-number order: resolved values use the
+# descriptor's own enum numbers, 0 meaning unset.
+FS_PRESENCE = 0   # 1 EXPLICIT, 2 IMPLICIT, 3 LEGACY_REQUIRED
+FS_ENUM_OPEN = 1  # 1 OPEN, 2 CLOSED
+FS_REPACK = 2     # 1 PACKED, 2 EXPANDED
+FS_UTF8 = 3       # 2 VERIFY, 3 NONE
+FS_MSG_ENC = 4    # 1 LENGTH_PREFIXED, 2 DELIMITED
+
+
+def _apply_features(dst, overrides):
+    for i in range(5):
+        if overrides[i] != 0:
+            dst[i] = overrides[i]
+
 
 def is_packable(kind):
     """The packable numeric kinds: packed runs cross every one of them."""
@@ -234,8 +248,8 @@ class PField:
     __slots__ = (
         "name", "extendee", "number", "label", "type", "type_name",
         "oneof_index", "proto3_optional", "packed", "has_packed_option",
-        "enum_open", "utf8", "message_type", "enum_type", "enum_closed",
-        "oneof", "has_presence", "full_name",
+        "feat", "utf8", "delimited", "message_type", "enum_type",
+        "enum_closed", "oneof", "has_presence", "legacy_required", "full_name",
     )
 
     def __init__(self):
@@ -249,17 +263,21 @@ class PField:
         self.proto3_optional = False
         self.packed = False
         self.has_packed_option = False
-        # Editions FeatureSet.enum_type: 0 unset, 1 OPEN, 2 CLOSED.
-        self.enum_open = 0
-        # Editions FeatureSet.utf8_validation: 0 unset, 2 VERIFY, 3 NONE.
-        self.utf8 = 0
+        # Per-field FeatureSet override, zeros when absent.
+        self.feat = [0, 0, 0, 0, 0]
+        # Linked: resolved utf8_validation (2 VERIFY, 3 NONE) and the
+        # editions message_encoding=DELIMITED group framing.
+        self.utf8 = 3
+        self.delimited = False
         # Linked: the parsed message/enum and the oneof.
         self.message_type = None
         self.enum_type = None
         self.enum_closed = False
         self.oneof = None
-        # Linked: explicit presence (not a proto3 plain scalar).
+        # Linked: explicit presence (not a proto3 plain scalar) and the
+        # editions field_presence=LEGACY_REQUIRED spelling of required.
         self.has_presence = False
+        self.legacy_required = False
         # Linked: the global extension name.
         self.full_name = None
 
@@ -273,24 +291,25 @@ class PEnumValue:
 
 
 class PEnum:
-    __slots__ = ("name", "full_name", "values", "enum_open", "closed")
+    __slots__ = ("name", "full_name", "values", "feat", "closed")
 
     def __init__(self):
         self.name = None
         self.full_name = ""
         self.values = []
-        self.enum_open = 0
+        self.feat = [0, 0, 0, 0, 0]
         self.closed = False
 
 
 class PMessage:
-    __slots__ = ("name", "full_name", "map_entry", "fields", "nested",
+    __slots__ = ("name", "full_name", "map_entry", "feat", "fields", "nested",
                  "extensions", "oneofs", "enums", "reserved_names")
 
     def __init__(self):
         self.name = None
         self.full_name = ""
         self.map_entry = False
+        self.feat = [0, 0, 0, 0, 0]
         self.fields = []
         self.nested = []
         self.extensions = []
@@ -300,17 +319,17 @@ class PMessage:
 
 
 class PFile:
-    __slots__ = ("name", "pkg", "syntax", "edition", "enum_open", "utf8",
+    __slots__ = ("name", "pkg", "syntax", "edition", "feat",
                  "messages", "extensions", "enums")
 
     def __init__(self):
         self.name = None
         self.pkg = ""
         self.syntax = "proto2"
-        # Field 14: an editions file (behaves as proto3 here).
-        self.edition = False
-        self.enum_open = 0
-        self.utf8 = 0
+        # Field 14: the edition number (e.g. 1000 for EDITION_2023); 0 when
+        # the file is a plain proto2/proto3 file.
+        self.edition = 0
+        self.feat = [0, 0, 0, 0, 0]
         self.messages = []
         self.extensions = []
         self.enums = []
@@ -350,10 +369,10 @@ def parse_file(b, off, length):
         num = tag >> 3
         wt = tag & 7
         if wt == WT_VARINT:
-            # Field 14 is the edition marker; its value is irrelevant here.
+            # Field 14 is the edition marker (998 proto2 placeholder, 999
+            # proto3 placeholder, 1000+ real editions).
             if num == 14:
-                r_var(r)
-                f.edition = True
+                f.edition = _as_int32(r_var(r))
             else:
                 skip(r, wt)
             continue
@@ -366,8 +385,7 @@ def parse_file(b, off, length):
             elif num == 7:
                 f.extensions.append(parse_field(r.b, r.pos, n))
             elif num == 8:
-                f.enum_open = parse_features(r.b, r.pos, r.pos + n, 50)
-                f.utf8 = parse_features_utf8(r.b, r.pos, r.pos + n, 50)
+                parse_feature_set_option(r.b, r.pos, r.pos + n, 50, f.feat)
             elif num == 1:
                 f.name = _str(r.b, r.pos, n)
             elif num == 2:
@@ -406,7 +424,7 @@ def parse_message(b, off, length, depth):
         elif num == 6:
             m.extensions.append(parse_field(r.b, r.pos, n))
         elif num == 7:
-            m.map_entry = parse_map_entry(r.b, r.pos, n)
+            parse_message_options(r.b, r.pos, n, m)
         elif num == 8:
             m.oneofs.append(parse_oneof(r.b, r.pos, n))
         elif num == 10:
@@ -446,7 +464,7 @@ def parse_enum(b, off, length):
         elif num == 2:
             e.values.append(parse_enum_value(r.b, r.pos, n))
         elif num == 3:
-            e.enum_open = parse_features(r.b, r.pos, r.pos + n, 7)
+            parse_feature_set_option(r.b, r.pos, r.pos + n, 7, e.feat)
         r.pos += n
     return e
 
@@ -477,85 +495,57 @@ def parse_enum_value(b, off, length):
     return v
 
 
-def parse_map_entry(b, off, length):
-    """MessageOptions.map_entry is field 7."""
+def parse_message_options(b, off, length, m):
+    """MessageOptions: map_entry (7) and the editions FeatureSet (12)."""
     r = _reader(b, off, length)
-    map_entry = False
     while r.pos < r.end:
         tag = r_var(r)
+        num = tag >> 3
+        if num == 7 and tag & 7 == WT_VARINT:
+            m.map_entry = r_var(r) != 0
+        elif num == 12 and tag & 7 == WT_LEN:
+            n = r_len(r)
+            parse_feature_set(r.b, r.pos, r.pos + n, m.feat)
+            r.pos += n
+        else:
+            skip(r, tag & 7)
+
+
+def parse_feature_set_option(b, off, end, option_number, out):
+    """Reads one Options message and folds its FeatureSet (field
+    option_number) into ``out``; absent fields stay untouched."""
+    r = _reader(b, off, end - off)
+    while r.pos < r.end:
+        tag = r_var(r)
+        num = tag >> 3
+        if num == option_number and tag & 7 == WT_LEN:
+            n = r_len(r)
+            parse_feature_set(r.b, r.pos, r.pos + n, out)
+            r.pos += n
+        else:
+            skip(r, tag & 7)
+
+
+def parse_feature_set(b, off, end, out):
+    """FeatureSet fields 1-5 into the 5-slot resolved-features list."""
+    r = _reader(b, off, end - off)
+    while r.pos < r.end:
+        tag = r_var(r)
+        num = tag >> 3
         if tag & 7 != WT_VARINT:
             skip(r, tag & 7)
             continue
-        if tag >> 3 == 7:
-            map_entry = r_var(r) != 0
-        else:
-            skip(r, WT_VARINT)
-    return map_entry
-
-
-def parse_features(b, off, end, option_number):
-    """Reads one Options message and returns FeatureSet.enum_type (1 OPEN,
-    2 CLOSED) when it carries one; 0 means unset."""
-    r = _reader(b, off, end - off)
-    open_ = 0
-    while r.pos < r.end:
-        tag = r_var(r)
-        num = tag >> 3
-        if tag & 7 != WT_LEN:
-            skip(r, tag & 7)
-            continue
-        n = r_len(r)
-        if num == option_number:
-            open_ = parse_feature_set_enum_type(r.b, r.pos, r.pos + n)
-        r.pos += n
-    return open_
-
-
-def parse_features_utf8(b, off, end, option_number):
-    """FileOptions.features (50) -> FeatureSet.utf8_validation."""
-    r = _reader(b, off, end - off)
-    utf8 = 0
-    while r.pos < r.end:
-        tag = r_var(r)
-        num = tag >> 3
-        if tag & 7 != WT_LEN:
-            skip(r, tag & 7)
-            continue
-        n = r_len(r)
-        if num == option_number:
-            utf8 = parse_feature_set_utf8(r.b, r.pos, r.pos + n)
-        r.pos += n
-    return utf8
-
-
-def parse_feature_set_enum_type(b, off, end):
-    """FeatureSet.enum_type = 2: 1 OPEN or 2 CLOSED."""
-    r = _reader(b, off, end - off)
-    open_ = 0
-    while r.pos < r.end:
-        tag = r_var(r)
-        if tag >> 3 == 2 and tag & 7 == WT_VARINT:
-            v = _as_int32(r_var(r))
-            if v == 1 or v == 2:
-                open_ = v
-        else:
-            skip(r, tag & 7)
-    return open_
-
-
-def parse_feature_set_utf8(b, off, end):
-    """FeatureSet.utf8_validation = 4: 2 VERIFY or 3 NONE."""
-    r = _reader(b, off, end - off)
-    utf8 = 0
-    while r.pos < r.end:
-        tag = r_var(r)
-        if tag >> 3 == 4 and tag & 7 == WT_VARINT:
-            v = _as_int32(r_var(r))
-            if v == 2 or v == 3:
-                utf8 = v
-        else:
-            skip(r, tag & 7)
-    return utf8
+        v = _as_int32(r_var(r))
+        if num == 1 and 1 <= v <= 3:
+            out[FS_PRESENCE] = v
+        elif num == 2 and 1 <= v <= 2:
+            out[FS_ENUM_OPEN] = v
+        elif num == 3 and 1 <= v <= 2:
+            out[FS_REPACK] = v
+        elif num == 4 and 2 <= v <= 3:
+            out[FS_UTF8] = v
+        elif num == 5 and 1 <= v <= 2:
+            out[FS_MSG_ENC] = v
 
 
 def parse_field(b, off, length):
@@ -590,7 +580,12 @@ def parse_field(b, off, length):
             r.pos += n
         else:
             skip(r, wt)
-    if f.name is None or f.type == 0 or f.number == 0:
+    # The C core's PBW_MAX_FIELD_NUMBER (2^29 - 1): a negative number wraps
+    # the tag bytes (a field -1 encodes as field 31), and an oversized one
+    # builds a tag the reference rejects, so a malformed set fails here like
+    # every twin core.
+    if (f.name is None or f.type == 0 or f.number < 1 or
+            f.number > 536870911):
         raise CoreError("field without name/type/number")
     if f.type < T_DOUBLE or f.type > T_SINT64:
         raise CoreError("bad field type %d" % f.type)
@@ -610,8 +605,7 @@ def parse_field_options(b, off, end, f):
             f.has_packed_option = True
         elif num == 21 and tag & 7 == WT_LEN:
             n = r_len(r)
-            f.enum_open = parse_feature_set_enum_type(r.b, r.pos, r.pos + n)
-            f.utf8 = parse_feature_set_utf8(r.b, r.pos, r.pos + n)
+            parse_feature_set(r.b, r.pos, r.pos + n, f.feat)
             r.pos += n
         else:
             skip(r, tag & 7)
@@ -642,42 +636,53 @@ def _index_enum(e, scope, enums):
     enums[e.full_name] = e
 
 
-def _link_enum(e, proto3, file_enum_open):
-    """An enum is closed for proto2 files (and editions files asking for it)."""
+def _link_enum(e, inherited):
+    """An enum is closed when its resolved enum_type feature is CLOSED."""
     if e.name is None:
         raise CoreError("enum without a name")
-    if e.enum_open != 0:
-        e.closed = e.enum_open == 2
-    elif file_enum_open != 0:
-        e.closed = file_enum_open == 2
-    else:
-        e.closed = not proto3
+    feat = list(inherited)
+    _apply_features(feat, e.feat)
+    e.closed = feat[FS_ENUM_OPEN] == 2
 
 
-def _link_enums(m, proto3, file_enum_open):
+def _message_feat(m, inherited):
+    feat = list(inherited)
+    _apply_features(feat, m.feat)
+    return feat
+
+
+def _link_enums(m, inherited):
+    feat = _message_feat(m, inherited)
     for e in m.enums:
-        _link_enum(e, proto3, file_enum_open)
+        _link_enum(e, feat)
     for n in m.nested:
-        _link_enums(n, proto3, file_enum_open)
+        _link_enums(n, feat)
 
 
-def _link_message(m, scope, proto3, file_enum_open, file_utf8, by_name, enums):
+def _link_message(m, scope, proto3, is_editions, inherited, by_name, enums):
+    feat = _message_feat(m, inherited)
     for f in m.fields:
-        _link_field(f, scope, proto3, file_utf8, by_name, enums, m)
+        _link_field(f, scope, proto3, is_editions, feat, by_name, enums, m)
     for n in m.nested:
-        _link_message(n, m.full_name, proto3, file_enum_open, file_utf8,
-                      by_name, enums)
+        _link_message(n, m.full_name, proto3, is_editions, feat, by_name, enums)
     for e in m.extensions:
-        _link_field(e, scope, proto3, file_utf8, by_name, enums, None)
+        _link_field(e, scope, proto3, is_editions, feat, by_name, enums, None)
+        # The extension's global name is qualified by its declaring message,
+        # not by m's parent scope: two holders nested in one extendee may
+        # declare same-named extensions (MessageSetCorrect does), and only the
+        # declaring message tells them apart.
         e.full_name = (None if e.name is None
-                       else e.name if scope == "" else scope + "." + e.name)
+                       else e.name if m.full_name == ""
+                       else m.full_name + "." + e.name)
 
 
 def _is_packable_type(t):
     return not (t == T_STRING or t == T_GROUP or t == T_MESSAGE or t == T_BYTES)
 
 
-def _link_field(f, scope, proto3, file_utf8, by_name, enums, parent):
+def _link_field(f, scope, proto3, is_editions, mfeat, by_name, enums, parent):
+    feat = list(mfeat)
+    _apply_features(feat, f.feat)
     if f.oneof_index >= 0 and parent is not None:
         if f.oneof_index >= len(parent.oneofs):
             raise CoreError("field %s: oneof_index out of range" % f.name)
@@ -692,23 +697,25 @@ def _link_field(f, scope, proto3, file_utf8, by_name, enums, parent):
             raise CoreError("field %s: no such enum %s" % (f.name, f.type_name))
         # Editions may close one field in an open file; that wins over the enum
         # type, exactly like the core's per-field enum_open.
-        f.enum_closed = (f.enum_open == 2 if f.enum_open != 0
+        f.enum_closed = (f.feat[FS_ENUM_OPEN] == 2
+                         if f.feat[FS_ENUM_OPEN] != 0
                          else f.enum_type.closed)
     if f.label == L_REPEATED and _is_packable_type(f.type) and not f.has_packed_option:
-        f.packed = proto3  # the syntax default
-    # utf8_validation: field FeatureSet, then the file's, then the dialect
-    # default (VERIFY for proto3/editions, NONE for proto2). Only `string`
-    # fields carry it, and only they validate on parse.
-    if f.type == T_STRING:
-        utf8 = f.utf8 if f.utf8 != 0 else (file_utf8 if file_utf8 != 0
-                                           else 2 if proto3 else 3)
-        f.utf8 = 2 if utf8 == 2 else 3
-    else:
-        f.utf8 = 3
+        f.packed = feat[FS_REPACK] == 1
+    # message_encoding=DELIMITED frames a singular/repeated message with
+    # group tags; the lookup/type resolution above stays message-typed.
+    f.delimited = f.type == T_MESSAGE and feat[FS_MSG_ENC] == 2
+    # utf8_validation, resolved at field scope: only `string` carries it.
+    f.utf8 = 2 if (f.type == T_STRING and feat[FS_UTF8] == 2) else 3
+    presence = feat[FS_PRESENCE]
+    if f.proto3_optional:
+        presence = 1
+    f.legacy_required = (is_editions and presence == 3
+                         and f.label != L_REPEATED)
     f.has_presence = (
         f.label != L_REPEATED
         and (f.type == T_MESSAGE or f.type == T_GROUP or f.label == L_REQUIRED
-             or not proto3 or f.proto3_optional)
+             or not proto3 or f.proto3_optional or presence == 1)
     )
 
 
@@ -766,19 +773,35 @@ def _link_files(files):
         for e in f.enums:
             _index_enum(e, f.pkg, enums)
     for f in files:
-        # Editions files carry syntax "editions" plus field 14: the core treats
-        # them as proto3, so packed defaults and presence match.
-        proto3 = f.syntax == "proto3" or f.edition
+        has_edition = f.edition != 0
+        # An editions file with the proto2 edition placeholder (998) keeps
+        # proto2 dialect; every other edition behaves like proto3 unless its
+        # FeatureSet says otherwise.
+        proto3 = f.edition != 998 if has_edition else f.syntax == "proto3"
+        # Dialect defaults as FeatureSet numbers: proto3/proto3-edition have
+        # implicit presence, open enums, packed repeats and VERIFY strings;
+        # proto2 and edition 2023 spell the same rules explicitly (2023's
+        # default presence is EXPLICIT).
+        implicit = f.edition == 999 if has_edition else proto3
+        base = [
+            2 if implicit else 1,
+            1 if proto3 else 2,
+            1 if proto3 else 2,
+            2 if proto3 else 3,
+            1,
+        ]
+        _apply_features(base, f.feat)
         for e in f.enums:
-            _link_enum(e, proto3, f.enum_open)
+            _link_enum(e, base)
         # Enums close/open before fields link: a field copies its enum's closed
         # flag, so the enum must be linked first.
         for m in f.messages:
-            _link_enums(m, proto3, f.enum_open)
+            _link_enums(m, base)
         for m in f.messages:
-            _link_message(m, f.pkg, proto3, f.enum_open, f.utf8, by_name, enums)
+            _link_message(m, f.pkg, proto3, has_edition, base, by_name, enums)
         for e in f.extensions:
-            _link_field(e, f.pkg, proto3, f.utf8, by_name, enums, None)
+            _link_field(e, f.pkg, proto3, has_edition, base, by_name, enums,
+                        None)
             e.full_name = (None if e.name is None
                            else e.name if f.pkg == "" else f.pkg + "." + e.name)
 
@@ -902,6 +925,8 @@ class _Builder:
 
     def _build_field(self, f, oneofs):
         kind = _kind_of(f.type)
+        if f.delimited:
+            kind = K_GROUP
         repeated = f.label == L_REPEATED
         oneof = -1
         if f.oneof is not None:
@@ -913,7 +938,7 @@ class _Builder:
                 oneof = idx
         if oneof >= 0:
             presence = EXPLICIT  # reads/writes go through the oneof case
-        elif f.label == L_REQUIRED:
+        elif f.label == L_REQUIRED or f.legacy_required:
             presence = REQUIRED
         elif kind == K_MESSAGE or kind == K_GROUP:
             presence = MESSAGE_PRESENCE
@@ -922,14 +947,19 @@ class _Builder:
         else:
             presence = IMPLICIT
         packed = repeated and f.packed
-        wt = _wire_type(f.type, packed)
+        if kind == K_GROUP:
+            wt = 3
+            elem_wt = 3
+        else:
+            wt = _wire_type(f.type, packed)
+            elem_wt = _wire_type(f.type, False)
         number = f.number
         return Field(
             number=number,
             name=f.name,
             kind=kind,
             wt=wt,
-            elem_wt=_wire_type(f.type, False),
+            elem_wt=elem_wt,
             repeated=repeated,
             packed=packed,
             oneof=oneof,
@@ -973,6 +1003,21 @@ def _finish_def(d, fields, oneofs):
     # Stable sort by field number: the slots decode into are field-number
     # ordered, like the C core's table.
     fields.sort(key=lambda f: f.number)
+    # The C core rejects a duplicate number or duplicate regular-field name
+    # at load (ds_add_field): two fields sharing a number would decode into
+    # two slots and encode twice, and a repeated name shadows the first in
+    # by_name. Extensions key on their global name, so same-short-named
+    # extensions from different declaring scopes stay distinct.
+    seen = set()
+    for i, f in enumerate(fields):
+        if i > 0 and fields[i - 1].number == f.number:
+            raise CoreError("duplicate field number %d in %s"
+                            % (f.number, d.full_name))
+        key = f.full_name if f.full_name is not None else f.name
+        if key in seen:
+            raise CoreError("duplicate field name %s.%s"
+                            % (d.full_name, f.name))
+        seen.add(key)
     max_number = 0
     has_required = False
     for f in fields:

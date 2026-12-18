@@ -115,6 +115,84 @@ function descriptor_tests(data::AbstractString = CORE_FIXTURES)
     end
     check(field_by_name(odef, "id").oneof == -1, "id is not in the oneof")
 
+    # ------------------------------------------- malformed descriptor sets
+    # A hostile set must fail as CoreError (status != -99), like the C core:
+    # a negative field number used to escape as a raw InexactError from the
+    # tag builder, and duplicate numbers/names were silently accepted.
+    core_throws(f) = (s = status_of(f); s !== nothing && s != -99)
+    function bad_set(fields)
+        vu(v0::UInt64) = begin
+            v = v0; out = UInt8[]
+            while v > 0x7f
+                push!(out, UInt8((v & 0x7f) | 0x80)); v >>= 7
+            end
+            push!(out, UInt8(v)); out
+        end
+        ld(n, p) = UInt8[vu(UInt64(n * 8 + 2))...; vu(UInt64(length(p)))...; p...]
+        msg = copy(ld(1, Vector{UInt8}("M")))
+        for f in fields
+            append!(msg, ld(2, f))
+        end
+        file = UInt8[ld(1, Vector{UInt8}("x.proto"))...;
+            ld(2, Vector{UInt8}("p"))...; ld(4, msg)...;
+            ld(12, Vector{UInt8}("proto3"))...]
+        return ld(1, file)
+    end
+    # One FieldDescriptorProto: name, number (raw varint bytes), label=1, type=5.
+    mkfld(name, number_bytes) = begin
+        p = UInt8[0x0a, UInt8(length(name))]
+        append!(p, Vector{UInt8}(name)); push!(p, 0x18)
+        append!(p, number_bytes)
+        append!(p, UInt8[0x20, 0x01, 0x28, 0x05])
+        p
+    end
+    function ext_set()
+        vu(v0::UInt64) = begin
+            v = v0; out = UInt8[]
+            while v > 0x7f
+                push!(out, UInt8((v & 0x7f) | 0x80)); v >>= 7
+            end
+            push!(out, UInt8(v)); out
+        end
+        vint(n, v) = UInt8[n * 8; vu(UInt64(v))...]
+        ld(n, p) = UInt8[n * 8 + 2; vu(UInt64(length(p))); p...]
+        units(s) = Vector{UInt8}(codeunits(s))
+        extfield(number) = UInt8[ld(1, units("f"))...;
+            ld(2, units(".p.M"))...; vint(3, number)...;
+            vint(4, 1)...; vint(5, 5)...]
+        holder(name, number) = UInt8[ld(1, units(name))...;
+            ld(6, extfield(number))...]
+        extendee = UInt8[ld(1, units("M"))...]
+        file = UInt8[ld(1, units("x.proto"))...; ld(2, units("p"))...;
+            ld(4, extendee)...; ld(4, holder("A", 1))...;
+            ld(4, holder("B", 2))...; ld(12, units("proto2"))...]
+        return ld(1, file)
+    end
+    neg = bad_set([mkfld("f", UInt8[fill(0xff, 9); 0x01])])
+    check(core_throws(() -> from_bytes(neg)),
+        "a negative field number is a CoreError")
+    mkfld1(name, number) = mkfld(name, UInt8[number])
+    check(core_throws(() -> from_bytes(bad_set([mkfld1("f", 1), mkfld1("g", 1)]))),
+        "duplicate field numbers are a CoreError")
+    # Two regular fields sharing a name have no defining scope to tell them
+    # apart; the C core rejects them (extensions are the case that may share
+    # a short name below).
+    check(core_throws(() -> from_bytes(bad_set([mkfld1("f", 1), mkfld1("f", 2)]))),
+        "duplicate regular field names are a CoreError")
+    check(!core_throws(() -> from_bytes(bad_set([mkfld1("f", 1), mkfld1("g", 2)]))),
+        "a well-formed synthetic set still loads")
+
+    # MessageSet: two holders each declare an extension with the same short
+    # name and different numbers. They are distinct fields, told apart by the
+    # declaring message in full_name.
+    check(!core_throws(() -> from_bytes(ext_set())),
+        "same short-named extensions from different holders load")
+    mdef = msgtype(from_bytes(ext_set()), "p.M").def
+    exts = [f for f in mdef.fields if f.full_name !== nothing]
+    check(length(exts) == 2 && exts[1].full_name == "p.A.f" &&
+          exts[2].full_name == "p.B.f",
+        "extensions keep their declaring-message full name")
+
     # ---------------------------------------------------------- synthetic
     node = deep_type()
     check(field_count(node.def) == 1, "synthetic: one field")

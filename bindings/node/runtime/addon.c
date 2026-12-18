@@ -206,6 +206,16 @@ packable(pbw_type type)
 typedef struct desc_table desc_table;
 typedef struct schema_handle schema_handle;
 
+#define HANDLE_MAGIC 0x50626e31u /* "Pbn1": tags every wrapped handle */
+enum { HANDLE_SCHEMA = 1,
+       HANDLE_DESC = 2,
+       HANDLE_MESSAGE = 3 };
+
+typedef struct {
+    uint32_t magic;
+    uint32_t kind;
+} handle_head;
+
 typedef struct {
     const pbw_field *field; /* resolved once, so hot loops hand it straight to */
     const char *name;       /* pbw_message_{get,set}_field()                  */
@@ -235,6 +245,7 @@ struct desc_table {
 };
 
 struct schema_handle {
+    handle_head head;
     pbw_schema *schema;
     desc_table **tables;
     size_t count;
@@ -242,12 +253,16 @@ struct schema_handle {
 };
 
 typedef struct {
+    handle_head head;
     schema_handle *schema;
     desc_table *table;
     pbw_ctx *enc; /* reusable encode buffer for this type */
     const uint8_t *enc_data;
     size_t enc_len;
-    int enc_valid; /* the scratch holds enc_len bytes of this type's encoding */
+    int enc_valid;  /* the scratch holds enc_len bytes of this type's encoding */
+    int enc_active; /* an encodeObject walk on this type is in progress: its
+                       arena holds the tree being built, so a reentrant
+                       encode on the same type must not reset it */
     napi_ref schema_ref;
 } desc_handle;
 
@@ -273,10 +288,13 @@ typedef struct {
 } slice_list;
 
 typedef struct {
+    handle_head head;
     desc_handle *desc;
     napi_ref desc_ref; /* keeps the descriptor's schema alive */
     pbw_message *msg;
     int freed;
+    int busy; /* a JS-calling walk (set/sink) owns this tree: reentrant use
+                 of the same handle would free or mutate it mid-walk */
 } message_handle;
 
 /* Every napi_* call is checked: a failure becomes a thrown error, never a
@@ -330,10 +348,21 @@ get_args(napi_env env, napi_callback_info info, napi_value *argv, size_t count)
     return 1;
 }
 
+/* Every wrapped handle is tagged, so a handle of one kind passed where
+ * another belongs (a tampered JS `_handle`, a confused caller) is a clean
+ * TypeError instead of a reinterpreted struct dereference. */
 static int
-unwrap(napi_env env, napi_value value, void **out, const char *what)
+unwrap_kind(napi_env env, napi_value value, void **out, uint32_t kind,
+            const char *what)
 {
+    handle_head *head;
+
     if (napi_unwrap(env, value, out) != napi_ok || *out == NULL) {
+        fail_argument(env, what);
+        return 0;
+    }
+    head = (handle_head *)*out;
+    if (head->magic != HANDLE_MAGIC || head->kind != kind) {
         fail_argument(env, what);
         return 0;
     }
@@ -395,6 +424,58 @@ string_free(string_buf *buf, const char *data)
     if (buf->heap) {
         free((void *)data);
     }
+}
+
+/* napi_get_buffer_info reports a detached Buffer as a zero-length buffer
+ * with a NULL data pointer — but a genuinely empty Buffer can report the
+ * same, so only a NULL pointer sends us to the real test: is the backing
+ * ArrayBuffer detached? A detached buffer is refused like a non-Buffer
+ * (taking it as empty would silently decode/encode nothing); callers keep
+ * their own "expects a Buffer" messages. */
+/* 1 when value's backing ArrayBuffer is detached, 0 when it is not (or is
+ * no ArrayBuffer at all), -1 on an N-API failure. Only consulted for
+ * zero-length views, whose data pointer cannot tell the two apart. */
+static int
+backing_detached(napi_env env, napi_value value)
+{
+    napi_value backing;
+    bool is_arraybuffer = false;
+    bool detached = false;
+
+    if (napi_get_named_property(env, value, "buffer", &backing) != napi_ok) {
+        return -1;
+    }
+    if (napi_is_arraybuffer(env, backing, &is_arraybuffer) != napi_ok) {
+        return -1;
+    }
+    if (!is_arraybuffer) {
+        return 0;
+    }
+    if (napi_is_detached_arraybuffer(env, backing, &detached) != napi_ok) {
+        return -1;
+    }
+    return detached ? 1 : 0;
+}
+
+static napi_status
+buffer_info(napi_env env, napi_value value, void **data, size_t *len)
+{
+    napi_status status = napi_get_buffer_info(env, value, data, len);
+
+    if (status != napi_ok || *data != NULL) {
+        return status;
+    }
+    return backing_detached(env, value) != 0 ? napi_invalid_arg : status;
+}
+
+/* Names are handed to C-string APIs (schema lookup, the name hash), which
+ * stop at the first NUL: a JS name like "id\0evil" would silently act on
+ * "id". Length-carrying payloads (string field values, JSON/text input) do
+ * not use this check; only names do. */
+static int
+name_has_nul(const string_buf *buf, const char *data)
+{
+    return memchr(data, '\0', buf->len) != NULL;
 }
 
 /* ------------------------------------------------------- descriptor tables */
@@ -843,7 +924,8 @@ fail_field(napi_env env, const char *field, const char *what)
 }
 
 static int js_to_message(napi_env env, pbw_message *msg, desc_table *table,
-                         napi_value object, uint32_t *seen, pbw_ctx *ctx);
+                         napi_value object, uint32_t *seen, pbw_ctx *ctx,
+                         uint32_t depth);
 
 /* A 64-bit field's value: BigInt or a decimal string, both exact. Anything
  * else (a fractional number, an out-of-range or non-decimal string, a
@@ -964,8 +1046,11 @@ value_from_js(napi_env env, pbw_type type, napi_value value,
     switch (type) {
     case PBW_TYPE_DOUBLE: {
         double number;
+        napi_valuetype kind;
 
-        if (napi_get_value_double(env, value, &number) == napi_ok) {
+        if (napi_typeof(env, value, &kind) == napi_ok &&
+            kind == napi_number &&
+            napi_get_value_double(env, value, &number) == napi_ok) {
             uint64_t bits;
 
             memcpy(&bits, &number, sizeof(bits));
@@ -975,8 +1060,11 @@ value_from_js(napi_env env, pbw_type type, napi_value value,
     }
     case PBW_TYPE_FLOAT: {
         double number;
+        napi_valuetype kind;
 
-        if (napi_get_value_double(env, value, &number) == napi_ok) {
+        if (napi_typeof(env, value, &kind) == napi_ok &&
+            kind == napi_number &&
+            napi_get_value_double(env, value, &number) == napi_ok) {
             float single = (float)number;
             uint32_t low;
 
@@ -994,19 +1082,33 @@ value_from_js(napi_env env, pbw_type type, napi_value value,
     case PBW_TYPE_SINT32:
     case PBW_TYPE_SFIXED32:
     case PBW_TYPE_ENUM: {
-        int32_t number;
+        double number;
+        napi_valuetype kind;
 
-        if (napi_get_value_int32(env, value, &number) == napi_ok) {
+        /* napi_get_value_int32 truncates a fraction and wraps out-of-range
+         * doubles (2^31 becomes INT32_MIN, NaN becomes 0); a 32-bit field
+         * takes an integral number in range, exactly like js_int64 does for
+         * 64-bit fields, never a silent reinterpretation. */
+        if (napi_typeof(env, value, &kind) == napi_ok &&
+            kind == napi_number &&
+            napi_get_value_double(env, value, &number) == napi_ok &&
+            number == floor(number) && number >= -2147483648.0 &&
+            number <= 2147483647.0) {
             out = value_new_uint(ctx, (uint64_t)(int64_t)number);
         }
         break;
     }
     case PBW_TYPE_UINT32:
     case PBW_TYPE_FIXED32: {
-        uint32_t number;
+        double number;
+        napi_valuetype kind;
 
-        if (napi_get_value_uint32(env, value, &number) == napi_ok) {
-            out = value_new_uint(ctx, number);
+        if (napi_typeof(env, value, &kind) == napi_ok &&
+            kind == napi_number &&
+            napi_get_value_double(env, value, &number) == napi_ok &&
+            number == floor(number) && number >= 0 &&
+            number <= 4294967295.0) {
+            out = value_new_uint(ctx, (uint32_t)number);
         }
         break;
     }
@@ -1031,7 +1133,7 @@ value_from_js(napi_env env, pbw_type type, napi_value value,
         void *data = NULL;
         size_t len = 0;
 
-        if (napi_get_buffer_info(env, value, &data, &len) == napi_ok) {
+        if (buffer_info(env, value, &data, &len) == napi_ok) {
             out = value_new_bytes(ctx, data, len);
         }
         break;
@@ -1057,7 +1159,8 @@ value_from_js(napi_env env, pbw_type type, napi_value value,
  * here. */
 static int
 set_element(napi_env env, pbw_message *msg, desc_table *table,
-            field_entry *entry, napi_value value, pbw_ctx *ctx)
+            field_entry *entry, napi_value value, pbw_ctx *ctx,
+            uint32_t depth)
 {
     if (entry->type == PBW_TYPE_MESSAGE || entry->type == PBW_TYPE_GROUP) {
         pbw_message *child;
@@ -1072,7 +1175,7 @@ set_element(napi_env env, pbw_message *msg, desc_table *table,
             return 0;
         }
         return js_to_message(env, child, table_sub(table, entry), value, NULL,
-                             ctx);
+                             ctx, depth + 1);
     }
     {
         pbw_value *item = value_from_js(env, (pbw_type)entry->type, value,
@@ -1094,7 +1197,8 @@ set_element(napi_env env, pbw_message *msg, desc_table *table,
 
 static int
 set_field(napi_env env, pbw_message *msg, desc_table *table,
-          field_entry *entry, napi_value value, pbw_ctx *ctx)
+          field_entry *entry, napi_value value, pbw_ctx *ctx,
+          uint32_t depth)
 {
     napi_valuetype kind;
     bool is_array = false;
@@ -1109,7 +1213,7 @@ set_field(napi_env env, pbw_message *msg, desc_table *table,
         return 1;
     }
     if (entry->label != PBW_LABEL_REPEATED) {
-        return set_element(env, msg, table, entry, value, ctx);
+        return set_element(env, msg, table, entry, value, ctx, depth);
     }
     if (napi_is_array(env, value, &is_array) != napi_ok || !is_array) {
         fail_field(env, entry->name, "a repeated field takes an array");
@@ -1126,7 +1230,7 @@ set_field(napi_env env, pbw_message *msg, desc_table *table,
         if (napi_get_element(env, value, i, &item) != napi_ok) {
             return 0;
         }
-        if (!set_element(env, msg, table, entry, item, ctx)) {
+        if (!set_element(env, msg, table, entry, item, ctx, depth)) {
             return 0;
         }
     }
@@ -1163,6 +1267,11 @@ js_reject_unknown(napi_env env, napi_value object, desc_table *table)
         if (name == NULL) {
             return 0;
         }
+        if (name_has_nul(&buf, name)) {
+            fail_argument(env, "property name contains NUL");
+            string_free(&buf, name);
+            return 0;
+        }
         if (table_by_name(table, name) == NOT_FOUND) {
             char message[512];
 
@@ -1186,9 +1295,21 @@ js_reject_unknown(napi_env env, napi_value object, desc_table *table)
  * object's own property count. */
 static int
 js_to_message(napi_env env, pbw_message *msg, desc_table *table,
-              napi_value object, uint32_t *seen, pbw_ctx *ctx)
+              napi_value object, uint32_t *seen, pbw_ctx *ctx,
+              uint32_t depth)
 {
     napi_valuetype kind;
+
+    /* The object walk recurses once per nested message; an arbitrarily deep
+     * JS object (built iteratively, or a cycle through a recursive type)
+     * would overflow the C stack long before the core encoder's own depth
+     * cap could refuse it. Cap it here, at the same boundary the wire
+     * decoder accepts: the top message is depth 0, so 100 nested `next`
+     * levels (101 messages) still encode and the 101st is refused. */
+    if (depth > PBW_MAX_DEPTH) {
+        fail_argument(env, "nesting limit exceeded");
+        return 0;
+    }
     bool is_array = false;
     napi_value names;
     uint32_t count = 0;
@@ -1218,7 +1339,7 @@ js_to_message(napi_env env, pbw_message *msg, desc_table *table,
         if (vkind == napi_undefined) {
             continue;
         }
-        if (!set_field(env, msg, table, entry, value, ctx)) {
+        if (!set_field(env, msg, table, entry, value, ctx, depth)) {
             return 0;
         }
         found++;
@@ -2256,6 +2377,8 @@ new_message_value(napi_env env, desc_handle *desc, napi_value desc_object,
 {
     napi_value out;
 
+    handle->head.magic = HANDLE_MAGIC;
+    handle->head.kind = HANDLE_MESSAGE;
     handle->desc = desc;
     if (napi_create_reference(env, desc_object, 1, &handle->desc_ref) !=
         napi_ok) {
@@ -2360,6 +2483,8 @@ new_desc_value(napi_env env, napi_value schema_value, schema_handle *schema,
     if (handle == NULL) {
         return fail_memory(env);
     }
+    handle->head.magic = HANDLE_MAGIC;
+    handle->head.kind = HANDLE_DESC;
     handle->schema = schema;
     handle->enc = pbw_ctx_new();
     handle->table = table_for(schema, desc);
@@ -2432,7 +2557,7 @@ load_descriptor_set(napi_env env, napi_callback_info info)
     if (!parse_limits(env, argv, argc, 1, &storage, &limits)) {
         return NULL;
     }
-    if (napi_get_buffer_info(env, argv[0], &data, &len) != napi_ok) {
+    if (buffer_info(env, argv[0], &data, &len) != napi_ok) {
         return fail_argument(env, "loadDescriptorSet expects a Buffer");
     }
     status = pbw_descriptor_set_load_limits(data, len, limits, &schema);
@@ -2450,6 +2575,8 @@ load_descriptor_set(napi_env env, napi_callback_info info)
         pbw_schema_free(schema);
         return fail_memory(env);
     }
+    handle->head.magic = HANDLE_MAGIC;
+    handle->head.kind = HANDLE_SCHEMA;
     handle->schema = schema;
     out = new_handle(env, handle, finalize_schema);
     if (out == NULL) {
@@ -2471,12 +2598,16 @@ descriptor(napi_env env, napi_callback_info info)
     if (!get_args(env, info, argv, 2)) {
         return NULL;
     }
-    if (!unwrap(env, argv[0], (void **)&schema, "schema handle")) {
+    if (!unwrap_kind(env, argv[0], (void **)&schema, HANDLE_SCHEMA, "schema handle")) {
         return NULL;
     }
     name = string_bytes(env, argv[1], &buf);
     if (name == NULL) {
         return NULL;
+    }
+    if (name_has_nul(&buf, name)) {
+        string_free(&buf, name);
+        return fail_argument(env, "type name contains NUL");
     }
     desc = pbw_schema_find(schema->schema, name);
     string_free(&buf, name);
@@ -2498,7 +2629,8 @@ message_new(napi_env env, napi_callback_info info)
     if (!get_args(env, info, argv, 1)) {
         return NULL;
     }
-    if (!unwrap(env, argv[0], (void **)&desc, "message descriptor handle")) {
+    if (!unwrap_kind(env, argv[0], (void **)&desc, HANDLE_DESC,
+                     "message descriptor handle")) {
         return NULL;
     }
     msg = pbw_message_new(desc->table->desc);
@@ -2526,7 +2658,8 @@ is_eager(napi_env env, napi_callback_info info)
     if (!get_args(env, info, argv, 1)) {
         return NULL;
     }
-    if (!unwrap(env, argv[0], (void **)&desc, "message descriptor handle")) {
+    if (!unwrap_kind(env, argv[0], (void **)&desc, HANDLE_DESC,
+                     "message descriptor handle")) {
         return NULL;
     }
     if (napi_get_boolean(env, table_is_eager(desc->table) != 0, &out) !=
@@ -2562,13 +2695,14 @@ decode(napi_env env, napi_callback_info info)
                               "pbwire: expected (desc, bytes, limits?)");
         return NULL;
     }
-    if (!unwrap(env, argv[0], (void **)&desc, "message descriptor handle")) {
+    if (!unwrap_kind(env, argv[0], (void **)&desc, HANDLE_DESC,
+                     "message descriptor handle")) {
         return NULL;
     }
     if (!parse_limits(env, argv, argc, 2, &storage, &limits)) {
         return NULL;
     }
-    if (napi_get_buffer_info(env, argv[1], &data, &len) != napi_ok) {
+    if (buffer_info(env, argv[1], &data, &len) != napi_ok) {
         return fail_argument(env, "decode expects a Buffer");
     }
     if ((uint64_t)len > 0xffffffffull) {
@@ -2645,13 +2779,14 @@ decode_eager(napi_env env, napi_callback_info info)
                               "pbwire: expected (desc, bytes, limits?)");
         return NULL;
     }
-    if (!unwrap(env, argv[0], (void **)&desc, "message descriptor handle")) {
+    if (!unwrap_kind(env, argv[0], (void **)&desc, HANDLE_DESC,
+                     "message descriptor handle")) {
         return NULL;
     }
     if (!parse_limits(env, argv, argc, 2, &storage, &limits)) {
         return NULL;
     }
-    if (napi_get_buffer_info(env, argv[1], &data, &len) != napi_ok) {
+    if (buffer_info(env, argv[1], &data, &len) != napi_ok) {
         return fail_argument(env, "decodeEager expects a Buffer");
     }
     status =
@@ -2689,13 +2824,14 @@ decode_object(napi_env env, napi_callback_info info)
                               "pbwire: expected (desc, bytes, limits?)");
         return NULL;
     }
-    if (!unwrap(env, argv[0], (void **)&desc, "message descriptor handle")) {
+    if (!unwrap_kind(env, argv[0], (void **)&desc, HANDLE_DESC,
+                     "message descriptor handle")) {
         return NULL;
     }
     if (!parse_limits(env, argv, argc, 2, &storage, &limits)) {
         return NULL;
     }
-    if (napi_get_buffer_info(env, argv[1], &data, &len) != napi_ok) {
+    if (buffer_info(env, argv[1], &data, &len) != napi_ok) {
         return fail_argument(env, "decodeObject expects a Buffer");
     }
     if ((uint64_t)len > 0xffffffffull) {
@@ -2748,10 +2884,11 @@ wire_get(napi_env env, napi_callback_info info)
     if (!get_args(env, info, argv, 4)) {
         return NULL;
     }
-    if (!unwrap(env, argv[0], (void **)&desc, "message descriptor handle")) {
+    if (!unwrap_kind(env, argv[0], (void **)&desc, HANDLE_DESC,
+                     "message descriptor handle")) {
         return NULL;
     }
-    if (napi_get_buffer_info(env, argv[1], &wire, &wire_len) != napi_ok) {
+    if (buffer_info(env, argv[1], &wire, &wire_len) != napi_ok) {
         return fail_argument(env, "wireGet expects a Buffer");
     }
     /* Same bound as decode(): the slices carry uint32 offsets, and a longer
@@ -2762,6 +2899,12 @@ wire_get(napi_env env, napi_callback_info info)
     if (napi_get_typedarray_info(env, argv[2], &array_type, &count, &words,
                                  NULL, NULL) != napi_ok ||
         array_type != napi_uint32_array || count % 3 != 0) {
+        return fail_argument(env, "wireGet expects a slice array");
+    }
+    /* A detached slice array reports as count 0 with a NULL pointer (the
+     * same shape as a genuine empty message's slices): without this check
+     * every field of a non-empty message would read as absent. */
+    if (words == NULL && backing_detached(env, argv[2]) != 0) {
         return fail_argument(env, "wireGet expects a slice array");
     }
     /* The slice array is caller-supplied and mutable: bound every triple
@@ -2783,6 +2926,10 @@ wire_get(napi_env env, napi_callback_info info)
     name = string_bytes(env, argv[3], &buf);
     if (name == NULL) {
         return NULL;
+    }
+    if (name_has_nul(&buf, name)) {
+        string_free(&buf, name);
+        return fail_argument(env, "wireGet: field name contains NUL");
     }
     index = table_by_name(desc->table, name);
     if (index == NOT_FOUND) {
@@ -2815,10 +2962,11 @@ promote(napi_env env, napi_callback_info info)
     if (!get_args(env, info, argv, 2)) {
         return NULL;
     }
-    if (!unwrap(env, argv[0], (void **)&desc, "message descriptor handle")) {
+    if (!unwrap_kind(env, argv[0], (void **)&desc, HANDLE_DESC,
+                     "message descriptor handle")) {
         return NULL;
     }
-    if (napi_get_buffer_info(env, argv[1], &data, &len) != napi_ok) {
+    if (buffer_info(env, argv[1], &data, &len) != napi_ok) {
         return fail_argument(env, "promote expects a Buffer");
     }
     status = pbw_decode(desc->table->desc, data, len, &msg);
@@ -2841,11 +2989,16 @@ unwrap_message(napi_env env, napi_value value, message_handle **out)
 {
     message_handle *handle;
 
-    if (!unwrap(env, value, (void **)&handle, "message handle")) {
+    if (!unwrap_kind(env, value, (void **)&handle, HANDLE_MESSAGE,
+                     "message handle")) {
         return 0;
     }
     if (handle->freed) {
         fail_argument(env, "message was freed");
+        return 0;
+    }
+    if (handle->busy) {
+        fail_argument(env, "message operation in progress");
         return 0;
     }
     *out = handle;
@@ -2862,6 +3015,11 @@ field_by_name(napi_env env, message_handle *handle, napi_value name_value)
     uint32_t index;
 
     if (name == NULL) {
+        return NULL;
+    }
+    if (name_has_nul(&buf, name)) {
+        napi_throw_type_error(env, NULL, "pbwire: field name contains NUL");
+        string_free(&buf, name);
         return NULL;
     }
     index = table_by_name(table, name);
@@ -2927,10 +3085,13 @@ message_set(napi_env env, napi_callback_info info)
     if (entry == NULL) {
         return NULL;
     }
+    handle->busy = 1;
     if (!set_field(env, handle->msg, handle->desc->table, entry, argv[2],
-                   NULL)) {
+                   NULL, 0)) {
+        handle->busy = 0;
         return NULL;
     }
+    handle->busy = 0;
     TRY(napi_get_undefined(env, &out));
     return out;
 }
@@ -2951,6 +3112,9 @@ encode(napi_env env, napi_callback_info info)
     }
     if (!unwrap_message(env, argv[0], &handle)) {
         return NULL;
+    }
+    if (handle->desc->enc_active) {
+        return fail_argument(env, "reentrant encode on the same type");
     }
     status = pbw_encode_ctx(handle->desc->enc, handle->msg,
                             &handle->desc->enc_data, &handle->desc->enc_len);
@@ -2981,18 +3145,24 @@ encode_object(napi_env env, napi_callback_info info)
     if (!get_args(env, info, argv, 2)) {
         return NULL;
     }
-    if (!unwrap(env, argv[0], (void **)&desc, "message descriptor handle")) {
+    if (!unwrap_kind(env, argv[0], (void **)&desc, HANDLE_DESC,
+                     "message descriptor handle")) {
         return NULL;
+    }
+    if (desc->enc_active) {
+        return fail_argument(env, "reentrant encode on the same type");
     }
     /* One allocation for the whole walk: the tree and every value live in the
      * type's encode arena and die with the next reset, so a 3000-element
      * payload costs one arena chunk, not one malloc per field. */
+    desc->enc_active = 1;
     pbw_ctx_reset(desc->enc);
     msg = pbw_message_new_ctx(desc->enc, desc->table->desc);
     if (msg == NULL) {
+        desc->enc_active = 0;
         return fail_memory(env);
     }
-    ok = js_to_message(env, msg, desc->table, argv[1], NULL, desc->enc);
+    ok = js_to_message(env, msg, desc->table, argv[1], NULL, desc->enc, 0);
     if (ok) {
         status = pbw_encode_ctx(desc->enc, msg, &desc->enc_data, &desc->enc_len);
         if (status != PBW_OK) {
@@ -3001,6 +3171,7 @@ encode_object(napi_env env, napi_callback_info info)
             ok = 0;
         }
     }
+    desc->enc_active = 0;
     if (!ok) {
         return NULL;
     }
@@ -3025,11 +3196,15 @@ copy_encoded(napi_env env, napi_callback_info info)
     if (!get_args(env, info, argv, 2)) {
         return NULL;
     }
-    if (!unwrap(env, argv[0], (void **)&desc, "message descriptor handle")) {
+    if (!unwrap_kind(env, argv[0], (void **)&desc, HANDLE_DESC,
+                     "message descriptor handle")) {
         return NULL;
     }
-    if (napi_get_buffer_info(env, argv[1], &data, &len) != napi_ok) {
+    if (buffer_info(env, argv[1], &data, &len) != napi_ok) {
         return fail_argument(env, "copyEncoded expects a Buffer");
+    }
+    if (desc->enc_active) {
+        return fail_argument(env, "reentrant encode on the same type");
     }
     if (!desc->enc_valid) {
         return fail_argument(env, "copyEncoded without a preceding encode");
@@ -3055,8 +3230,12 @@ message_free(napi_env env, napi_callback_info info)
     if (!get_args(env, info, argv, 1)) {
         return NULL;
     }
-    if (!unwrap(env, argv[0], (void **)&handle, "message handle")) {
+    if (!unwrap_kind(env, argv[0], (void **)&handle, HANDLE_MESSAGE,
+                     "message handle")) {
         return NULL;
+    }
+    if (handle->busy) {
+        return fail_argument(env, "message operation in progress");
     }
     pbw_message_free(handle->msg);
     handle->msg = NULL;
@@ -3121,7 +3300,8 @@ json_to_message(napi_env env, napi_callback_info info)
         napi_throw_type_error(env, NULL, "pbwire: expected (desc, json)");
         return NULL;
     }
-    if (!unwrap(env, argv[0], (void **)&desc, "message descriptor handle")) {
+    if (!unwrap_kind(env, argv[0], (void **)&desc, HANDLE_DESC,
+                     "message descriptor handle")) {
         return NULL;
     }
     if (argc > 2) {
@@ -3230,7 +3410,8 @@ text_to_message(napi_env env, napi_callback_info info)
                               "pbwire: expected (desc, text, limits?)");
         return NULL;
     }
-    if (!unwrap(env, argv[0], (void **)&desc, "message descriptor handle")) {
+    if (!unwrap_kind(env, argv[0], (void **)&desc, HANDLE_DESC,
+                     "message descriptor handle")) {
         return NULL;
     }
     if (!parse_limits(env, argv, argc, 2, &storage, &limits)) {
@@ -3341,13 +3522,14 @@ decode_delimited(napi_env env, napi_callback_info info)
                               "pbwire: expected (desc, bytes, limits?)");
         return NULL;
     }
-    if (!unwrap(env, argv[0], (void **)&desc, "message descriptor handle")) {
+    if (!unwrap_kind(env, argv[0], (void **)&desc, HANDLE_DESC,
+                     "message descriptor handle")) {
         return NULL;
     }
     if (!parse_limits(env, argv, argc, 2, &storage, &limits)) {
         return NULL;
     }
-    if (napi_get_buffer_info(env, argv[1], &data, &len) != napi_ok) {
+    if (buffer_info(env, argv[1], &data, &len) != napi_ok) {
         return fail_argument(env, "decodeDelimited expects a Buffer");
     }
     /* `read` is a JS uint32: past 4 GiB it would wrap and the caller's
@@ -3455,7 +3637,7 @@ encode_to(napi_env env, napi_callback_info info)
     if (!unwrap_message(env, argv[0], &handle)) {
         return NULL;
     }
-    if (napi_get_buffer_info(env, argv[1], &data, &cap) != napi_ok) {
+    if (buffer_info(env, argv[1], &data, &cap) != napi_ok) {
         return fail_argument(env, "encodeTo expects a Buffer");
     }
     status = pbw_encode_to(handle->msg, data, cap, &len);
@@ -3486,7 +3668,7 @@ encode_delimited_to(napi_env env, napi_callback_info info)
     if (!unwrap_message(env, argv[0], &handle)) {
         return NULL;
     }
-    if (napi_get_buffer_info(env, argv[1], &data, &cap) != napi_ok) {
+    if (buffer_info(env, argv[1], &data, &cap) != napi_ok) {
         return fail_argument(env, "encodeDelimitedTo expects a Buffer");
     }
     status = pbw_encode_delimited_to(handle->msg, data, cap, &len);
@@ -3523,6 +3705,23 @@ sink_trampoline(const uint8_t *data, size_t len, void *opaque)
                            &chunk, &result) != napi_ok) {
         state->failed = 1;
         return PBW_ERR_NOMEM;
+    }
+    {
+        /* napi_get_value_bool on a non-boolean fails without a pending
+         * exception; returning NULL then would swallow the failure and
+         * report a truncated stream as success. Refuse it loudly. */
+        napi_valuetype rkind;
+
+        if (napi_typeof(env, result, &rkind) != napi_ok) {
+            state->failed = 1;
+            return PBW_ERR_NOMEM;
+        }
+        if (rkind != napi_boolean) {
+            napi_throw_type_error(env, NULL,
+                                  "pbwire: encodeSink callback must return a boolean");
+            state->failed = 1;
+            return PBW_ERR_NOMEM;
+        }
     }
     if (napi_get_value_bool(env, result, &proceed) != napi_ok) {
         state->failed = 1;
@@ -3562,7 +3761,9 @@ encode_sink(napi_env env, napi_callback_info info)
     if (napi_get_undefined(env, &state.undefined) != napi_ok) {
         return NULL;
     }
+    handle->busy = 1;
     status = pbw_encode_sink(handle->msg, sink_trampoline, &state);
+    handle->busy = 0;
     if (state.failed) {
         return NULL;
     }
@@ -3647,13 +3848,14 @@ visit(napi_env env, napi_callback_info info)
                               "pbwire: expected (desc, bytes, limits?)");
         return NULL;
     }
-    if (!unwrap(env, argv[0], (void **)&desc, "message descriptor handle")) {
+    if (!unwrap_kind(env, argv[0], (void **)&desc, HANDLE_DESC,
+                     "message descriptor handle")) {
         return NULL;
     }
     if (!parse_limits(env, argv, argc, 2, &storage, &limits)) {
         return NULL;
     }
-    if (napi_get_buffer_info(env, argv[1], &data, &len) != napi_ok) {
+    if (buffer_info(env, argv[1], &data, &len) != napi_ok) {
         return fail_argument(env, "visit expects a Buffer");
     }
     status = pbw_visit_limits(desc->table->desc, data, len, limits,
@@ -3730,7 +3932,7 @@ services(napi_env env, napi_callback_info info)
     if (!get_args(env, info, argv, 1)) {
         return NULL;
     }
-    if (!unwrap(env, argv[0], (void **)&schema, "schema handle")) {
+    if (!unwrap_kind(env, argv[0], (void **)&schema, HANDLE_SCHEMA, "schema handle")) {
         return NULL;
     }
     count = pbw_schema_service_count(schema->schema);
@@ -3769,12 +3971,16 @@ service(napi_env env, napi_callback_info info)
     if (!get_args(env, info, argv, 2)) {
         return NULL;
     }
-    if (!unwrap(env, argv[0], (void **)&schema, "schema handle")) {
+    if (!unwrap_kind(env, argv[0], (void **)&schema, HANDLE_SCHEMA, "schema handle")) {
         return NULL;
     }
     name = string_bytes(env, argv[1], &buf);
     if (name == NULL) {
         return NULL;
+    }
+    if (name_has_nul(&buf, name)) {
+        string_free(&buf, name);
+        return fail_argument(env, "service name contains NUL");
     }
     svc = pbw_schema_service_find(schema->schema, name);
     string_free(&buf, name);
@@ -3852,7 +4058,7 @@ resolve(napi_env env, napi_callback_info info)
     if (!get_args(env, info, argv, 3)) {
         return NULL;
     }
-    if (!unwrap(env, argv[0], (void **)&schema, "schema handle")) {
+    if (!unwrap_kind(env, argv[0], (void **)&schema, HANDLE_SCHEMA, "schema handle")) {
         return NULL;
     }
     svc_name = string_bytes(env, argv[1], &svc_buf);
@@ -3863,6 +4069,12 @@ resolve(napi_env env, napi_callback_info info)
     if (method_name == NULL) {
         string_free(&svc_buf, svc_name);
         return NULL;
+    }
+    if (name_has_nul(&svc_buf, svc_name) ||
+        name_has_nul(&method_buf, method_name)) {
+        string_free(&svc_buf, svc_name);
+        string_free(&method_buf, method_name);
+        return fail_argument(env, "service or method name contains NUL");
     }
     status = pbw_service_resolve(schema->schema, svc_name, method_name,
                                  &in_desc, &out_desc);
@@ -3904,17 +4116,22 @@ any_pack(napi_env env, napi_callback_info info)
     if (!get_args(env, info, argv, 3)) {
         return NULL;
     }
-    if (!unwrap(env, argv[0], (void **)&desc, "message descriptor handle")) {
+    if (!unwrap_kind(env, argv[0], (void **)&desc, HANDLE_DESC,
+                     "message descriptor handle")) {
         return NULL;
     }
     type_url = string_bytes(env, argv[1], &buf);
     if (type_url == NULL) {
         return NULL;
     }
-    if (napi_get_buffer_info(env, argv[2], &payload, &payload_len) !=
+    if (buffer_info(env, argv[2], &payload, &payload_len) !=
         napi_ok) {
         string_free(&buf, type_url);
         return fail_argument(env, "anyPack expects a Buffer payload");
+    }
+    if (name_has_nul(&buf, type_url)) {
+        string_free(&buf, type_url);
+        return fail_argument(env, "type URL contains NUL");
     }
     status = pbw_any_pack(desc->table->desc, type_url, payload, payload_len,
                           &msg);
@@ -4005,7 +4222,8 @@ millis_to_message(napi_env env, napi_callback_info info, int duration)
     if (!get_args(env, info, argv, 2)) {
         return NULL;
     }
-    if (!unwrap(env, argv[0], (void **)&desc, "message descriptor handle")) {
+    if (!unwrap_kind(env, argv[0], (void **)&desc, HANDLE_DESC,
+                     "message descriptor handle")) {
         return NULL;
     }
     if (!millis_from_js(env, argv[1], &ms)) {

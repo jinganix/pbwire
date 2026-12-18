@@ -100,6 +100,78 @@ nested_oneof_roundtrip_test() ->
     Bin = pbwire:encode(Msg),
     Msg = pbwire:decode(Bin, 'ServerMessage').
 
+%% A map inside a oneof (gpb rejects that in .proto, but hand-built defs can
+%% still load): the synthesized entry node is owned by the member field, so
+%% purge/replace must free it exactly once (it used to leak per load).
+%% Cycling load + purge pins that freeing path.
+oneof_map_member_load_purge_cycle_test() ->
+    Defs = [{{msg, m1}, [
+        #gpb_oneof{name = body, rnum = 2, fields = [
+            #field{name = counts, fnum = 1, rnum = 2, type = {map, string, int32}, occurrence = optional, opts = []},
+            #field{name = total, fnum = 2, rnum = 2, type = int32, occurrence = optional, opts = []}]}
+    ]}],
+    lists:foreach(
+        fun(_) ->
+            ok = pbwire:load_cache(Defs),
+            ok = pbwire:purge_cache()
+        end,
+        lists:seq(1, 50)
+    ).
+
+%% A oneof member must name the oneof's own record slot, like every
+%% gpb-generated def: the decoder writes values at member rnum into the
+%% parent spot array, so a stray rnum (or 0) is an out-of-bounds write
+%% waiting for its first decode. load_cache/1 rejects both shapes.
+load_cache_rejects_oneof_member_rnum_mismatch_test() ->
+    Bad9999 = [{{msg, m1}, [#gpb_oneof{name = o, rnum = 2, fields = [
+        #field{name = a, fnum = 1, rnum = 9999, type = int32, occurrence = optional, opts = []}]}]}],
+    ?assertError(_, pbwire:load_cache(Bad9999)),
+    Bad0 = [{{msg, m1}, [#gpb_oneof{name = o, rnum = 2, fields = [
+        #field{name = a, fnum = 1, rnum = 0, type = int32, occurrence = optional, opts = []}]}]}],
+    ?assertError(_, pbwire:load_cache(Bad0)),
+    BadOther = [{{msg, m1}, [
+        #field{name = b, fnum = 2, rnum = 3, type = int32, occurrence = optional, opts = []},
+        #gpb_oneof{name = o, rnum = 2, fields = [
+            #field{name = a, fnum = 1, rnum = 3, type = int32, occurrence = optional, opts = []}]}]}],
+    ?assertError(_, pbwire:load_cache(BadOther)).
+
+%% Nested map types are term-nested in the defs, unlike msg references.
+%% A moderately deep chain (40) must load and round-trip promptly (the
+%% prelink walk used to re-enter every nested map level twice, which is
+%% exponential), and a chain past the depth budget (2000) must be
+%% rejected at load time instead of recursing off the C stack in the
+%% parser/freer.
+nested_map_type(0) -> int32;
+nested_map_type(N) -> {map, string, nested_map_type(N - 1)}.
+
+nested_map_val(0) -> 7;
+nested_map_val(N) -> [{"k", nested_map_val(N - 1)}].
+
+load_cache_nested_map_depth_test() ->
+    Defs40 = [{{msg, m1}, [
+        #field{name = f, fnum = 1, rnum = 2, type = nested_map_type(40),
+               occurrence = repeated, opts = []}]}],
+    ok = ep_test_helpers:load_cache(Defs40),
+    Msg = {m1, [{"k", nested_map_val(39)}]},
+    Bin = pbwire:encode(Msg),
+    Msg = pbwire:decode(Bin, m1),
+    TooDeep = lists:foldl(fun(_, Acc) -> {map, string, Acc} end, int32, lists:seq(1, 2000)),
+    DefsDeep = [{{msg, m1}, [
+        #field{name = f, fnum = 1, rnum = 2, type = TooDeep,
+               occurrence = repeated, opts = []}]}],
+    ?assertError(_, pbwire:load_cache(DefsDeep)).
+
+%% A valueless enum (empty list, or only an allow_alias option) has no
+%% fields array; decoding a required enum field would dereference NULL
+%% for its zero default. load_cache/1 rejects both shapes.
+load_cache_rejects_empty_enum_test() ->
+    Msg = {{msg, m1}, [
+        #field{name = a, fnum = 1, rnum = 2, type = {enum, e}, occurrence = required, opts = []}]},
+    ?assertError(_, pbwire:load_cache([Msg, {{enum, e}, []}])),
+    ?assertError(_, pbwire:load_cache([Msg, {{enum, e}, [{option, allow_alias, true}]}])),
+    ok = pbwire:load_cache([Msg, {{enum, e}, [{v0, 0}]}]),
+    {m1, v0} = pbwire:decode(<<>>, m1).
+
 %% gpb 5 (defs format 3) emits enum values as {Sym, Value, Options} and keeps
 %% the proto3 markers only in get_proto_defs/0, next to metadata entries such
 %% as {proto_defs_version, 4} and {file, _}. load_cache/1 accepts that list

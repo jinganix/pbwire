@@ -572,6 +572,9 @@ func encodeTable(e *Encoder, msg any, t *Table, depth int, deterministic bool) e
 	if msg == nil {
 		return nil
 	}
+	if t == nil {
+		return ErrNilTable
+	}
 	base := fastBase(t, msg)
 	writeRep := encodeRepeatedPlain
 	if deterministic {

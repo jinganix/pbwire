@@ -93,6 +93,7 @@ extern "C" {
     pub fn pbw_schema_free(schema: *mut pbw_schema);
     pub fn pbw_schema_error(schema: *const pbw_schema) -> *const c_char;
     pub fn pbw_schema_find(schema: *const pbw_schema, name: *const c_char) -> *mut pbw_descriptor;
+    pub fn pbw_descriptor_is_enum(desc: *const pbw_descriptor) -> c_int;
     pub fn pbw_descriptor_set_load(
         data: *const c_void,
         len: usize,
@@ -107,6 +108,12 @@ extern "C" {
     pub fn pbw_field_name(field: *const pbw_field) -> *const c_char;
     pub fn pbw_field_default_value(field: *const pbw_field) -> *const c_char;
     pub fn pbw_field_number(field: *const pbw_field) -> u32;
+    pub fn pbw_field_message_type(field: *const pbw_field) -> *const pbw_descriptor;
+    pub fn pbw_enum_find_value(
+        enum_desc: *const pbw_descriptor,
+        name: *const c_char,
+        number: *mut i32,
+    ) -> c_int;
     pub fn pbw_field_type(field: *const pbw_field) -> c_int;
     pub fn pbw_field_label(field: *const pbw_field) -> c_int;
 
@@ -132,6 +139,7 @@ extern "C" {
     pub fn pbw_value_new_float(value: f32) -> *mut pbw_value;
     pub fn pbw_value_new_double(value: f64) -> *mut pbw_value;
     pub fn pbw_value_new_bytes(data: *const c_void, len: usize) -> *mut pbw_value;
+    #[allow(dead_code)] // kept as the C ABI mirror
     pub fn pbw_value_new_string(string: *const c_char) -> *mut pbw_value;
     pub fn pbw_value_free(value: *mut pbw_value);
     pub fn pbw_value_get_kind(value: *const pbw_value) -> c_int;
@@ -140,6 +148,7 @@ extern "C" {
     pub fn pbw_value_get_float(value: *const pbw_value) -> f32;
     pub fn pbw_value_get_double(value: *const pbw_value) -> f64;
     pub fn pbw_value_get_bytes(value: *const pbw_value, len: *mut usize) -> *const c_void;
+    #[allow(dead_code)] // kept as the C ABI mirror (length-aware reads use get_bytes)
     pub fn pbw_value_get_string(value: *const pbw_value) -> *const c_char;
     pub fn pbw_value_get_message(value: *const pbw_value) -> *mut pbw_message;
     pub fn pbw_value_count(value: *const pbw_value) -> usize;
@@ -194,6 +203,7 @@ extern "C" {
         options: *const pbw_json_parse_options,
         out: *mut *mut pbw_message,
     ) -> c_int;
+    #[allow(dead_code)] // kept as the C ABI mirror
     pub fn pbw_text_print(msg: *const pbw_message, out: *mut *mut c_char, len: *mut usize) -> c_int;
     pub fn pbw_text_print_opts(
         msg: *const pbw_message,

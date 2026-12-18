@@ -42,7 +42,7 @@ is how protobuf's wire format works).
 
 ## Requirements
 
-The .NET SDK 8+ (built and tested with 10), `make shared`, and nothing else:
+The .NET SDK 10 (the projects target net10.0; built and tested with 10), `make shared`, and nothing else:
 the runtime project has no package references (only a `ProjectReference` to the
 C# binding). `PBWIRE_LIB` overrides the library path. The benchmarks and the
 generated-code baseline need NuGet access (`dotnet restore` fetches
@@ -52,7 +52,7 @@ generated-code baseline need NuGet access (`dotnet restore` fetches
 
 ```shell
 dotnet run --project tests -- ../c/tests/data/matrix3.desc        # self-check
-dotnet run --project examples -- ../c/tests/data/matrix3.desc     # example
+dotnet run --project examples -- ../../examples/addressbook.bin # example
 ```
 
 The F# facade has no separate port: `make fsharp-bench` prints

@@ -50,6 +50,7 @@ pub const Xfile_UsesDep = struct {
 
     pub fn load(allocator: std.mem.Allocator, schema: *const pbwire.Schema, msg: *const pbwire.Message, ty: pbwire.MessageType) !Xfile_UsesDep {
         var out: Xfile_UsesDep = .{};
+        errdefer out.deinit(allocator);
         {
             const f = try ty.field("single");
             if (msg.getMessage(f)) |sub| {
@@ -62,6 +63,8 @@ pub const Xfile_UsesDep = struct {
             if (msg.value(f)) |v| {
                 const sty = try schema.messageType("xdep.DepMsg");
                 var xs = try allocator.alloc(xdep.Xdep_DepMsg, v.len());
+                @memset(xs, std.mem.zeroes(xdep.Xdep_DepMsg));
+                out.many = xs;
                 for (0..v.len()) |i| {
                     if (v.at(i)) |item| {
                         if (item.asMessage()) |sub| {
@@ -69,7 +72,6 @@ pub const Xfile_UsesDep = struct {
                         }
                     }
                 }
-                out.many = xs;
             }
         }
         {
@@ -77,6 +79,13 @@ pub const Xfile_UsesDep = struct {
             out.note = (if (msg.getStr(f)) |s| try allocator.dupe(u8, s) else "");
         }
         return out;
+    }
+
+    pub fn deinit(self: *const Xfile_UsesDep, allocator: std.mem.Allocator) void {
+        if (self.single) |v| v.deinit(allocator);
+        for (self.many) |el| el.deinit(allocator);
+        if (self.many.len > 0) allocator.free(self.many);
+        if (self.note.len > 0) allocator.free(self.note);
     }
 };
 

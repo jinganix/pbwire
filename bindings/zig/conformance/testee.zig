@@ -68,9 +68,11 @@ fn responseSchema() !pbwire.Schema {
 }
 
 fn setStr(out: *pbwire.Message, n: u32, text: []const u8) !void {
-    // Conformance error strings are ASCII; fall back to the error name when
-    // the text cannot be stored (e.g. an interior NUL, which cannot happen).
-    const v = pbwire.Value.newString(text) catch return error.OutOfMemory;
+    // Error text can embed untrusted input (the requested message type may
+    // carry an interior NUL): truncate at the NUL and fall back to a static
+    // string, so reporting an error never itself fails the request loop.
+    const safe = if (std.mem.indexOfScalar(u8, text, 0)) |cut| text[0..cut] else text;
+    const v = (pbwire.Value.newString(safe) catch pbwire.Value.newString("error")) catch return error.OutOfMemory;
     try out.set(n, v);
 }
 

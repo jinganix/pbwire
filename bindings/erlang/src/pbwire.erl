@@ -226,6 +226,13 @@ index_def(_, Acc) ->
 index_field({field, _Name, _FNum, RNum, Type, Occ, _Opts}) ->
     {RNum, index_type(Type), Occ};
 index_field({gpb_oneof, _Name, RNum, Subs}) ->
+    oneof_index(RNum, Subs);
+%% The #gpb_oneof record is a 5-tuple (opts included); gpb-generated defs
+%% use this shape, which the 4-tuple clause above would not match.
+index_field({gpb_oneof, _Name, RNum, Subs, _Opts}) ->
+    oneof_index(RNum, Subs).
+
+oneof_index(RNum, Subs) ->
     {RNum, {oneof, maps:from_list([{M, {index_type(T), O}} || {field, M, _F, _R, T, O, _Op} <- Subs])}, optional}.
 
 index_type({map, K, V}) ->

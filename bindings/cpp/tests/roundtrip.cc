@@ -60,7 +60,6 @@ read_reference(const char *path, std::vector<uint8_t> &out)
         return false;
     }
     std::rewind(f);
-    out.resize((size_t)size > 0 ? (size_t)size : 1);
     out.resize((size_t)size);
     size_t n = std::fread(out.data(), 1, (size_t)size, f);
     std::fclose(f);
@@ -76,17 +75,36 @@ float_bits(float f)
     return u;
 }
 
+/* Null-safe: a failed decode leaves `out` (zeroed) with NULL strings, and
+ * the checker must report inequality, not crash, on that path. */
+static bool
+str_equal(const char *a, const char *b)
+{
+    if (a == nullptr || b == nullptr) {
+        return a == b;
+    }
+    return std::strcmp(a, b) == 0;
+}
+
 static bool
 person_equal(const tutorial_person_t *a, const tutorial_person_t *b)
 {
     size_t i;
 
-    if (std::strcmp(a->name, b->name) != 0 || a->id != b->id ||
+    if (!str_equal(a->name, b->name) || a->id != b->id ||
+        a->has_id != b->has_id || !str_equal(a->email, b->email) ||
         a->n_phones != b->n_phones) {
         return false;
     }
+    if (a->n_phones > 0 && (a->phones == nullptr || b->phones == nullptr)) {
+        return false;
+    }
     for (i = 0; i < a->n_phones; i++) {
-        if (std::strcmp(a->phones[i].number, b->phones[i].number) != 0 ||
+        /* An absent type reads back as the schema default ([default = HOME]
+         * here), so its stored value only counts when present. */
+        if (!str_equal(a->phones[i].number, b->phones[i].number) ||
+            (a->phones[i].has_type != 0 &&
+             a->phones[i].type != b->phones[i].type) ||
             a->phones[i].has_type != b->phones[i].has_type) {
             return false;
         }
@@ -194,17 +212,23 @@ test_matrix3_reference()
     CHECK(got.flag == true);
     CHECK(got.str != nullptr && std::strcmp(got.str, "hello") == 0);
     CHECK(got.color == STRUCTTEST_COLOR3_COLOR3_GREEN);
-    CHECK(got.inner != nullptr && std::strcmp(got.inner->name, "kid") == 0 &&
+    CHECK(got.inner != nullptr && got.inner->name != nullptr &&
+          std::strcmp(got.inner->name, "kid") == 0 &&
           got.inner->value == 42);
-    CHECK(got.n_nums == 3 && got.nums[0] == 1 && got.nums[1] == -5 &&
-          got.nums[2] == 300);
-    CHECK(got.n_tags == 2 && std::strcmp(got.tags[0], "a") == 0 &&
-          std::strcmp(got.tags[1], "bb") == 0);
-    CHECK(got.n_inners == 2 && std::strcmp(got.inners[0].name, "x") == 0 &&
-          got.inners[0].value == 1 && got.inners[1].value == -2);
+    CHECK(got.n_nums == 3 && got.nums != nullptr && got.nums[0] == 1 &&
+          got.nums[1] == -5 && got.nums[2] == 300);
+    CHECK(got.n_tags == 2 && got.tags != nullptr &&
+          got.tags[0] != nullptr && std::strcmp(got.tags[0], "a") == 0 &&
+          got.tags[1] != nullptr && std::strcmp(got.tags[1], "bb") == 0);
+    CHECK(got.n_inners == 2 && got.inners != nullptr &&
+          got.inners[0].name != nullptr &&
+          std::strcmp(got.inners[0].name, "x") == 0 &&
+          got.inners[0].value == 1 && got.inners[1].name != nullptr &&
+          std::strcmp(got.inners[1].name, "y") == 0 &&
+          got.inners[1].value == -2);
     CHECK(got.has_opt_i32 == 1 && got.opt_i32 == -7);
     CHECK(got.opt_str != nullptr && std::strcmp(got.opt_str, "opt") == 0);
-    CHECK(got.n_flags == 3 && got.flags[0] == true &&
+    CHECK(got.n_flags == 3 && got.flags != nullptr && got.flags[0] == true &&
           got.flags[1] == false && got.flags[2] == true);
 
     CHECK_OK(structtest_scalars3_encode(schema, &got, &wire2, &wire2_len));
@@ -305,21 +329,32 @@ test_entry_point_parity()
     CHECK_OK(structtest_scalars3_decode(schema, wire, wire_len, &via_calls));
     CHECK_OK(pbw_struct_codec_decode(codec, buf.data, buf.len, nullptr,
                                      &via_codec));
+    /* Every deref is guarded: if either decode failed (the regression
+     * this test exists to catch) the fields are NULL/short and the
+     * checks must fail, not segfault and mask the count. */
     CHECK(via_calls.i32 == via_codec.i32 && via_calls.i64 == via_codec.i64);
     CHECK(float_bits(via_calls.f32) == float_bits(via_codec.f32));
     CHECK(via_calls.f64 == via_codec.f64);
-    CHECK(std::strcmp(via_calls.str, via_codec.str) == 0);
+    CHECK(str_equal(via_calls.str, via_codec.str));
     CHECK(via_calls.color == via_codec.color);
-    CHECK(std::strcmp(via_calls.inner->name, via_codec.inner->name) == 0);
-    CHECK(via_calls.inner->value == via_codec.inner->value);
-    CHECK(via_calls.n_nums == via_codec.n_nums &&
+    CHECK(via_calls.inner != nullptr && via_codec.inner != nullptr &&
+          str_equal(via_calls.inner->name, via_codec.inner->name));
+    CHECK((via_calls.inner == nullptr) == (via_codec.inner == nullptr) &&
+          (via_calls.inner == nullptr ||
+           via_calls.inner->value == via_codec.inner->value));
+    CHECK(via_calls.n_nums == via_codec.n_nums && via_calls.nums != nullptr &&
+          via_codec.nums != nullptr && via_calls.n_nums > 2 &&
           via_calls.nums[2] == via_codec.nums[2]);
     CHECK(via_calls.n_inners == via_codec.n_inners &&
+          via_calls.inners != nullptr && via_codec.inners != nullptr &&
+          via_calls.n_inners > 1 &&
           via_calls.inners[1].value == via_codec.inners[1].value);
     CHECK(via_calls.has_opt_i32 == via_codec.has_opt_i32 &&
           via_calls.opt_i32 == via_codec.opt_i32);
-    CHECK(std::strcmp(via_calls.opt_str, via_codec.opt_str) == 0);
+    CHECK(str_equal(via_calls.opt_str, via_codec.opt_str));
     CHECK(via_calls.n_flags == via_codec.n_flags &&
+          via_calls.flags != nullptr && via_codec.flags != nullptr &&
+          via_calls.n_flags > 0 &&
           via_calls.flags[0] == via_codec.flags[0]);
     structtest_scalars3_free(&via_calls);
     structtest_scalars3_free(&via_codec);
@@ -360,6 +395,9 @@ test_wire_errors()
                                         sizeof(unknown_enum), &got));
     CHECK(got.color == 99);
     CHECK_OK(structtest_scalars3_encode(schema, &got, &wire, &wire_len));
+    /* Generated decode memsets the target: release the first decode's
+     * allocations before reuse instead of leaking them. */
+    structtest_scalars3_free(&got);
     CHECK_OK(structtest_scalars3_decode(schema, wire, wire_len, &got));
     CHECK(got.color == 99);
     structtest_scalars3_free(&got);
@@ -422,6 +460,7 @@ main(void)
 
     in.name = "alice";
     in.id = 1234;
+    in.has_id = 1;
     in.email = "alice@example.com";
     in.phones = phones;
     in.n_phones = 2;

@@ -89,6 +89,7 @@ final class Proto {
 
     static final class Field {
         String name;
+        String jsonName; // explicit FieldDescriptorProto.json_name, when set
         String extendee; // extensions only: ".pkg.Message"
         String fullName; // extensions only: the global name [a.b] addresses
         int number;
@@ -178,9 +179,9 @@ final class Proto {
         r.end = bytes.length;
         List<File> files = new ArrayList<>();
         while (r.pos < r.end) {
-            int tag = (int) Wire.rVar(r);
+            int tag = tag(r);
             if ((tag >>> 3) == 1 && (tag & 7) == Wire.WT_LEN) {
-                int n = Wire.rLen(r);
+                int n = Wire.rLen32(r);
                 files.add(parseFile(r.b, r.pos, n));
                 r.pos += n;
             } else {
@@ -312,6 +313,21 @@ final class Proto {
     private static void linkField(Field f, String scope, boolean proto3,
             int fileUtf8, Map<String, Message> byName, Map<String, Enum> enums,
             Message parent) {
+        if (f.isExtension && f.oneofIndex >= 0) {
+            throw new IllegalArgumentException("extension " + f.name
+                    + " cannot be in a oneof");
+        }
+        if (parent != null && f.label == Label.REPEATED && f.oneofIndex >= 0) {
+            /* The store path never clears a sibling for a repeated field, so
+             * two members would stay present and encode together. */
+            throw new IllegalArgumentException("repeated field " + f.name
+                    + " cannot be in a oneof");
+        }
+        if ((f.type == Type.MESSAGE || f.type == Type.GROUP
+                || f.type == Type.ENUM) && f.typeName == null) {
+            throw new IllegalArgumentException("field " + f.name
+                    + " needs a type name");
+        }
         if (f.oneofIndex >= 0 && parent != null) {
             if (f.oneofIndex >= parent.oneofs.size()) {
                 throw new IllegalArgumentException("field " + f.name
@@ -388,7 +404,11 @@ final class Proto {
                 String rest = name.substring(dot + 1);
                 String prefix = s.isEmpty() ? head : s + "." + head;
                 if (byName.containsKey(prefix)) {
-                    return resolve(byName, prefix, rest);
+                    /* Iterate instead of recursing: a crafted name with a
+                     * long existing-prefix chain recursed once per segment. */
+                    s = prefix;
+                    name = rest;
+                    continue;
                 }
             }
             if (s.isEmpty()) {
@@ -404,7 +424,7 @@ final class Proto {
         Wire.Reader r = sub(b, off, len);
         File f = new File();
         while (r.pos < r.end) {
-            int tag = (int) Wire.rVar(r);
+            int tag = tag(r);
             int num = tag >>> 3;
             int wt = tag & 7;
             if (wt == Wire.WT_VARINT) {
@@ -418,7 +438,7 @@ final class Proto {
                 continue;
             }
             if (wt == Wire.WT_LEN) {
-                int n = Wire.rLen(r);
+                int n = Wire.rLen32(r);
                 if (num == 4) {
                     f.messages.add(parseMessage(r.b, r.pos, n, 1));
                 } else if (num == 5) {
@@ -458,13 +478,13 @@ final class Proto {
         Wire.Reader r = sub(b, off, len);
         Message m = new Message();
         while (r.pos < r.end) {
-            int tag = (int) Wire.rVar(r);
+            int tag = tag(r);
             int num = tag >>> 3;
             if ((tag & 7) != Wire.WT_LEN) {
                 Wire.skip(r, tag & 7);
                 continue;
             }
-            int n = Wire.rLen(r);
+            int n = Wire.rLen32(r);
             if (num == 1) {
                 m.name = str(r.b, r.pos, n);
             } else if (num == 2) {
@@ -494,9 +514,9 @@ final class Proto {
         Wire.Reader r = sub(b, off, len);
         Oneof o = new Oneof();
         while (r.pos < r.end) {
-            int tag = (int) Wire.rVar(r);
+            int tag = tag(r);
             if ((tag >>> 3) == 1 && (tag & 7) == Wire.WT_LEN) {
-                int n = Wire.rLen(r);
+                int n = Wire.rLen32(r);
                 o.name = str(r.b, r.pos, n);
                 r.pos += n;
             } else {
@@ -510,13 +530,13 @@ final class Proto {
         Wire.Reader r = sub(b, off, len);
         Enum e = new Enum();
         while (r.pos < r.end) {
-            int tag = (int) Wire.rVar(r);
+            int tag = tag(r);
             int num = tag >>> 3;
             if ((tag & 7) != Wire.WT_LEN) {
                 Wire.skip(r, tag & 7);
                 continue;
             }
-            int n = Wire.rLen(r);
+            int n = Wire.rLen32(r);
             if (num == 1) {
                 e.name = str(r.b, r.pos, n);
             } else if (num == 2) {
@@ -534,7 +554,7 @@ final class Proto {
         EnumValue v = new EnumValue();
         boolean hasNumber = false;
         while (r.pos < r.end) {
-            int tag = (int) Wire.rVar(r);
+            int tag = tag(r);
             int num = tag >>> 3;
             switch (tag & 7) {
                 case Wire.WT_VARINT:
@@ -546,7 +566,7 @@ final class Proto {
                     }
                     break;
                 case Wire.WT_LEN:
-                    int n = Wire.rLen(r);
+                    int n = Wire.rLen32(r);
                     if (num == 1) {
                         v.name = str(r.b, r.pos, n);
                     }
@@ -568,7 +588,7 @@ final class Proto {
         Wire.Reader r = sub(b, off, len);
         boolean mapEntry = false;
         while (r.pos < r.end) {
-            int tag = (int) Wire.rVar(r);
+            int tag = tag(r);
             int num = tag >>> 3;
             if ((tag & 7) != Wire.WT_VARINT) {
                 Wire.skip(r, tag & 7);
@@ -592,13 +612,13 @@ final class Proto {
         Wire.Reader r = sub(b, off, len);
         int open = 0;
         while (r.pos < r.end) {
-            int tag = (int) Wire.rVar(r);
+            int tag = tag(r);
             int num = tag >>> 3;
             if ((tag & 7) != Wire.WT_LEN) {
                 Wire.skip(r, tag & 7);
                 continue;
             }
-            int n = Wire.rLen(r);
+            int n = Wire.rLen32(r);
             byte[] fb = r.b;
             int fs = r.pos;
             int fe = r.pos + n;
@@ -615,11 +635,11 @@ final class Proto {
         Wire.Reader r = sub(b, off, end - off);
         int open = 0;
         while (r.pos < r.end) {
-            int tag = (int) Wire.rVar(r);
+            int tag = tag(r);
             if ((tag >>> 3) == 2 && (tag & 7) == Wire.WT_VARINT) {
-                int v = (int) Wire.rVar(r);
+                long v = Wire.rVar(r);
                 if (v == 1 || v == 2) {
-                    open = v;
+                    open = (int) v;
                 }
             } else {
                 Wire.skip(r, tag & 7);
@@ -637,11 +657,11 @@ final class Proto {
         Wire.Reader r = sub(b, off, end - off);
         int utf8 = 0;
         while (r.pos < r.end) {
-            int tag = (int) Wire.rVar(r);
+            int tag = tag(r);
             if ((tag >>> 3) == 4 && (tag & 7) == Wire.WT_VARINT) {
-                int v = (int) Wire.rVar(r);
+                long v = Wire.rVar(r);
                 if (v == 2 || v == 3) {
-                    utf8 = v;
+                    utf8 = (int) v;
                 }
             } else {
                 Wire.skip(r, tag & 7);
@@ -655,13 +675,13 @@ final class Proto {
         Wire.Reader r = sub(b, off, len);
         int utf8 = 0;
         while (r.pos < r.end) {
-            int tag = (int) Wire.rVar(r);
+            int tag = tag(r);
             int num = tag >>> 3;
             if ((tag & 7) != Wire.WT_LEN) {
                 Wire.skip(r, tag & 7);
                 continue;
             }
-            int n = Wire.rLen(r);
+            int n = Wire.rLen32(r);
             if (num == 50) {
                 utf8 = parseFeatureSetUtf8(r.b, r.pos, r.pos + n);
             }
@@ -674,13 +694,13 @@ final class Proto {
         Wire.Reader r = sub(b, off, len);
         Service s = new Service();
         while (r.pos < r.end) {
-            int tag = (int) Wire.rVar(r);
+            int tag = tag(r);
             int num = tag >>> 3;
             if ((tag & 7) != Wire.WT_LEN) {
                 Wire.skip(r, tag & 7);
                 continue;
             }
-            int n = Wire.rLen(r);
+            int n = Wire.rLen32(r);
             if (num == 1) {
                 s.name = str(r.b, r.pos, n);
             } else if (num == 2) {
@@ -698,7 +718,7 @@ final class Proto {
         Wire.Reader r = sub(b, off, len);
         Method m = new Method();
         while (r.pos < r.end) {
-            int tag = (int) Wire.rVar(r);
+            int tag = tag(r);
             int num = tag >>> 3;
             if ((tag & 7) == Wire.WT_VARINT) {
                 boolean v = Wire.rVar(r) != 0;
@@ -713,7 +733,7 @@ final class Proto {
                 Wire.skip(r, tag & 7);
                 continue;
             }
-            int n = Wire.rLen(r);
+            int n = Wire.rLen32(r);
             if (num == 1) {
                 m.name = str(r.b, r.pos, n);
             } else if (num == 2) {
@@ -731,29 +751,56 @@ final class Proto {
         Field f = new Field();
         f.isExtension = extension;
         while (r.pos < r.end) {
-            int tag = (int) Wire.rVar(r);
+            int tag = tag(r);
             int num = tag >>> 3;
             switch (tag & 7) {
                 case Wire.WT_VARINT:
                     long v = Wire.rVar(r);
                     if (num == 3) {
+                        /* Checked on the long before the cast: a varint past
+                         * 2^29-1 (or a sign-extended negative) truncated into
+                         * a valid-looking number, then indexed the dense
+                         * slot table out of bounds or emitted a wrapped tag.
+                         * Same 1..536870911 bound as the C core. */
+                        if (v < 1 || v > 536870911L) {
+                            throw new IllegalArgumentException(
+                                    "bad field number " + v);
+                        }
                         f.number = (int) v;
                     } else if (num == 4) {
+                        /* Enum-valued fields range-checked on the long: a
+                         * varint past 2^32 truncated into a valid-looking
+                         * label/type, and 2^32-1 became the -1 "no oneof"
+                         * sentinel below. */
+                        if (v < 1 || v > 3) {
+                            throw new IllegalArgumentException(
+                                    "bad label " + v);
+                        }
                         f.label = Label.of((int) v);
                     } else if (num == 5) {
+                        if (v < 1 || v > 18) {
+                            throw new IllegalArgumentException(
+                                    "bad field type " + v);
+                        }
                         f.type = Type.of((int) v);
                     } else if (num == 9) {
+                        if (v < 0 || v > Integer.MAX_VALUE) {
+                            throw new IllegalArgumentException(
+                                    "bad oneof index " + v);
+                        }
                         f.oneofIndex = (int) v;
                     } else if (num == 17) {
                         f.proto3Optional = v != 0;
                     }
                     break;
                 case Wire.WT_LEN:
-                    int n = Wire.rLen(r);
+                    int n = Wire.rLen32(r);
                     if (num == 1) {
                         f.name = str(r.b, r.pos, n);
                     } else if (num == 2) {
                         f.extendee = str(r.b, r.pos, n);
+                    } else if (num == 10) {
+                        f.jsonName = str(r.b, r.pos, n);
                     } else if (num == 6) {
                         f.typeName = str(r.b, r.pos, n);
                     } else if (num == 8) {
@@ -766,7 +813,8 @@ final class Proto {
                     break;
             }
         }
-        if (f.name == null || f.type == null || f.number == 0) {
+        if (f.name == null || f.name.isEmpty() || f.type == null
+                || f.number == 0) {
             throw new IllegalArgumentException("field without name/type/number");
         }
         return f;
@@ -791,7 +839,9 @@ final class Proto {
                 String rest = name.substring(dot + 1);
                 String prefix = s.isEmpty() ? head : s + "." + head;
                 if (byName.containsKey(prefix)) {
-                    return resolveEnum(byName, prefix, rest);
+                    s = prefix;
+                    name = rest;
+                    continue;
                 }
             }
             if (s.isEmpty()) {
@@ -806,13 +856,13 @@ final class Proto {
     private static void parseFieldOptions(byte[] b, int off, int len, Field f) {
         Wire.Reader r = sub(b, off, len);
         while (r.pos < r.end) {
-            int tag = (int) Wire.rVar(r);
+            int tag = tag(r);
             int num = tag >>> 3;
             if (num == 2 && (tag & 7) == Wire.WT_VARINT) {
                 f.packed = Wire.rVar(r) != 0;
                 f.hasPackedOption = true;
             } else if (num == 21 && (tag & 7) == Wire.WT_LEN) {
-                int n = Wire.rLen(r);
+                int n = Wire.rLen32(r);
                 f.enumOpen = parseFeatureSetEnumType(r.b, r.pos, r.pos + n);
                 f.utf8 = parseFeatureSetUtf8(r.b, r.pos, r.pos + n);
                 r.pos += n;
@@ -820,6 +870,20 @@ final class Proto {
                 Wire.skip(r, tag & 7);
             }
         }
+    }
+
+    /**
+     * Strict descriptor tag, like the message decoders: at most five bytes
+     * (a 64-bit varint truncated to int accepted a tag whose high bits
+     * silently dropped) and field number 0 is rejected instead of being
+     * skipped as an anonymous value.
+     */
+    private static int tag(Wire.Reader r) {
+        int t = Wire.rTag(r);
+        if ((t >>> 3) == 0) {
+            throw new IllegalArgumentException("bad descriptor tag " + t);
+        }
+        return t;
     }
 
     private static Wire.Reader sub(byte[] b, int off, int len) {

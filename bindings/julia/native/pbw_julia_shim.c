@@ -189,7 +189,8 @@ pbw_julia_type_new(pbw_julia_schema *schema, const char *message,
         return PBW_ERR_NOMEM;
     }
     type->name = (char *)malloc(strlen(message) + 1);
-    type->rows = (pbw_struct_field_t *)calloc(nrows, sizeof(*type->rows));
+    type->rows = (pbw_struct_field_t *)calloc(nrows ? nrows : 1,
+                                              sizeof(*type->rows));
     if (type->name == NULL || type->rows == NULL) {
         free(type->name);
         free(type->rows);
@@ -203,6 +204,20 @@ pbw_julia_type_new(pbw_julia_schema *schema, const char *message,
         const pbw_julia_row *r = &rows[i];
         pbw_struct_field_t *row = &type->rows[i];
         pbw_julia_type *child = NULL;
+
+        /* Every slot the codec will touch must lie inside the caller's
+         * image, width included (has and the oneof case word are 4-byte
+         * ints, count is a size_t): rows compiled for another struct would
+         * otherwise read/write outside the allocation. 0 aux slots mean
+         * "none"; size - off cannot wrap once off < size. */
+        if (r->offset >= size ||
+            (r->has != 0 && (r->has >= size || size - r->has < 4)) ||
+            (r->count != 0 &&
+             (r->count >= size || size - r->count < sizeof(size_t))) ||
+            (r->cs != 0 && (r->cs >= size || size - r->cs < 4))) {
+            status = PBW_ERR_INVALID;
+            goto fail;
+        }
 
         row->fnum = (uint32_t)r->number;
         row->kind = (pbw_struct_kind_t)r->kind;
@@ -288,7 +303,10 @@ pbw_julia_decode(pbw_julia_type *type, const uint8_t *wire, size_t wire_len,
     pbw_struct_arena *arena;
     pbw_status status;
 
-    if (type == NULL || wire == NULL || base == NULL || arena_mem == NULL) {
+    /* NULL wire is fine for an empty message (the codec normalizes it);
+     * only a non-empty length with no bytes is invalid. */
+    if (type == NULL || base == NULL || arena_mem == NULL ||
+        (wire == NULL && wire_len != 0)) {
         return PBW_ERR_INVALID;
     }
     memset(base, 0, type->size);

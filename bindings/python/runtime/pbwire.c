@@ -657,9 +657,20 @@ enc_field(field_t *f, PyObject *v, sbuf *b, unsigned depth)
             for (i = 0; i < n; i++) {
                 size_t mark = 0;
 
+                /* A nested encode can run user code (a __bool__/__float__/
+                 * __index__ in a scalar) that shrinks this very list; the
+                 * direct GET_ITEM below would then read freed slots. */
+                if (i >= SEQ_SIZE(seq)) {
+                    Py_DECREF(seq);
+                    PyErr_SetString(PyExc_RuntimeError,
+                                    "repeated field changed size "
+                                    "during encode");
+                    return 0;
+                }
                 /* The sub-message may grow the buffer: reserve per element. */
                 if (!sb_reserve(b, group ? 10u : 6u)) {
                     Py_DECREF(seq);
+                    PyErr_NoMemory();
                     return 0;
                 }
                 sb_tag_raw(b, f->number, group ? 3u : 2u);
@@ -673,6 +684,13 @@ enc_field(field_t *f, PyObject *v, sbuf *b, unsigned depth)
                     return 0;
                 }
                 if (group) {
+                    /* The sub-message may have filled the buffer exactly to
+                     * capacity; the END_GROUP tag needs its own room. */
+                    if (!sb_reserve(b, 5u)) {
+                        Py_DECREF(seq);
+                        PyErr_NoMemory();
+                        return 0;
+                    }
                     sb_tag_raw(b, f->number, 4u);
                 } else {
                     sb_len_end(b, mark);
@@ -682,6 +700,7 @@ enc_field(field_t *f, PyObject *v, sbuf *b, unsigned depth)
             return 1;
         }
         if (!sb_reserve(b, group ? 10u : 6u)) {
+            PyErr_NoMemory();
             return 0;
         }
         sb_tag_raw(b, f->number, group ? 3u : 2u);
@@ -695,6 +714,10 @@ enc_field(field_t *f, PyObject *v, sbuf *b, unsigned depth)
             sb_len_end(b, mark);
         } else {
             if (!enc_message((MessageType *)f->sub, v, b, depth + 1)) {
+                return 0;
+            }
+            if (!sb_reserve(b, 5u)) {
+                PyErr_NoMemory();
                 return 0;
             }
             sb_tag_raw(b, f->number, 4u);
@@ -716,6 +739,12 @@ enc_field(field_t *f, PyObject *v, sbuf *b, unsigned depth)
             n = SEQ_SIZE(seq);
         }
         for (; i < n; i++) {
+            if (seq != NULL && i >= SEQ_SIZE(seq)) {
+                Py_DECREF(seq);
+                PyErr_SetString(PyExc_RuntimeError,
+                                "repeated field changed size during encode");
+                return 0;
+            }
             if (!as_bytes(seq != NULL ? SEQ_ITEM(seq, i) : v, &data, &len,
                           f->cname)) {
                 Py_XDECREF(seq);
@@ -723,6 +752,7 @@ enc_field(field_t *f, PyObject *v, sbuf *b, unsigned depth)
             }
             if (!sb_reserve(b, 5 + 10 + (size_t)len)) {
                 Py_XDECREF(seq);
+                PyErr_NoMemory();
                 return 0;
             }
             sb_tag_raw(b, f->number, 2);
@@ -756,6 +786,7 @@ enc_field(field_t *f, PyObject *v, sbuf *b, unsigned depth)
 
             if (!sb_reserve(b, 6 + (size_t)n * 10)) {
                 Py_DECREF(seq);
+                PyErr_NoMemory();
                 return 0;
             }
             sb_tag_raw(b, f->number, 2);
@@ -764,6 +795,13 @@ enc_field(field_t *f, PyObject *v, sbuf *b, unsigned depth)
             for (i = 0; i < n; i++) {
                 uint64_t bits;
 
+                if (i >= SEQ_SIZE(seq)) {
+                    Py_DECREF(seq);
+                    PyErr_SetString(PyExc_RuntimeError,
+                                    "repeated field changed size "
+                                    "during encode");
+                    return 0;
+                }
                 if (!as_bits(SEQ_ITEM(seq, i), f->type, &bits, f->cname)) {
                     Py_DECREF(seq);
                     return 0;
@@ -776,11 +814,18 @@ enc_field(field_t *f, PyObject *v, sbuf *b, unsigned depth)
         }
         if (!sb_reserve(b, (size_t)n * ENC_ELEMENT_ROOM)) {
             Py_DECREF(seq);
+            PyErr_NoMemory();
             return 0;
         }
         for (i = 0; i < n; i++) {
             uint64_t bits;
 
+            if (i >= SEQ_SIZE(seq)) {
+                Py_DECREF(seq);
+                PyErr_SetString(PyExc_RuntimeError,
+                                "repeated field changed size during encode");
+                return 0;
+            }
             if (!as_bits(SEQ_ITEM(seq, i), f->type, &bits, f->cname)) {
                 Py_DECREF(seq);
                 return 0;
@@ -799,6 +844,7 @@ enc_field(field_t *f, PyObject *v, sbuf *b, unsigned depth)
             return 0;
         }
         if (!sb_reserve(b, ENC_ELEMENT_ROOM)) {
+            PyErr_NoMemory();
             return 0;
         }
         sb_tag_raw(b, f->number, f->wire);
@@ -807,10 +853,29 @@ enc_field(field_t *f, PyObject *v, sbuf *b, unsigned depth)
     return 1;
 }
 
+static int enc_message_body(MessageType *mt, PyObject *obj, sbuf *b,
+                            unsigned depth);
+
 static int
 enc_message(MessageType *mt, PyObject *obj, sbuf *b, unsigned depth)
 {
+    int ok;
+
+    /* Encoding a field can run user code (a scalar's __bool__/__float__/
+     * __index__) that deletes this dict from its parent list or dict.
+     * Hold a reference so the dict stays alive for the rest of the loop
+     * instead of being read after it was freed and reused. */
+    Py_INCREF(obj);
+    ok = enc_message_body(mt, obj, b, depth);
+    Py_DECREF(obj);
+    return ok;
+}
+
+static int
+enc_message_body(MessageType *mt, PyObject *obj, sbuf *b, unsigned depth)
+{
     size_t i, used = 0;
+    int ok;
 
     if (depth >= PY_MAX_DEPTH) {
         PyErr_SetString(PyExc_ValueError, "nesting limit exceeded");
@@ -846,7 +911,12 @@ enc_message(MessageType *mt, PyObject *obj, sbuf *b, unsigned depth)
             }
             continue;
         }
-        if (!enc_field(f, v, b, depth)) {
+        /* The same user code can delete v from this dict mid-encode; hold
+         * it while its field is encoded. */
+        Py_INCREF(v);
+        ok = enc_field(f, v, b, depth);
+        Py_DECREF(v);
+        if (!ok) {
             return 0;
         }
         if (b->failed) {
@@ -856,10 +926,18 @@ enc_message(MessageType *mt, PyObject *obj, sbuf *b, unsigned depth)
     }
     /* A key that is not a field would be dropped silently otherwise. */
     if (used != (size_t)PyDict_Size(obj)) {
-        PyObject *key, *value;
-        Py_ssize_t pos = 0;
+        /* Snapshot the keys first: RichCompareBool can run a str subclass's
+         * __eq__, which may mutate the dict, and PyDict_Next must not be
+         * driven across a mutation. */
+        PyObject *keys = PyDict_Keys(obj);
+        Py_ssize_t pos, nkeys;
 
-        while (PyDict_Next(obj, &pos, &key, &value)) {
+        if (keys == NULL) {
+            return 0;
+        }
+        nkeys = PyList_GET_SIZE(keys);
+        for (pos = 0; pos < nkeys; pos++) {
+            PyObject *key = PyList_GET_ITEM(keys, pos);
             size_t k;
             int known = 0;
 
@@ -875,6 +953,7 @@ enc_message(MessageType *mt, PyObject *obj, sbuf *b, unsigned depth)
                 eq = PyObject_RichCompareBool(mt->fields[k].name, key,
                                               Py_EQ);
                 if (eq < 0) {
+                    Py_DECREF(keys);
                     return 0;
                 }
                 if (eq) {
@@ -885,9 +964,11 @@ enc_message(MessageType *mt, PyObject *obj, sbuf *b, unsigned depth)
             if (!known) {
                 PyErr_Format(PyExc_KeyError, "%s has no field %R",
                              mt->name_utf8, key);
+                Py_DECREF(keys);
                 return 0;
             }
         }
+        Py_DECREF(keys);
     }
     return 1;
 }

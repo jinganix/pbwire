@@ -45,6 +45,7 @@ module Tutorial_Person_PhoneNumber =
         }
 
     let decode (wire: byte[]) : Tutorial_Person_PhoneNumber =
+        if isNull (box wire) then raise (ArgumentNullException("wire"))
         use msg = ty().Decode(ReadOnlySpan wire)
         load msg
 
@@ -88,6 +89,7 @@ module Tutorial_Person =
         }
 
     let decode (wire: byte[]) : Tutorial_Person =
+        if isNull (box wire) then raise (ArgumentNullException("wire"))
         use msg = ty().Decode(ReadOnlySpan wire)
         load msg
 
@@ -119,6 +121,7 @@ module Tutorial_AddressBook =
         }
 
     let decode (wire: byte[]) : Tutorial_AddressBook =
+        if isNull (box wire) then raise (ArgumentNullException("wire"))
         use msg = ty().Decode(ReadOnlySpan wire)
         load msg
 

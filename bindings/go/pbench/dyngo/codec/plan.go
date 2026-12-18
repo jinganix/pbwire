@@ -396,7 +396,7 @@ func (s *Schema) buildField(syntax string, oneofs []string, fd *descriptorpb.Fie
 		// Proto3 optional owns a synthetic oneof; the explicit presence is
 		// what matters, so the oneof index is ignored.
 		fp.Presence = PresenceProto3Optional
-	case fd.OneofIndex != nil && int(*fd.OneofIndex) < len(oneofs):
+	case fd.OneofIndex != nil && int(*fd.OneofIndex) >= 0 && int(*fd.OneofIndex) < len(oneofs):
 		fp.Presence = PresenceOneof
 		fp.Oneof = oneofs[*fd.OneofIndex]
 	case fp.Repeated:

@@ -287,6 +287,11 @@ func writeZigMessage(b *strings.Builder, f *model.File, m model.Message) {
 	fmt.Fprintf(b, "    pub fn load(%s, %s, %s, %s) !%s {\n", loadAlloc, loadSchema, loadMsg, loadTy, cls)
 	if hasField {
 		b.WriteString("        var out: " + cls + " = .{};\n")
+		if needsAlloc {
+			// A failed load (OOM, or a schema missing a later field) must
+			// free what earlier fields already duped into `out`.
+			b.WriteString("        errdefer out.deinit(allocator);\n")
+		}
 	} else {
 		b.WriteString("        const out: " + cls + " = .{};\n")
 	}
@@ -297,7 +302,51 @@ func writeZigMessage(b *strings.Builder, f *model.File, m model.Message) {
 		writeZigLoad(b, f, field)
 	}
 	b.WriteString("        return out;\n")
-	b.WriteString("    }\n};\n\n")
+	b.WriteString("    }\n\n")
+	writeZigDeinit(b, f, m, cls)
+	b.WriteString("};\n\n")
+}
+
+// writeZigDeinit emits the struct's ownership inverse: free every slice
+// and duped string load() may have stored, recursively for submessages.
+// Zero-valued fields (the .{} defaults load starts from) free nothing:
+// empty slices are skipped by length, absent optionals by the if.
+func writeZigDeinit(b *strings.Builder, f *model.File, m model.Message, cls string) {
+	fmt.Fprintf(b, "    pub fn deinit(self: *const %s, allocator: std.mem.Allocator) void {\n", cls)
+	usesAlloc := false
+	for _, field := range m.Fields {
+		if field.Skip == "" && (field.Repeated || field.Message != "" || field.Kind == protoreflect.StringKind || field.Kind == protoreflect.BytesKind) {
+			usesAlloc = true
+		}
+	}
+	if !usesAlloc {
+		b.WriteString("        _ = allocator;\n")
+	}
+	for _, field := range m.Fields {
+		if field.Skip != "" {
+			continue
+		}
+		name := zigProp(field)
+		switch {
+		case field.Repeated && field.Message != "":
+			fmt.Fprintf(b, "        for (self.%s) |el| el.deinit(allocator);\n", name)
+			fmt.Fprintf(b, "        if (self.%s.len > 0) allocator.free(self.%s);\n", name, name)
+		case field.Repeated && (field.Kind == protoreflect.StringKind || field.Kind == protoreflect.BytesKind):
+			fmt.Fprintf(b, "        for (self.%s) |el| { if (el.len > 0) allocator.free(el); }\n", name)
+			fmt.Fprintf(b, "        if (self.%s.len > 0) allocator.free(self.%s);\n", name, name)
+		case field.Repeated:
+			fmt.Fprintf(b, "        if (self.%s.len > 0) allocator.free(self.%s);\n", name, name)
+		case field.Message != "":
+			fmt.Fprintf(b, "        if (self.%s) |v| v.deinit(allocator);\n", name)
+		case field.Kind == protoreflect.StringKind || field.Kind == protoreflect.BytesKind:
+			if field.NeedsHas {
+				fmt.Fprintf(b, "        if (self.%s) |v| { if (v.len > 0) allocator.free(v); }\n", name)
+			} else {
+				fmt.Fprintf(b, "        if (self.%s.len > 0) allocator.free(self.%s);\n", name, name)
+			}
+		}
+	}
+	b.WriteString("    }\n")
 }
 
 func writeZigFill(b *strings.Builder, f *model.File, field model.Field) {
@@ -418,7 +467,11 @@ func writeZigLoad(b *strings.Builder, f *model.File, field model.Field) {
 		fmt.Fprintf(b, "            const f = try ty.field(%q);\n", proto)
 		b.WriteString("            if (msg.value(f)) |v| {\n")
 		fmt.Fprintf(b, "                const sty = try schema.messageType(%q);\n", zigFullName(f, field))
+		// Zeroed and stored in `out` before filling, so a failed element
+		// load leaves deinit() a safe, fully-owned slice to free.
 		fmt.Fprintf(b, "                var xs = try allocator.alloc(%s, v.len());\n", zigType(f, field))
+		fmt.Fprintf(b, "                @memset(xs, std.mem.zeroes(%s));\n", zigType(f, field))
+		fmt.Fprintf(b, "                out.%s = xs;\n", name)
 		b.WriteString("                for (0..v.len()) |i| {\n")
 		b.WriteString("                    if (v.at(i)) |item| {\n")
 		b.WriteString("                        if (item.asMessage()) |sub| {\n")
@@ -426,43 +479,45 @@ func writeZigLoad(b *strings.Builder, f *model.File, field model.Field) {
 		b.WriteString("                        }\n")
 		b.WriteString("                    }\n")
 		b.WriteString("                }\n")
-		fmt.Fprintf(b, "                out.%s = xs;\n", name)
 		b.WriteString("            }\n")
 		b.WriteString("        }\n")
 	case field.Repeated:
 		fmt.Fprintf(b, "        {\n")
 		fmt.Fprintf(b, "            const f = try ty.field(%q);\n", proto)
 		b.WriteString("            if (msg.value(f)) |v| {\n")
+		// Zeroed and stored in `out` before filling, so a failed element
+		// dupe leaves deinit() a safe, fully-owned slice to free.
 		fmt.Fprintf(b, "                var xs = try allocator.alloc(%s, v.len());\n", zigType(f, field))
+		fmt.Fprintf(b, "                @memset(xs, std.mem.zeroes(%s));\n", zigType(f, field))
+		fmt.Fprintf(b, "                out.%s = xs;\n", name)
 		b.WriteString("                for (0..v.len()) |i| {\n")
 		b.WriteString("                    if (v.at(i)) |item| {\n")
-		fmt.Fprintf(b, "                        xs[i] = %s;\n", zigItemLoad(field, "item"))
+		fmt.Fprintf(b, "                        xs[i] = %s;\n", zigItemLoad(f, field, "item"))
 		b.WriteString("                    }\n")
 		b.WriteString("                }\n")
-		fmt.Fprintf(b, "                out.%s = xs;\n", name)
 		b.WriteString("            }\n")
 		b.WriteString("        }\n")
 	case field.NeedsHas:
 		fmt.Fprintf(b, "        {\n")
 		fmt.Fprintf(b, "            const f = try ty.field(%q);\n", proto)
-		fmt.Fprintf(b, "            if (msg.has(f)) { out.%s = %s; }\n", name, zigGetOwned(field, "msg", "f"))
+		fmt.Fprintf(b, "            if (msg.has(f)) { out.%s = %s; }\n", name, zigGetOwned(f, field, "msg", "f"))
 		b.WriteString("        }\n")
 	default:
 		fmt.Fprintf(b, "        {\n")
 		fmt.Fprintf(b, "            const f = try ty.field(%q);\n", proto)
-		fmt.Fprintf(b, "            out.%s = %s;\n", name, zigGetOwned(field, "msg", "f"))
+		fmt.Fprintf(b, "            out.%s = %s;\n", name, zigGetOwned(f, field, "msg", "f"))
 		b.WriteString("        }\n")
 	}
 }
 
 // zigGetOwned loads a singular field, dupe'ing strings/bytes into allocator
 // memory (the wire view borrows the decoded tree, which the caller frees).
-func zigGetOwned(field model.Field, msg, f string) string {
+func zigGetOwned(file *model.File, field model.Field, msg, f string) string {
 	switch field.Kind {
 	case protoreflect.StringKind, protoreflect.BytesKind:
 		return fmt.Sprintf("(if (%s.getStr(%s)) |s| try allocator.dupe(u8, s) else \"\")", msg, f)
 	default:
-		return zigGetScalar(field, msg, f)
+		return zigGetScalar(file, field, msg, f)
 	}
 }
 
@@ -473,8 +528,11 @@ func zigI32(src string) string {
 	return fmt.Sprintf("@as(i32, @truncate(%s))", src)
 }
 
-// zigItemLoad renders one repeated-item load from a list Value.
-func zigItemLoad(field model.Field, src string) string {
+// zigItemLoad renders one repeated-item load from a list Value. Enum
+// items go through std.enums.fromInt with the first enumerator as the
+// fallback: @enumFromInt traps (in Debug builds) on a wire value the
+// schema does not declare, and forward-compatible enums carry those.
+func zigItemLoad(file *model.File, field model.Field, src string) string {
 	switch field.Kind {
 	case protoreflect.BoolKind:
 		return fmt.Sprintf("%s.asBool()", src)
@@ -486,7 +544,7 @@ func zigItemLoad(field model.Field, src string) string {
 		return fmt.Sprintf("(if (%s.asStr()) |s| try allocator.dupe(u8, s) else \"\")", src)
 	case protoreflect.EnumKind:
 		if field.Enum != "" {
-			return fmt.Sprintf("@enumFromInt(%s.asI64())", src)
+			return fmt.Sprintf("std.enums.fromInt(%s, @as(i32, @truncate(%s.asI64()))) orelse %s", zigType(file, field), src, zigDefault(file, field))
 		}
 		return fmt.Sprintf("@intCast(%s.asI64())", src)
 	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind:
@@ -517,7 +575,7 @@ func zigFullName(f *model.File, field model.Field) string {
 	return field.Message
 }
 
-func zigGetScalar(field model.Field, msg, f string) string {
+func zigGetScalar(file *model.File, field model.Field, msg, f string) string {
 	switch field.Kind {
 	case protoreflect.BoolKind:
 		return fmt.Sprintf("%s.getBool(%s)", msg, f)
@@ -529,7 +587,7 @@ func zigGetScalar(field model.Field, msg, f string) string {
 		return fmt.Sprintf("(%s.getStr(%s) orelse \"\")", msg, f)
 	case protoreflect.EnumKind:
 		if field.Enum != "" {
-			return fmt.Sprintf("@enumFromInt(%s.getI64(%s))", msg, f)
+			return fmt.Sprintf("std.enums.fromInt(%s, @as(i32, @truncate(%s.getI64(%s)))) orelse %s", zigType(file, field), msg, f, zigDefault(file, field))
 		}
 		return fmt.Sprintf("@intCast(%s.getI64(%s))", msg, f)
 	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind:

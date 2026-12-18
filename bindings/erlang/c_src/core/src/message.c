@@ -3,6 +3,17 @@
 
 #include "internal.h"
 
+/* A field pointer from a foreign schema is an integer range test, never a
+ * relational pointer comparison between unrelated arrays (undefined in C). */
+static int
+field_in_message(const pbw_message *msg, const pbw_field *field)
+{
+    uintptr_t lo = (uintptr_t)(void *)msg->desc->fields;
+    uintptr_t f = (uintptr_t)(void *)field;
+
+    return f >= lo && f - lo < msg->desc->field_count * sizeof(pbw_field);
+}
+
 pbw_message *
 pbw_message_new(const pbw_descriptor *desc)
 {
@@ -258,7 +269,7 @@ pbw_message_get_field(const pbw_message *msg, const pbw_field *field)
         return NULL;
     }
     base = msg->desc->fields;
-    if (field < base || field >= base + msg->desc->field_count) {
+    if (!field_in_message(msg, field)) {
         return NULL;
     }
     index = (size_t)(field - base);
@@ -977,14 +988,11 @@ pbw_message_set(pbw_message *msg, uint32_t number, pbw_value *value)
 pbw_status
 pbw_message_set_field(pbw_message *msg, const pbw_field *field, pbw_value *value)
 {
-    const pbw_field *base;
-
     if (msg == NULL || value == NULL || (value->flags & PBW_VF_EMBEDDED) != 0 ||
         !pbw_msg_fresh(msg) || field == NULL) {
         return PBW_ERR_INVALID;
     }
-    base = msg->desc->fields;
-    if (field < base || field >= base + msg->desc->field_count) {
+    if (!field_in_message(msg, field)) {
         return PBW_ERR_INVALID;
     }
     if (message_detached(msg)) {

@@ -44,7 +44,7 @@ fi
 
 # `swift test` on this toolchain only discovers an XCTest suite with an
 # explicit filter (otherwise the new runner reports 0 tests), so filter by
-# each suite name: PbwireTests is the FFI runtime (13 tests) and PbwireCoreTests
+# each suite name: PbwireTests is the FFI runtime and PbwireCoreTests
 # is the pure core's descriptor/codec gate.
 case "${1:-all}" in
     test) swift test --filter PbwireTests && swift test --filter PbwireCoreTests ;;

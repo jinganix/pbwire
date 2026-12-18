@@ -10,6 +10,29 @@ import (
 	"pbwire/tests/gen/matrix3"
 )
 
+// A nil element in a repeated message slice imports as an empty
+// message instead of panicking in a getter (generated RepMsgAt returns
+// nil for it).
+func TestImportNilRepeatedElement(t *testing.T) {
+	_, s := loadMatrix3(t)
+	typ, err := s.Type("structtest.Scalars3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := &matrix3.Scalars3{Inners: []*matrix3.Inner3{nil}}
+	tree, err := typ.ImportModel(src, Scalars3Meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kids, err := tree.GetMessageSlice("inners")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(kids) != 1 || kids[0] == nil {
+		t.Fatalf("inners = %v, want one non-nil empty element", kids)
+	}
+}
+
 func TestConvertModelRoundTrip(t *testing.T) {
 	_, s := loadMatrix3(t)
 	typ, err := s.Type("structtest.Scalars3")

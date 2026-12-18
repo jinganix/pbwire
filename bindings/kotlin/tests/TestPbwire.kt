@@ -3,8 +3,8 @@
  * bindings/c/tests/data/matrix3.txt, encode, compare with matrix3.bin (the same
  * oracle the C binding uses), then decode it back and check the values.
  *
- *   java --enable-native-access=ALL-UNNAMED -Dpbwire.library=... \
- *        -cp out/pbwire.jar:../../java/out TestPbwireKt matrix3.desc
+ *   java -cp out/pbwire.jar:out/java-classes TestPbwireKt \
+ *        ../../bindings/c/tests/data/matrix3.desc   (from bindings/kotlin, see build.sh)
  */
 import java.nio.file.Files
 import java.nio.file.Path
@@ -231,6 +231,34 @@ fun main(args: Array<String>) {
         }
         println("OK   edge payload: bytes, UTF-8, negative enum, empty elements, oneof")
 
+        /* build: a throwing block closes the half-built root, so a reference
+         * captured inside the block cannot be encoded afterwards. */
+        var captured: Message? = null
+        val buildBoom = runCatching {
+            edgeTy.build {
+                captured = this
+                throw RuntimeException("build-boom")
+            }
+        }
+        check(buildBoom.exceptionOrNull()?.message == "build-boom", "build propagates the block exception")
+        check(
+            runCatching { captured!!.encode() }.exceptionOrNull() is IllegalStateException,
+            "build closes the half-built message on failure",
+        )
+
+        /* message: a throwing block on a singular field leaves no partial child
+         * for a caller catching the exception inside the parent. */
+        edgeTy.newMessage().use { parent ->
+            val msgBoom = runCatching {
+                parent.message("inner") {
+                    set("tag", "partial")
+                    throw RuntimeException("msg-boom")
+                }
+            }
+            check(msgBoom.exceptionOrNull()?.message == "msg-boom", "message propagates the block exception")
+            check(!parent.has("inner"), "singular partial child rolled back")
+        }
+
         /* A default message is zero bytes both ways. */
         edgeTy.newMessage().use { check(it.encode().isEmpty(), "empty message encodes to zero bytes") }
         edgeTy.decode(ByteArray(0)).use { empty ->
@@ -250,5 +278,26 @@ fun main(args: Array<String>) {
             "setMessage on a scalar rejected",
         )
     }
+    /*
+     * The conformance testee's framing reader: a wrapped (negative) or
+     * oversized length prefix is truncated input (clean EOF), never a
+     * crash or an unbounded read; a zero-length frame is a real empty body.
+     */
+    check(
+        readRequest(java.io.ByteArrayInputStream(byteArrayOf(-1, -1, -1, -1))) == null,
+        "negative frame length rejected",
+    )
+    check(
+        readRequest(java.io.ByteArrayInputStream(byteArrayOf(1, 0, 0, 4))) == null, // 64 MiB + 1
+        "oversized frame length rejected",
+    )
+    check(
+        readRequest(java.io.ByteArrayInputStream(byteArrayOf(0, 0, 0, 0)))?.isEmpty() == true,
+        "zero-length frame reads as empty body",
+    )
+    check(
+        readRequest(java.io.ByteArrayInputStream(byteArrayOf(2, 0, 0, 0, 0x61, 0x62)))!!.contentEquals(byteArrayOf(0x61, 0x62)),
+        "well-formed frame reads its body",
+    )
     println("OK   $checks checks passed")
 }

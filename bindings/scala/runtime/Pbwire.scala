@@ -19,17 +19,40 @@ object Pbwire {
   /** Loads descriptor-set bytes; use `--include_imports` so every type resolves. */
   def schema(bytes: Array[Byte]): Schema = Schema.fromBytes(bytes)
 
-  /** Loan pattern: runs `block` against `resource`, then closes it. */
-  def using[A <: AutoCloseable, B](resource: A)(block: A => B): B =
+  /** Loan pattern: runs `block` against `resource`, then closes it.
+   *  A close failure while `block` is already throwing is suppressed onto
+   *  the block's exception instead of masking it; a null resource is
+   *  refused up front rather than failing inside the finally. */
+  def using[A <: AutoCloseable, B](resource: A)(block: A => B): B = {
+    if (resource == null) throw new NullPointerException("resource")
+    var primary: Throwable = null
     try block(resource)
-    finally resource.close()
+    catch {
+      case t: Throwable =>
+        primary = t
+        throw t
+    } finally {
+      if (primary != null) {
+        try resource.close()
+        catch { case c: Throwable => if (c ne primary) primary.addSuppressed(c) }
+      } else resource.close()
+    }
+  }
 
   implicit class MessageTypeOps(val ty: MessageType) extends AnyVal {
 
-    /** A new message, then `block` against it. */
+    /** A new message, then `block` against it. If `block` throws, the
+     *  half-built root is closed before the exception propagates, so a
+     *  reference captured inside the block cannot be used afterwards. */
     def build(block: Message => Unit): Message = {
       val m = ty.newMessage()
-      block(m)
+      try block(m)
+      catch {
+        case t: Throwable =>
+          try m.close()
+          catch { case c: Throwable => if (c ne t) t.addSuppressed(c) }
+          throw t
+      }
       m
     }
 
@@ -39,14 +62,30 @@ object Pbwire {
 
   implicit class MessageOps(val msg: Message) extends AnyVal {
 
-    /** A nested message, e.g. `msg.message("inner") { _.set("name", "kid") }`. */
+    /** A nested message, e.g. `msg.message("inner") { _.set("name", "kid") }`.
+     *  If `block` throws on a singular field, the half-filled child is
+     *  cleared so a caller catching the exception does not encode a
+     *  partial child. A repeated field has no remove-last operation in
+     *  the Java API, so its appended partial child cannot be rolled back
+     *  here and also stays. */
     def message(name: String)(block: Message => Unit): Message = {
       val child = msg.newMessage(name)
-      block(child)
+      try block(child)
+      catch {
+        case t: Throwable =>
+          try rollbackPartial(name)
+          catch { case c: Throwable => if (c ne t) t.addSuppressed(c) }
+          throw t
+      }
       child
     }
 
-    /** Loan pattern over one message tree: closes the root afterwards. */
+    private def rollbackPartial(name: String): Unit =
+      try msg.getList(name) // repeated: no remove-last in the Java API
+      catch { case _: PbwireException => msg.clear(name) }
+
+    /** Loan pattern over one message: closes it afterwards (a root retires
+     *  its tree; a nested view's close is a no-op in the Java API). */
     def use[B](block: Message => B): B = Pbwire.using(msg)(block)
   }
 }

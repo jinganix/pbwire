@@ -119,8 +119,9 @@ measured loop at one walk per call. Sizing on every call instead halves the
 encode throughput (xlarge 624 MB/s, 0.52x prost): the number worth checking
 first if this row ever regresses.
 
-`set_str` rejects a string containing a NUL byte (it would truncate on the way
-to C); use `set_bytes` for binary payloads, including on a `string` field.
+`set_str` stores the whole string, embedded NUL included (the bytes go
+through the length-delimited constructor, and `get_str` validates the whole
+payload); `set_bytes` does the same for arbitrary payloads.
 
 ### The native-object arm
 
@@ -174,8 +175,8 @@ linked core:
 
 | member | what it does |
 |---|---|
-| `Type::parse_json(text, ignore_unknown)` / `Message::to_json()` | JSON mapping |
-| `Type::parse_text(text)` / `Message::to_text(print_unknown)` | text format |
+| `Type::parse_json(text, ignore_unknown)` / `Message::print_json()` | JSON mapping |
+| `Type::parse_text(text)` / `Message::print_text(print_unknown)` | text format |
 | `Message::encode_deterministic()` | map entries sorted by key |
 | `Message::encode_delimited()` / `Type::decode_delimited(wire)` | framing, returns `consumed` |
 | `Message::encoded_size()` | exact size without writing |

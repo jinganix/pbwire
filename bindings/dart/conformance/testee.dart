@@ -66,8 +66,13 @@ final class _Frames {
     if (!await _take(4, header, 0)) {
       return null;
     }
-    final size =
-        header[0] | (header[1] << 8) | (header[2] << 16) | (header[3] << 24);
+    final size = header[0] | (header[1] << 8) | (header[2] << 16) | (header[3] << 24);
+    if (size < 0) {
+      /* A length at/above 2^31 is not a frame the runner sends; ending the
+       * loop beats a RangeError from Uint8List(negative) killing the
+       * testee mid-suite. */
+      return null;
+    }
     final body = Uint8List(size);
     if (size > 0 && !await _take(size, body, 0)) {
       return null;
@@ -155,17 +160,23 @@ Uint8List _answer(
       return response.encode();
     }
     try {
-      if (wanted == _json) {
-        response.setString('json_payload', parsed.printJson());
-      } else if (wanted == _text) {
-        response.setString(
-            'text_payload',
-            parsed.printText(request.getBool('print_unknown_fields')));
-      } else {
-        response.setBytes('protobuf_payload', parsed.encode());
+      try {
+        if (wanted == _json) {
+          response.setString('json_payload', parsed.printJson());
+        } else if (wanted == _text) {
+          response.setString(
+              'text_payload', parsed.printText(request.getBool('print_unknown_fields')));
+        } else {
+          response.setBytes('protobuf_payload', parsed.encode());
+        }
+      } catch (error) {
+        response.setString('serialize_error', '$error');
       }
-    } catch (error) {
-      response.setString('serialize_error', '$error');
+    } finally {
+      // The serialize step copied what it needed into the response; the
+      // parsed root owns a native arena per request and must not leak
+      // one tree per conformance case.
+      parsed.close();
     }
     return response.encode();
   } finally {

@@ -9,9 +9,30 @@ defmodule PbwireTest do
 
   alias Pbwire.Test.Addressbook.{Person, PhoneNumber, PhoneType}
   alias Pbwire.Test.{Doc, DocKind, Scalars}
+  alias Pbwire.Test.Defaults.BoolMap
+  alias Pbwire.Test.Defaults.Holder
   alias Pbwire.Test.Nested.Doc, as: NestedDoc
+  alias Pbwire.Test.Twins.{A, B, Outer}
 
-  @mods [Person, PhoneNumber, PhoneType, Scalars, Doc, DocKind, NestedDoc]
+  @mods [
+    Person,
+    PhoneNumber,
+    PhoneType,
+    Scalars,
+    Doc,
+    DocKind,
+    NestedDoc,
+    Holder,
+    BoolMap,
+    Pbwire.Test.Defaults.Proto2Map,
+    Pbwire.Test.Defaults.Kind,
+    Pbwire.Test.Defaults.AliasHolder,
+    Pbwire.Test.Defaults.AliasKind,
+    Pbwire.Test.Ext.Foo,
+    A,
+    B,
+    Outer
+  ]
 
   setup do
     :ok = Pbwire.load_schema(@mods)
@@ -74,6 +95,164 @@ defmodule PbwireTest do
   test "proto2 required fields are enforced" do
     assert_raise ErlangError, fn ->
       Pbwire.encode(%Person{name: "no-id"})
+    end
+
+    assert_raise ErlangError, fn ->
+      Pbwire.encode(%Person{name: "x", id: :undefined})
+    end
+  end
+
+  test "absent required fields decode to nil like the oracle, present zeros stay zero" do
+    assert Pbwire.decode(<<>>, Person) == Protobuf.decode(<<>>, Person)
+    assert Pbwire.decode(<<16, 1>>, Person).name == nil
+    assert Pbwire.decode(<<10, 0, 16, 0>>, Person) == %Person{name: "", id: 0}
+  end
+
+  test "proto2 custom defaults apply to absent enum and scalar fields" do
+    msg = %Holder{name: "x"}
+    bin = Pbwire.encode(msg)
+    assert bin == Protobuf.encode(msg)
+    assert Pbwire.decode(bin, Holder) == msg
+    assert Pbwire.decode(<<>>, Holder) == Protobuf.decode(<<>>, Holder)
+    assert Pbwire.decode(<<>>, Holder).kind == :WORK
+  end
+
+  test "nil map values encode as absent values, byte-identical to the oracle" do
+    assert Pbwire.encode(%Doc{attrs: %{"k" => nil}}) ==
+             Protobuf.encode(%Doc{attrs: %{"k" => nil}})
+
+    assert Pbwire.encode(%Doc{counts: %{1 => nil}}) ==
+             Protobuf.encode(%Doc{counts: %{1 => nil}})
+
+    scalar_nil = Protobuf.encode(%Doc{attrs: %{"k" => nil}})
+    assert Pbwire.decode(scalar_nil, Doc) == Protobuf.decode(scalar_nil, Doc)
+
+    nested_nil = %NestedDoc{nested: %{"a" => nil}}
+    assert Pbwire.encode(nested_nil) == Protobuf.encode(nested_nil)
+
+    assert Pbwire.decode(Protobuf.encode(nested_nil), NestedDoc) ==
+             %NestedDoc{nested: %{"a" => %{}}}
+
+    # A nil message map value is a key-only entry; the oracle reads it
+    # back as nil, and so does Pbwire.
+    msg_nil = %Doc{counts: %{1 => nil}}
+    assert Pbwire.decode(Protobuf.encode(msg_nil), Doc).counts == %{1 => nil}
+  end
+
+  test "default-valued and nil map keys/values omit like the oracle" do
+    for msg <- [
+          %Doc{attrs: %{"k" => 0}, counts: %{0 => %Doc{title: "t"}}},
+          %Doc{attrs: %{nil => 1}},
+          %NestedDoc{nested: %{"a" => %{"x" => 0}}},
+          %BoolMap{by_bool: %{false => 4, true => 3}, by_kind: %{"k" => :UNSPEC}},
+          %BoolMap{by_bool: %{nil => 3}, by_kind: %{"k" => nil}},
+          %Pbwire.Test.Defaults.Proto2Map{m: %{"k" => 0}},
+          %Pbwire.Test.Defaults.Proto2Map{m: %{"k" => nil}},
+          %Pbwire.Test.Defaults.Proto2Map{m: %{[] => 1}}
+        ] do
+      bin = Pbwire.encode(msg)
+      assert bin == Protobuf.encode(msg), "encode #{inspect(msg)}"
+      assert Pbwire.decode(bin, msg.__struct__) == Protobuf.decode(bin, msg.__struct__)
+    end
+  end
+
+  test "nil oneof member encodes as unset, nil repeated message elements are skipped" do
+    for choice <- [{:pick_a, nil}, {:pick_b, nil}, {:pick_m, nil}] do
+      msg = %Doc{choice: choice}
+      assert Pbwire.encode(msg) == Protobuf.encode(msg), "choice #{inspect(choice)}"
+      assert Pbwire.encode(msg) == <<>>
+    end
+
+    msg = %Person{name: "a", id: 1, phones: [nil, %PhoneNumber{number: "x"}]}
+    assert Pbwire.encode(msg) == Protobuf.encode(msg)
+    assert Pbwire.encode(%Person{name: "a", id: 1, phones: nil}) == <<10, 1, 97, 16, 1>>
+  end
+
+  test "wrong-typed nested struct values raise ArgumentError" do
+    assert_raise ArgumentError, ~r/expected a Pbwire.Test.Twins.A struct/, fn ->
+      Pbwire.encode(%Outer{child: %B{name: "x"}})
+    end
+
+    assert_raise ArgumentError, ~r/expected a Pbwire.Test.Addressbook.Person struct/, fn ->
+      Pbwire.encode(%Doc{sub: %Scalars{f_int32: 1}})
+    end
+
+    assert_raise ArgumentError, ~r/expected a Pbwire.Test.Addressbook.Person struct/, fn ->
+      Pbwire.encode(%Doc{sub: 5})
+    end
+  end
+
+  test "malformed __message_props__ modules are ArgumentErrors, not crashes" do
+    for mod <- [Pbwire.Test.EvilProps.ReturnsInt, Pbwire.Test.EvilProps.ReturnsEmptyMap] do
+      assert {:error, _} = Pbwire.Schema.build([mod])
+
+      assert_raise ArgumentError, ~r/not an elixir-protobuf/, fn ->
+        Pbwire.load_schema([mod])
+      end
+    end
+  end
+
+  test "an empty schema is an ArgumentError" do
+    assert_raise ArgumentError, ~r/no loadable/, fn -> Pbwire.load_schema([]) end
+  end
+
+  test "unknown load_schema options raise instead of being dropped" do
+    assert_raise ArgumentError, ~r/unknown option/, fn ->
+      Pbwire.load_schema(@mods, max_byte: 1)
+    end
+
+    # The failed load leaves the previous schema in force.
+    assert Pbwire.encode(%Doc{title: "t"}) == Protobuf.encode(%Doc{title: "t"})
+  end
+
+  test "enum aliases encode like the oracle and decode to the canonical name" do
+    alias Pbwire.Test.Defaults.AliasHolder
+
+    for value <- [:A, :B, :UNSPEC] do
+      msg = %AliasHolder{kind: value}
+      assert Pbwire.encode(msg) == Protobuf.encode(msg)
+    end
+
+    assert Pbwire.decode(<<8, 1>>, AliasHolder) == Protobuf.decode(<<8, 1>>, AliasHolder)
+    assert Pbwire.decode(<<8, 1>>, AliasHolder).kind == :A
+  end
+
+  test "extensions and unknown fields on encode raise instead of being dropped" do
+    foo =
+      Pbwire.Test.Ext.Foo.put_extension(
+        %Pbwire.Test.Ext.Foo{name: "x"},
+        Pbwire.Test.Ext.FooExt,
+        :my_custom,
+        "Custom"
+      )
+
+    assert_raise ArgumentError, ~r/extensions are not supported/, fn ->
+      Pbwire.encode(foo)
+    end
+
+    person = %Person{name: "a", id: 1}
+    person = %{person | __unknown_fields__: [{99, 0, 1}]}
+
+    assert_raise ArgumentError, ~r/unknown fields/, fn ->
+      Pbwire.encode(person)
+    end
+
+    assert_raise ArgumentError, ~r/unknown fields/, fn ->
+      Pbwire.encode(%Doc{sub: person})
+    end
+
+    # A Pbwire-decoded struct carries neither and encodes normally.
+    decoded = Pbwire.decode(Protobuf.encode(%Person{name: "a", id: 1}), Person)
+    assert Pbwire.encode(decoded) == Protobuf.encode(decoded)
+  end
+
+  test "enum modules are not message targets" do
+    assert_raise ArgumentError, ~r/not a message/, fn ->
+      Pbwire.decode(<<>>, PhoneType)
+    end
+
+    assert_raise ArgumentError, ~r/is an enum/, fn ->
+      Pbwire.encode(%PhoneType{})
     end
   end
 
@@ -248,11 +427,14 @@ defmodule PbwireTest do
     assert {:field, :comment, 13, _, :string, :optional, []} = by_name[:comment]
     assert {:field, :nums, 10, _, :int32, :repeated, [:packed]} = by_name[:nums]
     assert {:field, :kind, 7, _, {:enum, DocKind}, :defaulty, []} = by_name[:kind]
-    assert {:field, :attrs, 11, _, {:map, :string, :int32}, :repeated, []} = by_name[:attrs]
+
+    assert {:field, :attrs, 11, _, {:msg, Pbwire.Test.Doc.AttrsEntry}, :repeated, []} =
+             by_name[:attrs]
+
     {:ok, {nested_defs, _}} = Pbwire.Schema.build([NestedDoc])
     {{:msg, NestedDoc}, [nested_field]} = List.keyfind(nested_defs, {:msg, NestedDoc}, 0)
 
-    assert {:field, :nested, 1, _, {:map, :string, {:map, :string, :int32}}, :repeated, []} =
+    assert {:field, :nested, 1, _, {:msg, Pbwire.Test.Nested.OuterEntry}, :repeated, []} =
              nested_field
 
     assert {:gpb_oneof, :choice, _, members} = by_name[:choice]

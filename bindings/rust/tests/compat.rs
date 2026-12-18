@@ -19,6 +19,12 @@ mod matrix3;
 // nest it as oneof1::oneof1::Kind.
 #[path = "gen/oneof1_pbwire.rs"]
 mod spectest;
+// The map and cross-file fixtures: included so their generated models (and
+// flat mirrors) are compiled and oracle-checked like matrix3/oneof1.
+#[path = "gen/maptest_pbwire.rs"]
+mod maptest;
+#[path = "gen/xfile_pbwire.rs"]
+mod xfile;
 
 mod oracle3 {
     #![allow(dead_code)]
@@ -294,4 +300,39 @@ fn t7_registry_and_preload() {
     matrix3::meta::preload();
     let back = Scalars3::decode(ORACLE).expect("T7 decode after preload");
     assert_eq!(back.i32, i32::MIN);
+}
+
+#[test]
+fn t8_map_and_cross_file_match_the_oracles() {
+    const MAP_ORACLE: &[u8] = include_bytes!("../../../codegen/testdata/maptest.bin");
+    const XFILE_ORACLE: &[u8] = include_bytes!("../../../codegen/testdata/xfile.bin");
+
+    let built = maptest::MapTest {
+        by_int: vec![
+            maptest::map_test::ByIntEntry { key: 1, value: "one".into() },
+            maptest::map_test::ByIntEntry { key: -5, value: "neg".into() },
+        ],
+        by_str: vec![
+            maptest::map_test::ByStrEntry { key: "a".into(), value: 10 },
+            maptest::map_test::ByStrEntry { key: "b".into(), value: -3 },
+        ],
+        by_msg: vec![maptest::map_test::ByMsgEntry {
+            key: "k".into(),
+            value: Some(maptest::MapValue { name: "n".into(), value: 42 }),
+        }],
+    };
+    assert_eq!(built.encode_to_vec().as_slice(), MAP_ORACLE, "map oracle encode");
+    assert_eq!(maptest::MapTest::decode(MAP_ORACLE).expect("map decode"), built);
+
+    let dep = |name: &str, value: i32| xfile::_pbwire_imp_xdep::DepMsg {
+        name: name.into(),
+        value,
+    };
+    let uses = xfile::UsesDep {
+        single: Some(dep("one", 7)),
+        many: vec![dep("a", 0), dep("b", -1)],
+        note: "hi".into(),
+    };
+    assert_eq!(uses.encode_to_vec().as_slice(), XFILE_ORACLE, "xfile oracle encode");
+    assert_eq!(xfile::UsesDep::decode(XFILE_ORACLE).expect("xfile decode"), uses);
 }

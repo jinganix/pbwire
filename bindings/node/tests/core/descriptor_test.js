@@ -13,7 +13,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const path = require('node:path');
 
-const { Schema } = require('../../lib/core/schema.js');
+const { Schema, CoreError } = require('../../lib/core/schema.js');
 const {
     EXPLICIT,
     IMPLICIT,
@@ -125,4 +125,87 @@ test('oneoftest.desc: oneof members share one case slot', () => {
         assert.equal(f.presence, EXPLICIT, name + ' has explicit presence');
     }
     assert.equal(fieldByName(def, 'id').oneof, -1);
+});
+
+test('malformed field numbers and duplicates are refused at load', () => {
+    // The C core's ds_add_field rules: 1..536870911, no duplicate number and
+    // no duplicate regular field name. A negative number would wrap the tag
+    // bytes (field -1 encodes as field 31) and an oversized one builds a tag
+    // the reference rejects, so both must fail the load, not encode.
+    const vint = (v) => {
+        const out = [];
+        while (v > 0x7f) {
+            out.push((v & 0x7f) | 0x80);
+            v = Math.floor(v / 128);
+        }
+        out.push(v);
+        return out;
+    };
+    const ld = (num, payload) => {
+        const p = Buffer.from(payload);
+        return [...vint(num * 8 + 2), ...vint(p.length), ...p];
+    };
+    const setWith = (fields) => {
+        const msg = ld(1, Buffer.from('M'));
+        for (const [number, name] of fields) {
+            const f = [...ld(1, Buffer.from(name)), ...vint(3 * 8), ...vint(number),
+                ...vint(4 * 8), ...vint(1), ...vint(5 * 8), ...vint(5)];
+            msg.push(...ld(2, f));
+        }
+        const file = [...ld(1, Buffer.from('m.proto')), ...ld(2, Buffer.from('m')),
+            ...ld(4, msg), ...ld(12, Buffer.from('proto3'))];
+        return Buffer.from([...ld(1, file)]);
+    };
+    // 2^32 - 1 read as int32 is -1, a number protoc would never emit; the
+    // range check must see it as negative.
+    const negOne = 4294967295;
+    for (const fields of [
+        [[536870912, 'f']],
+        [[negOne, 'f']],
+        [[1, 'a'], [1, 'b']],
+        [[1, 'a'], [2, 'a']],
+    ]) {
+        assert.throws(() => Schema.fromBytes(setWith(fields)), CoreError,
+            JSON.stringify(fields));
+    }
+    assert.equal(Schema.fromBytes(setWith([[1, 'a'], [2, 'b']])).message('m.M').def.fullName,
+        'm.M');
+});
+
+test('message-scoped extensions keep their declaring scope', () => {
+    // Two holders each declare an extension of one extendee with the same
+    // short name and distinct numbers (the conformance MessageSet shape).
+    // They are distinct fields, told apart by the declaring message in the
+    // global name; a valid protoc output must load.
+    const vint = (v) => {
+        const out = [];
+        while (v > 0x7f) {
+            out.push((v & 0x7f) | 0x80);
+            v = Math.floor(v / 128);
+        }
+        out.push(v);
+        return out;
+    };
+    const ld = (num, payload) => {
+        const p = Buffer.from(payload);
+        return [...vint(num * 8 + 2), ...vint(p.length), ...p];
+    };
+    const extension = (number) => [
+        ...ld(1, Buffer.from('f')), ...ld(2, Buffer.from('.m.M')),
+        ...vint(3 * 8), ...vint(number),
+        ...vint(4 * 8), ...vint(1), ...vint(5 * 8), ...vint(5),
+    ];
+    const holder = (name, number) => [
+        ...ld(1, Buffer.from(name)), ...ld(6, Buffer.from(extension(number))),
+    ];
+    const extendee = ld(1, Buffer.from('M'));
+    const file = Buffer.from([
+        ...ld(1, Buffer.from('x.proto')), ...ld(2, Buffer.from('m')),
+        ...ld(4, Buffer.from(extendee)), ...ld(4, Buffer.from(holder('A', 1))),
+        ...ld(4, Buffer.from(holder('B', 2))), ...ld(12, Buffer.from('proto2')),
+    ]);
+    const def = Schema.fromBytes(Buffer.from(ld(1, file))).message('m.M').def;
+    const exts = def.fields.filter((f) => f.fullName !== null);
+    assert.deepEqual(exts.map((f) => f.fullName), ['m.A.f', 'm.B.f']);
+    assert.deepEqual(exts.map((f) => f.number), [1, 2]);
 });

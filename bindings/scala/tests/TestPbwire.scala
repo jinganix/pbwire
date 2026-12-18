@@ -98,14 +98,14 @@ object TestPbwire {
                     problems.add("worker " + w + ": phase (a) independent-encode != want bytes")
                 }
               } catch {
-                case e: RuntimeException =>
+                case e: Throwable =>
                   problems.add("worker " + w + ": phase (a) threw " + e.getClass.getSimpleName)
               }
               try {
                 if (!java.util.Arrays.equals(shared.encode(), want))
                   problems.add("worker " + w + ": phase (b) shared-read-only-encode != want bytes")
               } catch {
-                case e: RuntimeException =>
+                case e: Throwable =>
                   problems.add("worker " + w + ": phase (b) threw " + e.getClass.getSimpleName)
               }
               try {
@@ -120,7 +120,7 @@ object TestPbwire {
                     problems.add("worker " + w + ": phase (c) fresh-decode field mismatch")
                 }
               } catch {
-                case e: RuntimeException =>
+                case e: Throwable =>
                   problems.add("worker " + w + ": phase (c) threw " + e.getClass.getSimpleName)
               }
               j += 1
@@ -132,9 +132,11 @@ object TestPbwire {
       })
       worker += 1
     }
-    done.await()
-    pool.shutdown()
-    shared.close()
+    try done.await()
+    finally {
+      pool.shutdownNow()
+      shared.close()
+    }
     check(problems.isEmpty, "4 threads share one type: " + problems.toArray.take(8).mkString("; "))
     val parallelSecs = (System.nanoTime() - start) / 1e9
     val total = 4 * 2000 * 3
@@ -252,6 +254,69 @@ object TestPbwire {
         (try { edgeTy.newMessage().newMessage("text"); false }
          catch { case e: PbwireException => e.getMessage.contains("not a message field") }),
         "newMessage on a scalar rejected"
+      )
+
+      // using: a close failure must not mask the block's exception.
+      class BadClose extends AutoCloseable {
+        def close(): Unit = throw new RuntimeException("close-boom")
+      }
+      check(
+        (try { using(new BadClose)(_ => throw new RuntimeException("block-boom")); false }
+         catch {
+           case e: RuntimeException =>
+             e.getMessage == "block-boom" &&
+               e.getSuppressed.exists(_.getMessage == "close-boom")
+         }),
+        "using suppresses close failure under block failure"
+      )
+      check(
+        (try { using[AutoCloseable, Unit](null)(_ => ()); false }
+         catch { case _: NullPointerException => true }),
+        "using rejects a null resource"
+      )
+
+      // build: a throwing block closes the half-built root.
+      var captured: Message = null
+      check(
+        (try { edgeTy.build { m => captured = m; throw new RuntimeException("build-boom") }; false }
+         catch { case e: RuntimeException => e.getMessage == "build-boom" }),
+        "build propagates the block exception"
+      )
+      check(
+        (try { captured.encode(); false } catch { case _: IllegalStateException => true }),
+        "build closes the half-built message on failure"
+      )
+
+      // message: a throwing block on a singular field leaves no partial child.
+      using(edgeTy.newMessage()) { parent =>
+        check(
+          (try {
+            parent.message("inner") { c => c.set("tag", "partial"); throw new RuntimeException("msg-boom") }
+            false
+          } catch { case e: RuntimeException => e.getMessage == "msg-boom" }),
+          "message propagates the block exception"
+        )
+        check(!parent.has("inner"), "singular partial child rolled back")
+      }
+
+      // Testee framing: a length prefix with the sign bit set ends the
+      // stream instead of throwing out of readNBytes; an empty frame is Some.
+      val readRequest = Testee.getClass.getDeclaredMethod("readRequest", classOf[java.io.InputStream])
+      readRequest.setAccessible(true)
+      check(
+        readRequest.invoke(Testee, new java.io.ByteArrayInputStream(Array(-1.toByte, -1.toByte, -1.toByte, -1.toByte))) == None,
+        "negative frame length ends the stream"
+      )
+      val empty = readRequest.invoke(Testee, new java.io.ByteArrayInputStream(Array(0.toByte, 0.toByte, 0.toByte, 0.toByte)))
+      check(empty != null && empty.asInstanceOf[Option[Array[Byte]]].exists(_.isEmpty), "empty frame decodes")
+      check(
+        readRequest.invoke(Testee, new java.io.ByteArrayInputStream(Array(1.toByte, 0.toByte, 0.toByte, 4.toByte))) == None,
+        "oversized frame length (>64 MiB) ends the stream"
+      )
+      val framed = readRequest.invoke(Testee, new java.io.ByteArrayInputStream(Array(2.toByte, 0.toByte, 0.toByte, 0.toByte, 0x61.toByte, 0x62.toByte)))
+      check(
+        framed.asInstanceOf[Option[Array[Byte]]].exists(_.sameElements(Array(0x61.toByte, 0x62.toByte))),
+        "well-formed frame reads its body"
       )
     }
     println("OK   " + checks + " checks passed")

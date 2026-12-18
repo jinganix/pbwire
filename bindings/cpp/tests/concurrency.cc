@@ -12,6 +12,7 @@
  *
  *     make test-cpp
  */
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -201,8 +202,10 @@ phase_decode(Worker &w)
     if (got.i32 != INT32_MIN || got.str == nullptr ||
         std::strcmp(got.str, "hello") != 0 ||
         got.color != STRUCTTEST_COLOR3_COLOR3_GREEN || got.inner == nullptr ||
+        got.inner->name == nullptr ||
         std::strcmp(got.inner->name, "kid") != 0 || got.inner->value != 42 ||
-        got.n_nums != 3 || got.nums[0] != 1 || got.nums[1] != -5 ||
+        got.n_nums != 3 || got.nums == nullptr || got.nums[0] != 1 ||
+        got.nums[1] != -5 ||
         got.nums[2] != 300 || got.n_tags != 2 || got.n_inners != 2 ||
         got.has_opt_i32 != 1 || got.opt_i32 != -7 || got.opt_str == nullptr ||
         std::strcmp(got.opt_str, "opt") != 0 || got.n_flags != 3) {
@@ -318,7 +321,9 @@ main()
     /* Serial encode loop vs parallel: informational only, never asserted. */
     {
         auto t0 = std::chrono::steady_clock::now();
-        bool ok = true;
+        /* Written by every scale thread on mismatch: plain bool would
+         * be a data race (UB), so it must be atomic. */
+        std::atomic<bool> ok{true};
         for (int i = 0; i < kScaleIters; i++) {
             if (!scale_encode_once()) {
                 ok = false;
@@ -353,7 +358,7 @@ main()
                     "8 threads: %8.1f MB/s aggregate (%6.1f ns/op)\n",
                     g_want.size() / ns_single * 1e3, ns_single,
                     g_want.size() / ns_multi * 1e3, ns_multi);
-        if (!ok) {
+        if (!ok.load()) {
             std::fprintf(stderr, "concurrency: scale encode mismatch\n");
             pbw_schema_free(g_schema);
             return 1;

@@ -37,8 +37,12 @@ import {
     zig64,
 } from './wire';
 
-/* One workspace buffer: an encode pays no allocation but the result copy. */
+/* One workspace buffer: an encode pays no allocation but the result copy.
+ * A getter on the source object runs user JS mid-walk; a reentrant encode
+ * would reset `pos` under the outer walk and silently corrupt its bytes, so
+ * the workspace is single-entry and a reentrant call fails loudly instead. */
 const WORKSPACE = new W();
+let workspaceBusy = false;
 
 /* No @types/node in this package: TextEncoder is a platform global. */
 declare const TextEncoder: new () => {
@@ -59,10 +63,18 @@ export function encodeObjectDirect(def: MsgDef, obj: object): Uint8Array {
     if (obj === null || typeof obj !== 'object') {
         throw new CoreError(def.fullName + ': needs an object');
     }
+    if (workspaceBusy) {
+        throw new CoreError('reentrant encode');
+    }
     const w = WORKSPACE;
-    w.pos = 0;
-    encodeDirect(def, obj as Record<string, unknown>, w, 0);
-    return w.b.slice(0, w.pos);
+    workspaceBusy = true;
+    try {
+        w.pos = 0;
+        encodeDirect(def, obj as Record<string, unknown>, w, 0);
+        return w.b.slice(0, w.pos);
+    } finally {
+        workspaceBusy = false;
+    }
 }
 
 /**
@@ -78,6 +90,11 @@ function encodeDirect(
     w: W,
     depth: number,
 ): void {
+    // Same refusal as the tree path's fromObject: a non-object nested value
+    // (42, null) must fail here too, not encode as an empty message.
+    if (src === null || typeof src !== 'object') {
+        throw new CoreError(def.fullName + ': needs an object');
+    }
     if (depth > MAX_DEPTH) {
         throw new CoreError('nesting exceeds ' + MAX_DEPTH, 4);
     }
@@ -191,7 +208,7 @@ function writeDirectRep(w: W, def: MsgDef, f: Field, v: unknown[], depth: number
     try {
         arr = new Array(v.length);
         for (let i = 0; i < v.length; i++) {
-            arr[i] = fromJs(f, v[i]);
+            arr[i] = fromJs(f, v[i], depth + 1);
         }
     } catch (e) {
         throw wrapFieldError(def, f, e);
@@ -219,7 +236,7 @@ function writeDirectMessage(w: W, def: MsgDef, f: Field, v: unknown, depth: numb
         // Groups are rare: build the tree and use the shared path.
         let m: Msg;
         try {
-            m = fromObject(f.msgType as MsgDef, v as object);
+            m = fromObject(f.msgType as MsgDef, v as object, depth + 1);
         } catch (e) {
             throw wrapFieldError(def, f, e);
         }
@@ -299,10 +316,18 @@ export function writerForKind(kind: number): VarintWriter {
 }
 
 export function encode(m: Msg): Uint8Array {
+    if (workspaceBusy) {
+        throw new CoreError('reentrant encode');
+    }
     const w = WORKSPACE;
-    w.pos = 0;
-    encodeInto(m, w, 0);
-    return w.b.slice(0, w.pos);
+    workspaceBusy = true;
+    try {
+        w.pos = 0;
+        encodeInto(m, w, 0);
+        return w.b.slice(0, w.pos);
+    } finally {
+        workspaceBusy = false;
+    }
 }
 
 function isZero(v: unknown): boolean {

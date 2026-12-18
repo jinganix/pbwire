@@ -130,6 +130,9 @@ public class Testee {
         }
         int size = (header[0] & 0xFF) | ((header[1] & 0xFF) << 8)
                 | ((header[2] & 0xFF) << 16) | ((header[3] & 0xFF) << 24);
+        if (size < 0) {
+            return null; // a wrapped length prefix is truncated input, not a count
+        }
         byte[] body = in.readNBytes(size);
         if (body.length < size) {
             return null;

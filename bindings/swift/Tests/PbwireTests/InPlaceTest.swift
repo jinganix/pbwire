@@ -6,6 +6,7 @@
 // (benchmarks/baseline/BenchBoth asserts that equality for the `tree` row).
 //
 // Run it with `swift test --filter InPlaceTest`, or `make swift-test`.
+import Dispatch
 import Foundation
 import Pbwire
 import XCTest
@@ -148,6 +149,123 @@ final class InPlaceTest: XCTestCase {
         let first = try schema.inPlace(Structtest_Scalars3Repr.self)
         let second = try schema.inPlace(Structtest_Scalars3Repr.self)
         XCTAssertTrue(first === second)
+    }
+
+    /// A hand-written mirror whose row points outside its own layout is
+    /// rejected at registration instead of letting the C codec walk out of
+    /// bounds.
+    func testInvalidLayoutRowIsRejected() throws {
+        struct BrokenRepr: ReprMessage {
+            init() {}
+            static let protoName = "structtest.Inner3"
+            static let fields = [
+                Pbwire.FieldPlan(number: 1, kind: .string, offset: 9999, type: 9, wire: 2)
+            ]
+        }
+        let schema = try Schema(contentsOfFile: Self.schemaPath)
+        XCTAssertThrowsError(try schema.inPlace(BrokenRepr.self)) { error in
+            XCTAssertEqual((error as? PbwireError)?.status, 1) // PBW_ERR_INVALID
+        }
+        // A slot that starts inside the layout but runs past its end (an
+        // 8-byte kind over a 4-byte slot) is rejected too: the codec would
+        // write past the image.
+        struct WideRepr: ReprMessage {
+            init() {}
+            static let protoName = "structtest.Inner3"
+            var value: Int32 = 0
+            static var fields: [Pbwire.FieldPlan] {
+                [
+                    Pbwire.FieldPlan(
+                        number: 2, kind: .int64,
+                        offset: MemoryLayout<WideRepr>.offset(of: \.value)!, type: 3, wire: 0)
+                ]
+            }
+        }
+        let schema2 = try Schema(contentsOfFile: Self.schemaPath)
+        XCTAssertThrowsError(try schema2.inPlace(WideRepr.self)) { error in
+            XCTAssertEqual((error as? PbwireError)?.status, 1) // PBW_ERR_INVALID
+        }
+    }
+
+    /// Concurrent encodes on the one cached mirror must not interleave in
+    /// the C type's shared buffer: two payloads (flag set/clear) alternate
+    /// per worker, and every result must be its own payload's bytes.
+    /// Decodes likewise copy the shared image atomically (scalar fields of
+    /// the returned mirror are values and stay readable).
+    func testConcurrentInPlaceUse() throws {
+        let schema = try Schema(contentsOfFile: Self.schemaPath)
+        let inPlace = try schema.inPlace(Structtest_Scalars3Repr.self)
+        let reference = try Data(contentsOf: URL(fileURLWithPath: Self.bin))
+        // The flag-clear image, encoded serially before any worker starts.
+        let clearStorage = ReprStorage()
+        var clearRepr = mirror(clearStorage)
+        clearRepr.flag = false
+        let clearBytes = try inPlace.encodeInPlace(clearRepr)
+        XCTAssertNotEqual(clearBytes, reference)
+        let lock = NSLock()
+        var problems: [String] = []
+        DispatchQueue.concurrentPerform(iterations: 8) { worker in
+            for i in 0..<100 {
+                do {
+                    let storage = ReprStorage()
+                    var repr = mirror(storage)
+                    let flagged = (worker + i) % 2 == 0
+                    repr.flag = flagged
+                    if try inPlace.encodeInPlace(repr) != (flagged ? reference : clearBytes) {
+                        lock.lock()
+                        problems.append("worker \(worker): encode mismatch")
+                        lock.unlock()
+                    }
+                    var back = Structtest_Scalars3Repr()
+                    try inPlace.decodeInPlace(reference, into: &back)
+                    if back.i32 != -2147483648 || back.u64 != UInt64.max {
+                        lock.lock()
+                        problems.append("worker \(worker): decode mismatch")
+                        lock.unlock()
+                    }
+                } catch {
+                    lock.lock()
+                    problems.append("worker \(worker): threw \(error)")
+                    lock.unlock()
+                }
+            }
+        }
+        XCTAssertTrue(problems.isEmpty, problems.prefix(8).joined(separator: "; "))
+    }
+
+    /// Concurrent first registration of one mirror type on one schema must
+    /// return the one cached codec: the registry/table mutation is locked.
+    func testConcurrentInPlaceRegistration() throws {
+        let schema = try Schema(contentsOfFile: Self.schemaPath)
+        let lock = NSLock()
+        var results: [InPlace<Structtest_Scalars3Repr>] = []
+        DispatchQueue.concurrentPerform(iterations: 8) { _ in
+            for _ in 0..<50 {
+                guard let mirror = try? schema.inPlace(Structtest_Scalars3Repr.self) else { continue }
+                lock.lock()
+                results.append(mirror)
+                lock.unlock()
+            }
+        }
+        XCTAssertEqual(results.count, 8 * 50)
+        if let first = results.first {
+            XCTAssertTrue(results.allSatisfy { $0 === first })
+        }
+    }
+
+    /// Storage owns its elements: releasing it destroys (and so releases)
+    /// reference-bearing elements instead of leaking them.
+    func testReprStorageReleasesElements() {
+        final class Token {}
+        weak var weakToken: Token?
+        var storage: ReprStorage? = ReprStorage()
+        do {
+            let token = Token()
+            weakToken = token
+            _ = storage!.array([token])
+        }
+        storage = nil
+        XCTAssertNil(weakToken, "storage must release the references it holds")
     }
 
     /// A message with no bytes decodes into an absent mirror, not a crash.

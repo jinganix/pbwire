@@ -258,17 +258,19 @@ typedef struct sc_entry {
     uint8_t etaglen; /* END_GROUP tag length (groups only) */
     uint8_t etag[8]; /* END_GROUP tag bytes (groups only) */
     uint32_t fnum;
-    int32_t dflt;                   /* enum default (SC_DFLT) */
-    size_t off;                     /* value offset */
-    size_t has;                     /* has-flag offset, 0 = none */
-    size_t cnt;                     /* count offset (SC_RPT), 0 = singular */
-    size_t elem;                    /* element size in memory: struct stride or scalar width */
-    uint8_t oneof;                  /* 1 when the field is in a real oneof (cs selects) */
-    uint8_t utf8;                   /* 1: a decoded string must be valid UTF-8 */
-    size_t cs;                      /* oneof case-word offset */
-    const pbw_struct_field_t *rows; /* sub-layout rows (MSG/GRP), else NULL */
-    size_t nrows;                   /* sub-layout row count */
-    sc_plan *sub;                   /* SC_OP_MSG */
+    int32_t dflt;                    /* enum default (SC_DFLT) */
+    size_t off;                      /* value offset */
+    size_t has;                      /* has-flag offset, 0 = none */
+    size_t cnt;                      /* count offset (SC_RPT), 0 = singular */
+    size_t elem;                     /* element size in memory: struct stride or scalar width */
+    uint8_t oneof;                   /* 1 when the field is in a real oneof (cs selects) */
+    uint8_t utf8;                    /* 1: a decoded string must be valid UTF-8 */
+    uint8_t closed_enum;             /* 1: a decoded enum number must be declared */
+    const pbw_descriptor *enum_desc; /* declared values (closed_enum) */
+    size_t cs;                       /* oneof case-word offset */
+    const pbw_struct_field_t *rows;  /* sub-layout rows (MSG/GRP), else NULL */
+    size_t nrows;                    /* sub-layout row count */
+    sc_plan *sub;                    /* SC_OP_MSG */
 } sc_entry;
 
 struct sc_plan {
@@ -437,6 +439,36 @@ plan_sort(sc_entry *e, size_t n)
     }
 }
 
+/* A proto2 enum default is spelled by value name in FieldDescriptorProto
+ * ("SHADE_NEG"), not by number; the layout's own dflt is used when the
+ * schema carries no default (hand-built schemas). */
+static int32_t
+schema_enum_default(const pbw_field *field, int32_t row_dflt)
+{
+    const char *text = pbw_field_default_value(field);
+    char *end = NULL;
+    long long value;
+
+    if (text == NULL || text[0] == '\0') {
+        return row_dflt;
+    }
+    value = strtoll(text, &end, 10);
+    if (end != text && *end == '\0' && value >= INT32_MIN &&
+        value <= INT32_MAX) {
+        return (int32_t)value;
+    }
+    {
+        const pbw_descriptor *enum_desc = pbw_field_message_type(field);
+        int32_t number = 0;
+
+        if (enum_desc != NULL &&
+            pbw_enum_find_value(enum_desc, text, &number)) {
+            return number;
+        }
+    }
+    return row_dflt;
+}
+
 /* Resolve every row into an entry; recursive for MESSAGE rows. */
 static pbw_status
 plan_build(const pbw_descriptor *desc, const pbw_struct_field_t *fields,
@@ -490,6 +522,7 @@ plan_build(const pbw_descriptor *desc, const pbw_struct_field_t *fields,
         const pbw_struct_field_t *row = &fields[i];
         sc_entry *e = &p->e[i];
         rinfo info;
+        int32_t enum_dflt = row->dflt;
 
         if (!row_info(row, desc, &info)) {
             status = PBW_ERR_INVALID;
@@ -504,7 +537,8 @@ plan_build(const pbw_descriptor *desc, const pbw_struct_field_t *fields,
          * -- so the string check stays in one place: the reference parsers
          * reject a malformed `string` instead of keeping bytes that render as
          * U+FFFD). */
-        if (row->type != 0 || (e->op & SC_OP_MASK) == SC_OP_STR) {
+        if (row->type != 0 || (e->op & SC_OP_MASK) == SC_OP_STR ||
+            info.type == PBW_TYPE_ENUM || row->oneof != 0) {
             const pbw_field *sf = pbw_descriptor_find_field(desc, row->fnum);
 
             if (row->type != 0 &&
@@ -517,16 +551,47 @@ plan_build(const pbw_descriptor *desc, const pbw_struct_field_t *fields,
                 status = PBW_ERR_INVALID;
                 goto fail;
             }
+            /* The oneof claim is checked for legacy rows too (type == 0):
+             * e->oneof/e->cs are trusted below, so a row claiming a case
+             * word for a field the schema keeps outside any oneof must not
+             * reach encode/decode (it would drop the field on encode and
+             * write the case word at cs on decode). The reverse direction
+             * cannot be checked through the public API: a proto3-optional
+             * field also carries a (synthetic) oneof index while its row
+             * correctly leaves oneof == 0. */
+            if (row->oneof != 0 &&
+                (sf == NULL || pbw_field_oneof_index(sf) == 0)) {
+                status = PBW_ERR_INVALID;
+                goto fail;
+            }
             if ((e->op & SC_OP_MASK) == SC_OP_STR) {
                 e->utf8 = (uint8_t)(sf != NULL &&
                                     pbw_field_requires_utf8_validation(sf));
             }
+            if (info.type == PBW_TYPE_ENUM && sf != NULL) {
+                /* Closedness rides the enum type's dialect flag (proto2
+                 * enums carry proto3 == 0; descriptor sets encode editions
+                 * type-level closedness the same way). A per-field editions
+                 * override has no public accessor, so it cannot be seen
+                 * here: the core's decoder remains the authority there.
+                 * A closed enum's undeclared number is an unknown field
+                 * to the reference parsers, never a stored value. */
+                const pbw_descriptor *sub = pbw_field_message_type(sf);
+
+                if (sub != NULL && !pbw_descriptor_is_proto3(sub)) {
+                    e->closed_enum = 1;
+                    e->enum_desc = sub;
+                }
+                if (!row->repeated) {
+                    enum_dflt = schema_enum_default(sf, enum_dflt);
+                }
+            }
         }
-        if (row->kind == PBW_SF_ENUM && !row->repeated && row->dflt != 0) {
+        if (row->kind == PBW_SF_ENUM && !row->repeated && enum_dflt != 0) {
             /* The struct arrives zeroed, so only non-zero defaults need a
              * store; absent proto3 enums already read 0. */
             e->op |= SC_DFLT;
-            e->dflt = row->dflt;
+            e->dflt = enum_dflt;
         }
         /* A required scalar needs its presence bit: without it a decode
          * cannot tell an absent value from a zero one, so the row cannot
@@ -824,6 +889,11 @@ enc_varint(sbuf *b, const sc_entry *e, uint64_t value)
 static void
 enc_bytes(sbuf *b, const sc_entry *e, const char *data, size_t len)
 {
+    if (len > SIZE_MAX - 16) {
+        /* 16 + len would wrap past sb_reserve's own overflow check. */
+        b->status = PBW_ERR_LIMIT;
+        return;
+    }
     if (!sb_reserve(b, 16 + len)) {
         return;
     }
@@ -1039,6 +1109,10 @@ enc_msg(const sc_plan *p, sbuf *b, const char *base, unsigned depth)
                     continue;
                 }
                 len = bytes->len;
+                if (len > SIZE_MAX - p->tail[i + 1] - 18) {
+                    b->status = PBW_ERR_LIMIT;
+                    continue;
+                }
                 b->len = (size_t)(out - b->data);
                 if (!sb_reserve(b, len + p->tail[i + 1])) {
                     out = b->data + b->len;
@@ -1691,7 +1765,10 @@ clear_oneof_prev(const sc_entry *e, char *base, pbw_struct_arena *a)
         void *item = *(void **)v;
 
         if (item != NULL) {
-            if (a == NULL && e->rows != NULL) {
+            if (a == NULL) {
+                /* pbw_struct_free is NULL-safe: a hand-written empty
+                 * sub-message may leave rows == NULL, and the item must
+                 * still be released here or it leaks. */
                 pbw_struct_free(e->rows, e->nrows, item);
                 free(item);
             }
@@ -1706,6 +1783,16 @@ clear_oneof_prev(const sc_entry *e, char *base, pbw_struct_arena *a)
     if (e->has != 0) {
         *(int *)(base + e->has) = 0;
     }
+}
+
+/* A closed enum field only ever holds values its enum declares; an
+ * undeclared number is skipped like an unknown field (the seeded default
+ * and has-flag stay untouched). Open enums keep every number. */
+static int
+enum_known(const sc_entry *e, uint64_t value)
+{
+    return !e->closed_enum ||
+           pbw_enum_find_name(e->enum_desc, (int32_t)(uint32_t)value, NULL);
 }
 
 static pbw_status
@@ -1767,6 +1854,21 @@ dec_msg(const sc_plan *p, rdr *r, char *base, pbw_struct_arena *a,
             continue;
         }
 
+        /* A closed-enum oneof member carrying an undeclared number is an
+         * unknown field: it must not select the member or clear the
+         * previous one. Peek at the value before the case handling below;
+         * a peek that cannot read a varint falls through to the normal
+         * path, which reports the truncation. */
+        if (e->oneof != 0 && e->closed_enum && wt == e->wire) {
+            rdr peek = *r;
+            uint64_t peeked;
+
+            if (rd_varint(&peek, &peeked) && !enum_known(e, peeked) &&
+                rd_skip(r, fnum, wt, depth)) {
+                continue;
+            }
+        }
+
         /* Oneof: a new member clears the previous one (last wins, like the
          * reference decoders); the case is set before the store so a later
          * failure cannot leave a half-moved union. A failed decode discards
@@ -1805,6 +1907,9 @@ dec_msg(const sc_plan *p, rdr *r, char *base, pbw_struct_arena *a,
                         if (!rd_varint(&inner, &value)) {
                             return PBW_ERR_INVALID;
                         }
+                        if (!enum_known(e, value)) {
+                            continue;
+                        }
                         slot = (char *)sc_slot(e, base, a);
                         if (slot == NULL) {
                             return PBW_ERR_NOMEM;
@@ -1816,6 +1921,9 @@ dec_msg(const sc_plan *p, rdr *r, char *base, pbw_struct_arena *a,
 
                     if (!rd_varint(r, &value)) {
                         return PBW_ERR_INVALID;
+                    }
+                    if (!enum_known(e, value)) {
+                        continue;
                     }
                     slot = (char *)sc_slot(e, base, a);
                     if (slot == NULL) {
@@ -1835,6 +1943,9 @@ dec_msg(const sc_plan *p, rdr *r, char *base, pbw_struct_arena *a,
             }
             if (!rd_varint(r, &value)) {
                 return PBW_ERR_INVALID;
+            }
+            if (!enum_known(e, value)) {
+                continue;
             }
             store_varint(op, v, value);
             if (e->has != 0) {
@@ -2422,12 +2533,14 @@ pbw_struct_schema_load(const char *path, pbw_schema **out)
         return PBW_ERR_INVALID;
     }
     size = ftell(f);
-    if (size <= 0) {
+    if (size < 0) {
         fclose(f);
         return PBW_ERR_INVALID;
     }
     rewind(f);
-    desc = malloc((size_t)size);
+    /* A zero-byte file is a valid empty FileDescriptorSet (the core accepts
+     * len == 0), so it must load as an empty schema, not fail. */
+    desc = malloc(size != 0 ? (size_t)size : 1);
     if (desc == NULL) {
         fclose(f);
         return PBW_ERR_NOMEM;

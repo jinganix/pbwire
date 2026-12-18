@@ -13,6 +13,9 @@ pbwire_load <- function(path) {
   if (is.raw(path)) {
     return(pbwire_load_raw(path))
   }
+  if (length(path) != 1L) {
+    stop("pbwire: load: path must be a single path")
+  }
   size <- file.info(path)$size
   if (is.na(size)) {
     stop(paste0("pbwire: cannot open ", path))
@@ -146,18 +149,25 @@ pbwire_encode_delimited_to <- function(schema, type, msg, cap) {
 ## returning FALSE. shortcut: chunks a full encode instead of streaming from
 ## the core; fine until messages outgrow memory.
 pbwire_encode_sink <- function(schema, type, msg, fn, chunk = 8192L) {
+  ## Validate before the empty case: a bad chunk must not fire the sink once
+  ## (or pass silently when there is nothing to send).
+  chunk <- as.integer(chunk)
+  if (length(chunk) != 1L || is.na(chunk) || chunk <= 0L) {
+    stop("pbwire: encode_sink: chunk must be positive")
+  }
   wire <- pbwire_encode(schema, type, msg)
   n <- length(wire)
   if (n == 0L) {
-    return(invisible(isTRUE(fn(raw(0)))))
-  }
-  chunk <- as.integer(chunk)
-  if (is.na(chunk) || chunk <= 0L) {
-    stop("pbwire: encode_sink: chunk must be positive")
+    ## Same abort rule as the non-empty path: NA/FALSE means stop.
+    if (!isTRUE(fn(raw(0)))) {
+      stop("pbwire: encode_sink: sink aborted")
+    }
+    return(invisible(TRUE))
   }
   i <- 1L
   while (i <= n) {
-    j <- min(n, i + chunk - 1L)
+    ## i + chunk - 1L overflows to NA for chunk near INT_MAX; compare first.
+    j <- if (chunk > n - i) n else i + chunk - 1L
     if (!isTRUE(fn(wire[i:j]))) {
       stop("pbwire: encode_sink: sink aborted")
     }

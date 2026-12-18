@@ -96,7 +96,8 @@ while true do
         response = { runtime_error = "cannot decode request" }
     else
         local wanted = request.requested_output_format or 0
-        local name = request.message_type
+        -- A request without a type must not crash the loop on concat.
+        local name = request.message_type or ""
         if wanted ~= PROTOBUF and wanted ~= JSON and wanted ~= TEXT then
             response = { skipped = "output format " .. tostring(wanted) ..
                                     " is not supported" }

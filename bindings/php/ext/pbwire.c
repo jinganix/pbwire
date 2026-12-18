@@ -26,6 +26,12 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+
+/* XtOffsetOf was removed in PHP 8.6; offsetof is the same value on every
+ * supported version. */
+#ifndef XtOffsetOf
+#define XtOffsetOf(type, member) offsetof(type, member)
+#endif
 #include <stdint.h>
 #include <stdio.h>
 
@@ -120,14 +126,22 @@ static void throw_error_status(const char *what, pbw_status status) {
     zend_throw_exception(pbwire_error_ce, buf, 0);
 }
 
-/* Fetch a Field handle; throws when the zval is not a Pbwire\Field. */
+/* Fetch a Field handle; throws when the zval is not a Pbwire\Field or
+ * carries no field (unserialized/cloned without initialization). */
 static field_obj *fetch_field(zval *zv) {
+    field_obj *fo;
+
     if (Z_TYPE_P(zv) != IS_OBJECT ||
         !instanceof_function(Z_OBJCE_P(zv), pbwire_field_ce)) {
         throw_error("expected a Pbwire\\Field");
         return NULL;
     }
-    return field_from(Z_OBJ_P(zv));
+    fo = field_from(Z_OBJ_P(zv));
+    if (fo->field == NULL) {
+        throw_error("field is not initialized");
+        return NULL;
+    }
+    return fo;
 }
 
 /* Forward declaration: defined with the Type methods below. */
@@ -138,6 +152,12 @@ static const pbw_field *type_field_cached(zval *type_zv, const char *name,
  * through the type's Field cache; Field handles are used directly. */
 static const pbw_field *resolve_field(zval *type_zv, zval *zv) {
     if (Z_TYPE_P(zv) == IS_STRING) {
+        /* Names cross to the core as C strings: an embedded NUL would
+         * silently truncate the lookup onto a different field. */
+        if (memchr(Z_STRVAL_P(zv), '\0', Z_STRLEN_P(zv)) != NULL) {
+            throw_error("field name must not contain NUL bytes");
+            return NULL;
+        }
         const pbw_field *f = type_field_cached(
             type_zv, Z_STRVAL_P(zv), Z_STRLEN_P(zv));
         if (f == NULL) {
@@ -152,7 +172,17 @@ static const pbw_field *resolve_field(zval *type_zv, zval *zv) {
     }
     if (Z_TYPE_P(zv) == IS_OBJECT &&
         instanceof_function(Z_OBJCE_P(zv), pbwire_field_ce)) {
-        return field_from(Z_OBJ_P(zv))->field;
+        field_obj *fo = field_from(Z_OBJ_P(zv));
+
+        /* A bare Field (unserialized) must throw here: returning its NULL
+         * field pointer would look like the error return above, and the
+         * caller's RETURN_THROWS with no pending exception would silently
+         * return null instead of failing. */
+        if (fo->field == NULL) {
+            throw_error("field is not initialized");
+            return NULL;
+        }
+        return fo->field;
     }
     throw_error("field must be a name or a Pbwire\\Field");
     return NULL;
@@ -176,6 +206,7 @@ static int parse_limits(zval *zv, pbw_limits *out, const pbw_limits **used) {
     if (zv == NULL || Z_TYPE_P(zv) == IS_NULL) {
         return 0;
     }
+    ZVAL_DEREF(zv);
     if (Z_TYPE_P(zv) != IS_ARRAY) {
         throw_error("limits must be an array");
         return -1;
@@ -184,6 +215,9 @@ static int parse_limits(zval *zv, pbw_limits *out, const pbw_limits **used) {
     out->max_depth = 0;
     v = zend_hash_str_find(Z_ARRVAL_P(zv), "max_bytes", 9);
     if (v != NULL) {
+        ZVAL_DEREF(v); /* a referenced value is an ordinary PHP value */
+    }
+    if (v != NULL && Z_TYPE_P(v) != IS_NULL) {
         if (Z_TYPE_P(v) != IS_LONG || (n = Z_LVAL_P(v)) < 0) {
             throw_error("limits['max_bytes'] must be a non-negative integer");
             return -1;
@@ -192,6 +226,9 @@ static int parse_limits(zval *zv, pbw_limits *out, const pbw_limits **used) {
     }
     v = zend_hash_str_find(Z_ARRVAL_P(zv), "max_depth", 9);
     if (v != NULL) {
+        ZVAL_DEREF(v);
+    }
+    if (v != NULL && Z_TYPE_P(v) != IS_NULL) {
         if (Z_TYPE_P(v) != IS_LONG || (n = Z_LVAL_P(v)) < 0 ||
             (uint64_t)n > UINT32_MAX) {
             throw_error("limits['max_depth'] must be a non-negative integer");
@@ -247,6 +284,7 @@ static void schema_free(zend_object *o) {
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_schema_fromfile, 0, 0, 1)
 ZEND_ARG_TYPE_INFO(0, path, IS_STRING, 0)
+ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, limits, IS_ARRAY, 1, "null")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_schema_frombytes, 0, 0, 1)
@@ -277,9 +315,25 @@ PHP_METHOD(Schema, __construct) {
 PHP_METHOD(Schema, fromFile) {
     char *path;
     size_t path_len;
-    ZEND_PARSE_PARAMETERS_START(1, 1)
-    Z_PARAM_PATH(path, path_len)
+    zval *limits_zv = NULL;
+    pbw_limits lim;
+    const pbw_limits *limp = NULL;
+    ZEND_PARSE_PARAMETERS_START(1, 2)
+    /* Not Z_PARAM_PATH: its Zend ValueError for a NUL byte would leak past
+     * the Pbwire\Error every other failure here throws (the FFI wrapper
+     * rejects it the same way). fopen would otherwise silently truncate. */
+    Z_PARAM_STRING(path, path_len)
+    Z_PARAM_OPTIONAL
+    Z_PARAM_ZVAL(limits_zv)
     ZEND_PARSE_PARAMETERS_END();
+
+    if (memchr(path, '\0', path_len) != NULL) {
+        throw_error("pbwire: cannot read descriptor set");
+        RETURN_THROWS();
+    }
+    if (parse_limits(limits_zv, &lim, &limp) != 0) {
+        RETURN_THROWS();
+    }
 
     FILE *f = fopen(path, "rb");
     if (f == NULL) {
@@ -288,26 +342,47 @@ PHP_METHOD(Schema, fromFile) {
         throw_error(buf);
         RETURN_THROWS();
     }
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (size < 0) {
-        fclose(f);
-        throw_error("pbwire: cannot read descriptor set");
-        RETURN_THROWS();
+    /* Stream the read instead of sizing with fseek/ftell: ftell reports 0
+     * for pipes and device files, which used to load as an empty (valid)
+     * descriptor set, and a directory must surface as a read error. */
+    char *data = NULL;
+    size_t size = 0;
+    size_t cap = 0;
+    char chunk[8192];
+    size_t n;
+    bool read_error = false;
+
+    while ((n = fread(chunk, 1, sizeof chunk, f)) > 0) {
+        if (size + n > cap) {
+            size_t new_cap = cap == 0 ? 8192 : cap;
+
+            while (new_cap < size + n) {
+                new_cap *= 2;
+            }
+            data = erealloc(data, new_cap);
+            cap = new_cap;
+        }
+        memcpy(data + size, chunk, n);
+        size += n;
     }
-    char *data = emalloc(size > 0 ? (size_t)size : 1);
-    size_t got = size > 0 ? fread(data, 1, (size_t)size, f) : 0;
+    if (ferror(f)) {
+        read_error = true;
+    }
     fclose(f);
-    if ((long)got != size) {
+    if (read_error) {
         efree(data);
         throw_error("pbwire: cannot read descriptor set");
         RETURN_THROWS();
     }
+    if (data == NULL) {
+        data = emalloc(1);
+    }
 
     pbw_schema *schema = NULL;
-    pbw_status st =
-        pbw_descriptor_set_load(data, (size_t)size, &schema);
+    pbw_status st = limp == NULL
+                        ? pbw_descriptor_set_load(data, size, &schema)
+                        : pbw_descriptor_set_load_limits(data, size, limp,
+                                                         &schema);
     efree(data);
     if (st != PBW_OK) {
         char buf[1024];
@@ -394,6 +469,10 @@ PHP_METHOD(Schema, message) {
     Z_PARAM_STRING(name, name_len)
     ZEND_PARSE_PARAMETERS_END();
 
+    if (memchr(name, '\0', name_len) != NULL) {
+        throw_error("message type name must not contain NUL bytes");
+        RETURN_THROWS();
+    }
     schema_obj *s = schema_from(Z_OBJ_P(ZEND_THIS));
     if (s->holder == NULL || s->holder->schema == NULL || s->closed) {
         throw_error("schema is closed");
@@ -438,6 +517,10 @@ PHP_METHOD(Schema, service) {
     Z_PARAM_STRING(name, name_len)
     ZEND_PARSE_PARAMETERS_END();
 
+    if (memchr(name, '\0', name_len) != NULL) {
+        throw_error("service name must not contain NUL bytes");
+        RETURN_THROWS();
+    }
     schema_obj *s = schema_from(Z_OBJ_P(ZEND_THIS));
     if (s->holder == NULL || s->holder->schema == NULL || s->closed) {
         throw_error("schema is closed");
@@ -487,6 +570,11 @@ PHP_METHOD(Schema, resolve) {
     Z_PARAM_STRING(method, method_len)
     ZEND_PARSE_PARAMETERS_END();
 
+    if (memchr(service, '\0', service_len) != NULL ||
+        memchr(method, '\0', method_len) != NULL) {
+        throw_error("service and method names must not contain NUL bytes");
+        RETURN_THROWS();
+    }
     schema_obj *s = schema_from(Z_OBJ_P(ZEND_THIS));
     if (s->holder == NULL || s->holder->schema == NULL || s->closed) {
         throw_error("schema is closed");
@@ -799,6 +887,10 @@ static int array_encode_message(zval *arr, pbw_ctx *ctx,
         throw_error("nesting limit exceeded");
         return -1;
     }
+    /* PHP arrays commonly hold references (a by-ref foreach, a shared
+     * sub-array): every value level must dereference before its type is
+     * tested, or a legitimate array reads as the wrong type. */
+    ZVAL_DEREF(arr);
     if (Z_TYPE_P(arr) != IS_ARRAY) {
         throw_error("a message must be a PHP array");
         return -1;
@@ -809,6 +901,9 @@ static int array_encode_message(zval *arr, pbw_ctx *ctx,
         const char *name = pbw_field_name(field);
         pbw_type type = pbw_field_type(field);
         zval *value = zend_hash_str_find(Z_ARRVAL_P(arr), name, strlen(name));
+        if (value != NULL) {
+            ZVAL_DEREF(value);
+        }
 
         if (value == NULL) {
             continue; /* absent, like an unset optional */
@@ -824,6 +919,7 @@ static int array_encode_message(zval *arr, pbw_ctx *ctx,
                 return array_bad_field(field, "expected a list");
             }
             ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(value), item) {
+                ZVAL_DEREF(item);
                 if (Z_TYPE_P(item) == IS_NULL) {
                     return array_bad_field(field, "NULL is not a value");
                 }
@@ -1623,6 +1719,10 @@ PHP_METHOD(Type, __construct) {
 PHP_METHOD(Type, name) {
     ZEND_PARSE_PARAMETERS_NONE();
     type_obj *t = type_from(Z_OBJ_P(ZEND_THIS));
+    if (t->desc == NULL) {
+        throw_error("type is not initialized");
+        RETURN_THROWS();
+    }
     RETURN_STRING(pbw_descriptor_name(t->desc));
 }
 
@@ -1632,7 +1732,15 @@ PHP_METHOD(Type, field) {
     Z_PARAM_STR(name)
     ZEND_PARSE_PARAMETERS_END();
 
+    if (memchr(ZSTR_VAL(name), '\0', ZSTR_LEN(name)) != NULL) {
+        throw_error("field name must not contain NUL bytes");
+        RETURN_THROWS();
+    }
     type_obj *t = type_from(Z_OBJ_P(ZEND_THIS));
+    if (t->desc == NULL) {
+        throw_error("type is not initialized");
+        RETURN_THROWS();
+    }
     {
         const char *cname = ZSTR_VAL(name);
         size_t len = ZSTR_LEN(name);
@@ -1664,6 +1772,10 @@ PHP_METHOD(Type, fieldByNumber) {
     ZEND_PARSE_PARAMETERS_END();
 
     type_obj *t = type_from(Z_OBJ_P(ZEND_THIS));
+    if (t->desc == NULL) {
+        throw_error("type is not initialized");
+        RETURN_THROWS();
+    }
     const pbw_field *f =
         pbw_descriptor_find_field(t->desc, (uint32_t)number);
     if (f == NULL) {
@@ -1681,6 +1793,10 @@ PHP_METHOD(Type, fieldByNumber) {
 PHP_METHOD(Type, newMessage) {
     ZEND_PARSE_PARAMETERS_NONE();
     type_obj *t = type_from(Z_OBJ_P(ZEND_THIS));
+    if (t->desc == NULL) {
+        throw_error("type is not initialized");
+        RETURN_THROWS();
+    }
     /* Built trees live in their own context arena: one bump allocator instead
      * of a malloc per value, sequential layout for the encoder, and a single
      * free on close. The context is never decoded into, so the tree stays
@@ -1721,6 +1837,10 @@ PHP_METHOD(Type, decode) {
         RETURN_THROWS();
     }
     type_obj *t = type_from(Z_OBJ_P(ZEND_THIS));
+    if (t->desc == NULL) {
+        throw_error("type is not initialized");
+        RETURN_THROWS();
+    }
     pbw_message *msg = NULL;
     pbw_status st = limp == NULL ? pbw_decode(t->desc, wire, wire_len, &msg)
                                   : pbw_decode_limits(t->desc, wire, wire_len, limp, &msg);
@@ -1747,7 +1867,10 @@ PHP_METHOD(Type, nestedType) {
     Z_PARAM_OBJECT_OF_CLASS(field_zv, pbwire_field_ce)
     ZEND_PARSE_PARAMETERS_END();
 
-    field_obj *fo = field_from(Z_OBJ_P(field_zv));
+    field_obj *fo = fetch_field(field_zv);
+    if (fo == NULL) {
+        RETURN_THROWS();
+    }
     const pbw_descriptor *sub = pbw_field_message_type(fo->field);
     if (sub == NULL) {
         RETURN_NULL();
@@ -1774,6 +1897,10 @@ PHP_METHOD(Type, decodeDelimited) {
         RETURN_THROWS();
     }
     type_obj *t = type_from(Z_OBJ_P(ZEND_THIS));
+    if (t->desc == NULL) {
+        throw_error("type is not initialized");
+        RETURN_THROWS();
+    }
     pbw_message *msg = NULL;
     size_t consumed = 0;
     pbw_status st = limp == NULL
@@ -1822,6 +1949,10 @@ PHP_METHOD(Type, fromJson) {
         RETURN_THROWS();
     }
     type_obj *t = type_from(Z_OBJ_P(ZEND_THIS));
+    if (t->desc == NULL) {
+        throw_error("type is not initialized");
+        RETURN_THROWS();
+    }
     pbw_message *msg = NULL;
     pbw_json_parse_options opts;
     pbw_status st;
@@ -1865,6 +1996,10 @@ PHP_METHOD(Type, fromText) {
         RETURN_THROWS();
     }
     type_obj *t = type_from(Z_OBJ_P(ZEND_THIS));
+    if (t->desc == NULL) {
+        throw_error("type is not initialized");
+        RETURN_THROWS();
+    }
     pbw_message *msg = NULL;
     pbw_status st = limp == NULL
                         ? pbw_text_parse(t->desc, text, text_len, &msg)
@@ -1897,7 +2032,17 @@ PHP_METHOD(Type, anyPack) {
     Z_PARAM_STRING(payload, payload_len)
     ZEND_PARSE_PARAMETERS_END();
 
+    /* The type url crosses as a C string: an embedded NUL would silently
+     * truncate it (and pack a different url than the caller passed). */
+    if (memchr(url, '\0', url_len) != NULL) {
+        throw_error("type url must not contain NUL bytes");
+        RETURN_THROWS();
+    }
     type_obj *t = type_from(Z_OBJ_P(ZEND_THIS));
+    if (t->desc == NULL) {
+        throw_error("type is not initialized");
+        RETURN_THROWS();
+    }
     pbw_message *msg = NULL;
     pbw_status st = pbw_any_pack(t->desc, url, payload, payload_len, &msg);
     if (st != PBW_OK) {
@@ -1924,6 +2069,10 @@ PHP_METHOD(Type, timestampFromMillis) {
     ZEND_PARSE_PARAMETERS_END();
 
     type_obj *t = type_from(Z_OBJ_P(ZEND_THIS));
+    if (t->desc == NULL) {
+        throw_error("type is not initialized");
+        RETURN_THROWS();
+    }
     pbw_message *msg = NULL;
     pbw_status st =
         pbw_timestamp_from_millis(t->desc, (int64_t)ms, &msg);
@@ -1951,6 +2100,10 @@ PHP_METHOD(Type, durationFromMillis) {
     ZEND_PARSE_PARAMETERS_END();
 
     type_obj *t = type_from(Z_OBJ_P(ZEND_THIS));
+    if (t->desc == NULL) {
+        throw_error("type is not initialized");
+        RETURN_THROWS();
+    }
     pbw_message *msg = NULL;
     pbw_status st =
         pbw_duration_from_millis(t->desc, (int64_t)ms, &msg);
@@ -1977,7 +2130,10 @@ PHP_METHOD(Type, isMessageField) {
     Z_PARAM_OBJECT_OF_CLASS(field_zv, pbwire_field_ce)
     ZEND_PARSE_PARAMETERS_END();
 
-    field_obj *fo = field_from(Z_OBJ_P(field_zv));
+    field_obj *fo = fetch_field(field_zv);
+    if (fo == NULL) {
+        RETURN_THROWS();
+    }
     pbw_type ty = pbw_field_type(fo->field);
     RETURN_BOOL(ty == PBW_TYPE_MESSAGE || ty == PBW_TYPE_GROUP);
 }
@@ -1990,6 +2146,10 @@ PHP_METHOD(Type, encodeArray) {
     ZEND_PARSE_PARAMETERS_END();
 
     type_obj *t = type_from(Z_OBJ_P(ZEND_THIS));
+    if (t->desc == NULL) {
+        throw_error("type is not initialized");
+        RETURN_THROWS();
+    }
     pbw_ctx *ctx = type_array_ctx(t);
     pbw_message *msg;
     const uint8_t *out = NULL;
@@ -2043,6 +2203,10 @@ PHP_METHOD(Type, decodeArray) {
         RETURN_THROWS();
     }
     t = type_from(Z_OBJ_P(ZEND_THIS));
+    if (t->desc == NULL) {
+        throw_error("type is not initialized");
+        RETURN_THROWS();
+    }
     opts.user_dlim = limp == NULL || lim.max_depth == 0 ||
                              lim.max_depth > PBW_MAX_DEPTH
                          ? PBW_MAX_DEPTH
@@ -2114,24 +2278,40 @@ PHP_METHOD(Field, __construct) {
 PHP_METHOD(Field, name) {
     ZEND_PARSE_PARAMETERS_NONE();
     field_obj *f = field_from(Z_OBJ_P(ZEND_THIS));
+    if (f->field == NULL) {
+        throw_error("field is not initialized");
+        RETURN_THROWS();
+    }
     RETURN_STRING(pbw_field_name(f->field));
 }
 
 PHP_METHOD(Field, number) {
     ZEND_PARSE_PARAMETERS_NONE();
     field_obj *f = field_from(Z_OBJ_P(ZEND_THIS));
+    if (f->field == NULL) {
+        throw_error("field is not initialized");
+        RETURN_THROWS();
+    }
     RETURN_LONG((zend_long)pbw_field_number(f->field));
 }
 
 PHP_METHOD(Field, type) {
     ZEND_PARSE_PARAMETERS_NONE();
     field_obj *f = field_from(Z_OBJ_P(ZEND_THIS));
+    if (f->field == NULL) {
+        throw_error("field is not initialized");
+        RETURN_THROWS();
+    }
     RETURN_LONG((zend_long)pbw_field_type(f->field));
 }
 
 PHP_METHOD(Field, label) {
     ZEND_PARSE_PARAMETERS_NONE();
     field_obj *f = field_from(Z_OBJ_P(ZEND_THIS));
+    if (f->field == NULL) {
+        throw_error("field is not initialized");
+        RETURN_THROWS();
+    }
     RETURN_LONG((zend_long)pbw_field_label(f->field));
 }
 
@@ -2204,8 +2384,17 @@ static int message_create(zval *out, zval *type_zv, zval *parent_zv,
 }
 
 static message_obj *check_message(zval *self) {
-    message_obj *m = message_from(Z_OBJ_P(self));
+    message_obj *m;
     zval *parent;
+
+    /* An uninitialized Value (reflection) carries no owner object at all:
+     * never read a message pointer out of a non-object zval. */
+    if (Z_TYPE_P(self) != IS_OBJECT ||
+        !instanceof_function(Z_OBJCE_P(self), pbwire_message_ce)) {
+        throw_error("message is closed");
+        return NULL;
+    }
+    m = message_from(Z_OBJ_P(self));
 
     if (m->msg == NULL || m->closed) {
         throw_error("message is closed");
@@ -2458,6 +2647,7 @@ PHP_METHOD(Message, encodeDelimitedTo) {
         RETURN_THROWS();
     }
     ZSTR_LEN(str) = len;
+    ZSTR_VAL(str)[len] = '\0'; /* zend_string invariant, as in encodeTo */
     RETURN_STR(str);
 }
 
@@ -3318,54 +3508,82 @@ static const zend_function_entry value_methods[] = {
 
 /* ---------------------------------------------------------------- module */
 
+/* The default clone copies only the zend_object head, leaving the custom
+ * struct (native pointers live there) zeroed or garbled, and the clone then
+ * follows freed/garbage pointers. A clone is therefore a fresh
+ * uninitialized object: every entry point refuses it like a clone made by
+ * unserialize, and the original is never touched. */
+#if PHP_VERSION_ID >= 80500
+static zend_object *pbwire_clone_inert(zend_object *object) {
+    return object->ce->create_object(object->ce);
+}
+#else
+static zend_object *pbwire_clone_inert(zval *object) {
+    zend_class_entry *ce = Z_OBJCE_P(object);
+
+    return ce->create_object(ce);
+}
+#endif
+
 PHP_MINIT_FUNCTION(pbwire) {
     zend_class_entry ce;
 
     INIT_CLASS_ENTRY(ce, "Pbwire\\Error", NULL);
     pbwire_error_ce =
         zend_register_internal_class_ex(&ce, spl_ce_RuntimeException);
+    pbwire_error_ce->ce_flags |= ZEND_ACC_FINAL;
 
     INIT_CLASS_ENTRY(ce, "Pbwire\\Schema", schema_methods);
     pbwire_schema_ce = zend_register_internal_class(&ce);
+    pbwire_schema_ce->ce_flags |= ZEND_ACC_FINAL;
     pbwire_schema_ce->create_object = schema_create;
     memcpy(&schema_handlers, &std_object_handlers,
            sizeof(zend_object_handlers));
     schema_handlers.offset = XtOffsetOf(schema_obj, std);
     schema_handlers.free_obj = schema_free;
+    schema_handlers.clone_obj = pbwire_clone_inert;
 
     INIT_CLASS_ENTRY(ce, "Pbwire\\Type", type_methods);
     pbwire_type_ce = zend_register_internal_class(&ce);
+    pbwire_type_ce->ce_flags |= ZEND_ACC_FINAL;
     pbwire_type_ce->create_object = type_create_obj;
     memcpy(&type_handlers, &std_object_handlers,
            sizeof(zend_object_handlers));
     type_handlers.offset = XtOffsetOf(type_obj, std);
     type_handlers.free_obj = type_free;
+    type_handlers.clone_obj = pbwire_clone_inert;
     type_handlers.get_gc = type_get_gc;
 
     INIT_CLASS_ENTRY(ce, "Pbwire\\Field", field_methods);
     pbwire_field_ce = zend_register_internal_class(&ce);
+    pbwire_field_ce->ce_flags |= ZEND_ACC_FINAL;
     pbwire_field_ce->create_object = field_create_obj;
     memcpy(&field_handlers, &std_object_handlers,
            sizeof(zend_object_handlers));
     field_handlers.offset = XtOffsetOf(field_obj, std);
     field_handlers.free_obj = field_free;
+    field_handlers.clone_obj = pbwire_clone_inert;
 
 
     INIT_CLASS_ENTRY(ce, "Pbwire\\Message", message_methods);
     pbwire_message_ce = zend_register_internal_class(&ce);
+    pbwire_message_ce->ce_flags |= ZEND_ACC_FINAL;
     pbwire_message_ce->create_object = message_create_obj;
     memcpy(&message_handlers, &std_object_handlers,
            sizeof(zend_object_handlers));
     message_handlers.offset = XtOffsetOf(message_obj, std);
     message_handlers.free_obj = message_free;
+    message_handlers.clone_obj = pbwire_clone_inert;
 
     INIT_CLASS_ENTRY(ce, "Pbwire\\Value", value_methods);
     pbwire_value_ce = zend_register_internal_class(&ce);
+    pbwire_value_ce->ce_flags |= ZEND_ACC_FINAL;
     pbwire_value_ce->create_object = value_create_obj;
     memcpy(&value_handlers, &std_object_handlers,
            sizeof(zend_object_handlers));
     value_handlers.offset = XtOffsetOf(value_obj, std);
     value_handlers.free_obj = value_free;
+    value_handlers.clone_obj = pbwire_clone_inert;
 
     return SUCCESS;
 }

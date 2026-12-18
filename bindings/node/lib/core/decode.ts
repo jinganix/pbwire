@@ -28,6 +28,7 @@ import {
     WT_FIXED32,
     WT_LEN,
     WT_START_GROUP,
+    WT_VARINT,
     rFixed32,
     rFixed64,
     rLen32,
@@ -36,6 +37,7 @@ import {
     rVar64,
     rVarBool,
     skipUnknown,
+    tagBytes,
     unzig32,
     unzig64,
     utf8Decode,
@@ -220,7 +222,7 @@ function readFlatKnown(
         if (isPackable(f.kind)) {
             if (wt === WT_LEN) {
                 const start = arr.length;
-                readPacked(r, f, arr);
+                readPacked(r, f, arr, null);
                 if (arr.length === 0) {
                     // An empty packed run adds nothing: presence follows
                     // length, so drop the holder again.
@@ -232,7 +234,11 @@ function readFlatKnown(
                 }
                 return;
             }
-            arr.push(toJs(f, readNumSingle(r, f.kind)));
+            const v = readNumSingle(r, f.kind);
+            if (closedUnknown(f, v)) {
+                return;
+            }
+            arr.push(toJs(f, v));
             return;
         }
         if (f.kind === K.MESSAGE) {
@@ -256,6 +262,9 @@ function readFlatKnown(
     }
     if (isPackable(f.kind)) {
         const v = readNumSingle(r, f.kind);
+        if (closedUnknown(f, v)) {
+            return;
+        }
         // Implicit presence is decided on the *field's* zero, not the raw
         // wire bits: an int32/uint32 varint wider than 32 bits truncates and
         // the reference then drops the field as an implicit zero.
@@ -494,6 +503,18 @@ function retainUnknown(
     m.unknown.push(r.b.slice(fieldStart, r.pos));
 }
 
+function closedUnknown(f: Field, v: unknown): boolean {
+    return f.kind === K.ENUM && f.enumClosed && f.enumType !== null
+        && !f.enumType.byNumber.has(v as number);
+}
+
+function addUnknown(m: Msg, raw: Uint8Array): void {
+    if (m.unknown === null) {
+        m.unknown = [];
+    }
+    m.unknown.push(raw);
+}
+
 function readKnown(
     m: Msg,
     r: R,
@@ -511,7 +532,7 @@ function readKnown(
         }
         if (isPackable(f.kind)) {
             if (wt === WT_LEN) {
-                readPacked(r, f, arr);
+                readPacked(r, f, arr, m);
                 if (arr.length === 0) {
                     // An empty packed run adds nothing: presence follows
                     // length, so drop the holder again.
@@ -519,7 +540,12 @@ function readKnown(
                 }
                 return;
             }
-            arr.push(readNumSingle(r, f.kind));
+            const v = readNumSingle(r, f.kind);
+            if (closedUnknown(f, v)) {
+                addUnknown(m, r.b.slice(fieldStart, r.pos));
+                return;
+            }
+            arr.push(v);
             return;
         }
         if (f.kind === K.MESSAGE) {
@@ -546,6 +572,10 @@ function readKnown(
     }
     if (isPackable(f.kind)) {
         const v = readNumSingle(r, f.kind);
+        if (closedUnknown(f, v)) {
+            addUnknown(m, r.b.slice(fieldStart, r.pos));
+            return;
+        }
         // Implicit presence is decided on the *field's* zero, not the raw
         // wire bits: an int32/uint32 varint wider than 32 bits truncates and
         // the reference then drops the field as an implicit zero.
@@ -613,8 +643,10 @@ function isZero(v: unknown): boolean {
     return v === 0 || v === 0n;
 }
 
-/** One packed run of numeric elements into `arr`. */
-function readPacked(r: R, f: Field, arr: unknown[]): void {
+/** One packed run of numeric elements into `arr`. `m` retains the unknown
+ * items of a closed enum as unpacked unknown fields; the flat path passes
+ * null and drops them. */
+function readPacked(r: R, f: Field, arr: unknown[], m: Msg | null): void {
     const len = rLen32(r);
     const end = r.pos + len;
     if (f.kind === K.BOOL) {
@@ -634,8 +666,22 @@ function readPacked(r: R, f: Field, arr: unknown[]): void {
             arr.push(f.kind === K.SFIXED64 ? BigInt.asIntN(64, v) : v);
         }
     } else {
+        const closed = f.kind === K.ENUM && f.enumClosed && f.enumType !== null;
+        const utag = closed ? tagBytes(f.number, WT_VARINT) : null;
         while (r.pos < end) {
-            arr.push(readPackedVar(r, f.kind));
+            const start = r.pos;
+            const v = readPackedVar(r, f.kind);
+            if (closed && !(f.enumType as NonNullable<Field['enumType']>).byNumber.has(v as number)) {
+                if (m !== null && utag !== null) {
+                    const item = r.b.slice(start, r.pos);
+                    const raw = new Uint8Array(utag.length + item.length);
+                    raw.set(utag, 0);
+                    raw.set(item, utag.length);
+                    addUnknown(m, raw);
+                }
+                continue;
+            }
+            arr.push(v);
         }
     }
     if (r.pos !== end) {

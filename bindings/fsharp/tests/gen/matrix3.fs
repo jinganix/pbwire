@@ -45,6 +45,7 @@ module Structtest_Inner3 =
         }
 
     let decode (wire: byte[]) : Structtest_Inner3 =
+        if isNull (box wire) then raise (ArgumentNullException("wire"))
         use msg = ty().Decode(ReadOnlySpan wire)
         load msg
 
@@ -160,6 +161,7 @@ module Structtest_Scalars3 =
         }
 
     let decode (wire: byte[]) : Structtest_Scalars3 =
+        if isNull (box wire) then raise (ArgumentNullException("wire"))
         use msg = ty().Decode(ReadOnlySpan wire)
         load msg
 

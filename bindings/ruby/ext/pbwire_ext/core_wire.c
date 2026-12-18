@@ -336,6 +336,196 @@ pbw_twosum(double a, double b, double *s, double *e)
     *e = (a - (v - w)) + (b - w);
 }
 
+/* (bh, bl) >> r rounded to nearest even into a uint64 (the callers only
+ * round to at most 53 bits). Bits at or past position r are guard/sticky.
+ * tie_dir is the sign of a nonzero remainder folded out below bit 0 of the
+ * window; it only decides an exact halfway, since any set sticky bit is at
+ * least one whole window unit and outweighs that remainder. */
+static uint64_t
+limbs_round_shift(uint64_t bh, uint64_t bl, long r, int tie_dir)
+{
+    uint64_t kept;
+    long gpos;
+    int guard;
+    int sticky;
+
+    if (r >= 128) {
+        return 0;
+    }
+    if (r <= 0) {
+        return bl;
+    }
+    if (r >= 64) {
+        kept = bh >> (r - 64);
+    } else {
+        kept = (bl >> r) | (bh << (64 - r));
+    }
+    gpos = r - 1;
+    if (gpos < 0) {
+        return kept;
+    }
+    guard = gpos < 64 ? (int)((bl >> gpos) & 1u)
+                      : (int)((bh >> (gpos - 64)) & 1u);
+    if (gpos == 0) {
+        sticky = 0;
+    } else if (gpos < 64) {
+        sticky = (bl & ((1ull << gpos) - 1ull)) != 0;
+    } else if (gpos == 64) {
+        sticky = bl != 0;
+    } else {
+        sticky = bl != 0 || (bh & ((1ull << (gpos - 64)) - 1ull)) != 0;
+    }
+    if (guard && (sticky || tie_dir > 0 ||
+                  (tie_dir == 0 && (kept & 1ull) != 0))) {
+        kept++;
+    }
+    return kept;
+}
+
+/* Correctly rounds (hi + lo) * 2^pow2 to a double. The pair comes from the
+ * /10 descent in pbw_strtod_c, renormalized by exact powers of two so both
+ * halves stayed normal; undoing that scale in floating point rounds lo to
+ * the subnormal grid first (a 0.5-ulp error near DBL_MIN), so the final
+ * rounding runs on the exact integer mantissas instead. hi > 0 here and
+ * |lo| is at most ulp(hi), as the descent maintains; anything outside
+ * that shape falls back to plain scaling. */
+static double
+pair_scale_round(double hi, double lo, long pow2)
+{
+    int eh, el, base, sh, sl;
+    uint64_t mh, ml;
+    uint64_t bh, bl;
+    long s;
+    long h;
+    long e;
+    int tie_dir = 0;
+
+    if (!(hi > 0.0)) {
+        return scalbn(hi, (int)pow2) + scalbn(lo, (int)pow2);
+    }
+    mh = (uint64_t)ldexp(frexp(hi, &eh), 53);
+    if (lo == 0.0) {
+        ml = 0;
+        el = eh;
+    } else {
+        ml = (uint64_t)ldexp(frexp(lo < 0.0 ? -lo : lo, &el), 53);
+    }
+    base = eh < el ? eh : el;
+    sh = eh - base;
+    sl = el - base;
+    /* The /10 descent can leave lo dozens of bits below hi. Align it to at
+     * most 63 bits of gap, keeping the sign of any bits folded out below the
+     * window: at an exact halfway those bits decide which neighbour wins.
+     * Plain scaling would round hi to the subnormal grid first and lose it. */
+    if (eh - el > 63) {
+        long k = (long)eh - el - 63;
+
+        tie_dir = lo > 0.0 ? 1 : -1;
+        if (k < 64) {
+            uint64_t mask = (1ull << k) - 1ull;
+
+            if ((ml & mask) == 0) {
+                tie_dir = 0;
+            }
+            ml >>= k;
+        } else {
+            ml = 0;
+        }
+        el = eh - 63;
+        base = el;
+        sh = 63;
+        sl = 0;
+    }
+    if (sh > 63 || sl > 63) {
+        return scalbn(hi, (int)pow2) + scalbn(lo, (int)pow2);
+    }
+    /* B = mh * 2^sh +/- ml * 2^sl in two limbs. */
+    bl = mh << sh;
+    bh = sh != 0 ? mh >> (64 - sh) : 0;
+    if (ml != 0) {
+        uint64_t ll = ml << sl;
+        uint64_t lh = sl != 0 ? ml >> (64 - sl) : 0;
+
+        if (lo > 0.0) {
+            bl += ll;
+            bh += lh + (bl < ll ? 1u : 0u);
+        } else {
+            uint64_t nbl = bl - ll;
+
+            if (bh < lh + (nbl > bl ? 1u : 0u)) {
+                return scalbn(hi, (int)pow2) + scalbn(lo, (int)pow2);
+            }
+            bh = bh - lh - (nbl > bl ? 1u : 0u);
+            bl = nbl;
+        }
+    }
+    s = (long)(base - 53) + pow2;
+    for (h = 127; h >= 0; h--) {
+        int bit = h < 64 ? (int)((bl >> h) & 1u) : (int)((bh >> (h - 64)) & 1u);
+
+        if (bit) {
+            break;
+        }
+    }
+    if (h < 0) {
+        return 0.0;
+    }
+    e = s + h; /* value in [2^e, 2^(e+1)) */
+    if (e > 1023) {
+        return HUGE_VAL;
+    }
+    if (e >= -1022) {
+        uint64_t kept;
+        long shift = h - 52;
+
+        if (shift > 0) {
+            kept = limbs_round_shift(bh, bl, shift, tie_dir);
+        } else if (shift == 0) {
+            kept = bl;
+        } else {
+            kept = bl << (-shift);
+        }
+        if (kept == (1ull << 53)) {
+            kept >>= 1;
+            e++;
+            if (e > 1023) {
+                return HUGE_VAL;
+            }
+        }
+        return ldexp((double)kept, (int)(e - 52));
+    }
+    {
+        /* Subnormal result: count of 2^-1074 units, correctly rounded. */
+        long t = s + 1074;
+        uint64_t count;
+
+        if (t >= 0) {
+            count = bl << t;
+        } else {
+            count = limbs_round_shift(bh, bl, -t, tie_dir);
+        }
+        return ldexp((double)count, -1074);
+    }
+}
+
+/* Exact quotient and remainder of x/10, without fma: the C99 build links no
+ * math library, so a libm call here breaks every consumer of libpbwire.
+ * 10 * q is 8 * q + 2 * q (both exact scalings), and TwoSum captures any
+ * rounding of that sum, so the two more TwoSums below leave the exact
+ * remainder as rhi + rlo. */
+static void
+pbw_div_by_10(double x, double *q, double *rhi, double *rlo)
+{
+    double p1, p2, s1, s0, d1, d0;
+
+    *q = x / 10.0;
+    p1 = *q * 8.0;
+    p2 = *q * 2.0;
+    pbw_twosum(p1, p2, &s1, &s0);
+    pbw_twosum(x, -s1, &d1, &d0);
+    pbw_twosum(d1, -s0, rhi, rlo);
+}
+
 /* '.'-only strtod: the JSON and text grammars use '.' and never touch the
  * host locale, so neither a foreign LC_NUMERIC nor a concurrent setlocale
  * can change the result. Grammar: [space]* [+-]? (digits [. digits]? |
@@ -345,8 +535,11 @@ pbw_twosum(double a, double b, double *s, double *e)
  * Precision: the first 25 significant digits accumulate into an exact-ish
  * (hi, lo) pair (error ~2^-100) and the decimal exponent scales it with
  * exact x10 steps, so short inputs round exactly once, like strtod.
- * Digits past the 25th shift the value by under 1e-25 relative (far below
- * half an ulp) and only cost position bookkeeping. Saturation (inf/zero)
+ * Digits past the 25th only book position: unlike the hex path there is no
+ * sticky tail, so a decimal engineered to sit within ~1e-25 relative of a
+ * binary midpoint can round to the neighbouring double. Correctly rounding
+ * such inputs needs arbitrary-precision decimal arithmetic, which this
+ * dependency-free parser deliberately does not carry. Saturation (inf/zero)
  * is decided by integer decimal-exponent math, so DBL_MAX/DBL_MIN parse
  * exactly and gigantic exponents cannot spin the scaler. */
 double
@@ -414,6 +607,14 @@ pbw_strtod_c(const char *text, char **end)
         int hexpneg = 0;
         int hdig = 0;
         int hdot = 0;
+        /* Dropped digits past the window as eps in [0,1) of one window
+         * ulp, packed fixed-point (eps * 2^64) for the first 16 dropped
+         * digits; etail_tail marks any nonzero digit past those. eps is
+         * only ever compared against 0 and powers of two, which this
+         * decides exactly. */
+        uint64_t etail = 0;
+        int et_ndig = 0;
+        int etail_tail = 0;
 
         for (;; q++) {
             int d;
@@ -431,12 +632,18 @@ pbw_strtod_c(const char *text, char **end)
             hdig = 1;
             if ((hmant >> 60) != 0) {
                 /* Window full: a dropped integer digit still shifts the
-                 * value; a dropped fraction digit only holds position. */
+                 * value (hdrop), but a dropped fraction digit must not:
+                 * hfrac counts fraction digits kept in the window, and
+                 * counting dropped ones shrank the scale by 4 bits each
+                 * (0xffffffffffffffff.ffffp0 came out 2^-16 too small). */
                 if (!hdot && hdrop < 999999L) {
                     hdrop++;
                 }
-                if (hdot && hfrac < 999999L) {
-                    hfrac++;
+                if (et_ndig < 16) {
+                    etail += (uint64_t)(uint32_t)d << (60 - 4 * et_ndig);
+                    et_ndig++;
+                } else if (d != 0) {
+                    etail_tail = 1;
                 }
                 continue;
             }
@@ -479,20 +686,89 @@ pbw_strtod_c(const char *text, char **end)
             if (hscale < -999999L) {
                 hscale = -999999L;
             }
-            v = (double)hmant;
-            if (hscale < 0) {
-                for (k = hscale; k < 0; k++) {
-                    v /= 2.0;
-                    if (v == 0.0) {
-                        break;
-                    }
+            /* Round (hmant + eps) * 2^hscale to a double in one step:
+             * repeated *2//2 steps shed bits below DBL_MIN, (double)hmant
+             * rounds eps away at an exact halfway, and rounding to 53 bits
+             * before an ldexp into the subnormal range double-rounds. */
+            {
+                int bits = 0;
+                uint64_t t = hmant;
+                long e;
+                int eps_pos = etail != 0 || etail_tail != 0;
+
+                while (t != 0) {
+                    bits++;
+                    t >>= 1;
                 }
-            } else {
-                for (k = 0; k < hscale; k++) {
-                    v *= 2.0;
-                    if (isinf(v)) {
-                        break;
+                e = hscale + bits - 1; /* value in [2^e, 2^(e+1)) */
+                if (e >= -1022) {
+                    uint64_t q;
+                    long e2;
+
+                    if (bits > 53) {
+                        int drop = bits - 53;
+                        uint64_t r = hmant & ((1ull << drop) - 1ull);
+                        uint64_t halfway = 1ull << (drop - 1);
+
+                        q = hmant >> drop;
+                        if (r > halfway ||
+                            (r == halfway &&
+                             (eps_pos || (q & 1ull) != 0))) {
+                            q++;
+                        }
+                        e2 = hscale + drop;
+                    } else {
+                        uint64_t thr = 1ull << 63;
+                        int gt = etail > thr ||
+                                 (etail == thr && etail_tail != 0);
+                        int eq = etail == thr && etail_tail == 0;
+
+                        q = hmant;
+                        if (gt || (eq && (q & 1ull) != 0)) {
+                            q++;
+                        }
+                        e2 = hscale;
                     }
+                    if (q == (1ull << 53)) {
+                        q >>= 1;
+                        e2++;
+                    }
+                    v = ldexp((double)q, (int)e2);
+                } else {
+                    /* Subnormal: round the count of 2^-1074 units once. */
+                    long shift = hscale + 1074;
+                    uint64_t count;
+
+                    if (shift >= 0) {
+                        uint64_t thr = 1ull << (63 - shift);
+                        int gt = etail > thr ||
+                                 (etail == thr && etail_tail != 0);
+                        int eq = etail == thr && etail_tail == 0;
+
+                        count = hmant << shift;
+                        if (gt || (eq && (count & 1ull) != 0)) {
+                            count++;
+                        }
+                    } else if (shift < -64) {
+                        count = 0;
+                    } else if (shift == -64) {
+                        count = hmant > (1ull << 63) ||
+                                        (hmant == (1ull << 63) && eps_pos)
+                                    ? 1u
+                                    : 0u;
+                    } else {
+                        long drop = -shift;
+                        uint64_t r = hmant & ((1ull << drop) - 1ull);
+                        uint64_t halfway = 1ull << (drop - 1);
+
+                        count = hmant >> drop;
+                        if (r > halfway ||
+                            (r == halfway &&
+                             (eps_pos || (count & 1ull) != 0))) {
+                            count++;
+                        }
+                    }
+                    v = ldexp((double)count, -1074);
                 }
             }
             return neg ? -v : v;
@@ -597,59 +873,79 @@ pbw_strtod_c(const char *text, char **end)
         v = hi + lo;
         return neg ? -v : v;
     }
-    if (scale < 0) {
-        for (k = scale; k < 0; k++) {
-            /* Compensated /10: q1 carries the quotient, the TwoSum chain
-             * folds the exact remainder back in. */
-            double q1 = hi / 10.0;
-            double p1 = q1 * 8.0;
-            double p2 = q1 * 2.0;
-            double s1, s0, d1, d0, e1, e0, l10, r, r1, rr, n1, n0;
+    /* Power of two the /10 descent below renormalized the pair by (exact
+     * scaling, undone once at the end). */
+    {
+        long pow2 = 0;
 
-            pbw_twosum(p1, p2, &s1, &s0);
-            pbw_twosum(hi, -s1, &d1, &d0);
-            pbw_twosum(d1, -s0, &e1, &e0);
-            l10 = lo / 10.0;
-            /* Every remainder piece scales: e1 is the large one, the
-             * rest fold at their own tiny scale. Forgetting the /10 on
-             * (e0 + d0) poisoned the correction by 10x. */
-            r = (e0 + d0) / 10.0 + l10;
-            r1 = e1 / 10.0;
-            rr = r1 + r;
-            pbw_twosum(q1, rr, &n1, &n0);
-            hi = n1;
-            lo = n0;
-            if (hi == 0.0 && lo == 0.0) {
-                break;
+        if (scale < 0) {
+            for (k = scale; k < 0; k++) {
+                double q1, q2, r1, r0, t1, t0, rem2, rem2lo, r2;
+                double s1, s0, n1, n0;
+
+                if (hi < 1e-280) {
+                    /* Renormalize by 2^64 (exact in binary): near the bottom
+                     * of the range the pair's lo half itself goes subnormal
+                     * and sheds bits a step at a time, flipping the last ulp
+                     * of subnormal and near-DBL_MIN results (2.5e-324 parsed
+                     * to 0, 7.4e-324 to 2). Keeping both halves normal keeps
+                     * the step exact at its own scale. */
+                    hi = ldexp(hi, 64);
+                    lo = ldexp(lo, 64);
+                    pow2 -= 64;
+                }
+                /* Divide (hi+lo) by 10 with an exact remainder at each step.
+                 * Both quotients keep their remainder as an exact pair;
+                 * folding it into one double early (as the old chain did)
+                 * lost ~1e-17, enough to flip an exact halfway value such
+                 * as 8252433003886725.5 to the wrong even neighbour. */
+                q1 = hi / 10.0;
+                pbw_div_by_10(hi, &q1, &r1, &r0);
+                pbw_twosum(r1, lo, &t1, &t0);
+                pbw_twosum(t1, r0, &r1, &r0);
+                q2 = r1 / 10.0;
+                pbw_div_by_10(r1, &q2, &rem2, &rem2lo);
+                r2 = (rem2 + rem2lo + r0) / 10.0;
+                pbw_twosum(q1, q2, &s1, &s0);
+                pbw_twosum(s1, r2, &n1, &n0);
+                hi = n1;
+                lo = s0 + n0;
+                if (hi == 0.0 && lo == 0.0) {
+                    break;
+                }
+            }
+        } else {
+            for (k = 0; k < scale; k++) {
+                /* Exact x10: powers of two never round (an overflow verdict
+                 * stays correct: the true value overflows too). */
+                double s1 = hi * 8.0;
+                double s2 = hi * 2.0;
+                double t1, t0, l10, u1, u0, v0, n1, n0;
+
+                pbw_twosum(s1, s2, &t1, &t0);
+                l10 = lo * 10.0;
+                pbw_twosum(t1, l10, &u1, &u0);
+                v0 = u0 + t0;
+                pbw_twosum(u1, v0, &n1, &n0);
+                hi = n1;
+                lo = n0;
+                /* An overflowed step poisons the pair through inf - inf =
+                 * NaN, so catch either and report infinity (inputs here are
+                 * finite, and the true value overflows with them). */
+                if (!isfinite(hi)) {
+                    hi = HUGE_VAL;
+                    lo = 0.0;
+                    break;
+                }
             }
         }
-    } else {
-        for (k = 0; k < scale; k++) {
-            /* Exact x10: powers of two never round (an overflow verdict
-             * stays correct: the true value overflows too). */
-            double s1 = hi * 8.0;
-            double s2 = hi * 2.0;
-            double t1, t0, l10, u1, u0, v0, n1, n0;
-
-            pbw_twosum(s1, s2, &t1, &t0);
-            l10 = lo * 10.0;
-            pbw_twosum(t1, l10, &u1, &u0);
-            v0 = u0 + t0;
-            pbw_twosum(u1, v0, &n1, &n0);
-            hi = n1;
-            lo = n0;
-            /* An overflowed step poisons the pair through inf - inf =
-             * NaN, so catch either and report infinity (inputs here are
-             * finite, and the true value overflows with them). */
-            if (!isfinite(hi)) {
-                hi = HUGE_VAL;
-                lo = 0.0;
-                break;
-            }
+        if (pow2 != 0) {
+            v = pair_scale_round(hi, lo, pow2);
+        } else {
+            v = hi + lo;
         }
+        return neg ? -v : v;
     }
-    v = hi + lo;
-    return neg ? -v : v;
 }
 
 /* '.'-only %g: snprintf follows LC_NUMERIC, so a foreign locale may emit its

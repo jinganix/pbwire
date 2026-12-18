@@ -533,3 +533,190 @@ gc_collect_cycles();
 check($weakType->get() === null, 'Type/Field cycle is collected');
 
 echo "OK   $checks checks passed\n";
+
+/* ------------------------------------------------------- round-1 regressions */
+
+/* Embedded NUL bytes in a name must not truncate the lookup onto a
+ * different field/type in either build. */
+foreach ([
+    fn() => $ty->field("str\0junk"),
+    fn() => $schema->message("structtest.Scalars3\0junk"),
+    fn() => $ty->newMessage()->setString("str\0junk", 'x'),
+    fn() => $schema->service("x\0y"),
+    fn() => $schema->resolve("x\0y", 'Get'),
+] as $fn) {
+    try {
+        $fn();
+        check(false, 'NUL-containing name accepted');
+    } catch (Error) {
+        check(true, 'NUL-containing name rejected');
+    }
+}
+
+/* Limits validation is Pbwire\Error in both builds, and a null value
+ * means "absent" (the core default), not a rejection. */
+foreach ([['max_bytes' => -1], ['max_bytes' => 1.5], ['max_depth' => '3']] as $badLimits) {
+    try {
+        $ty->decode('', $badLimits);
+        check(false, 'invalid limits accepted: ' . json_encode($badLimits));
+    } catch (Error) {
+        check(true, 'invalid limits rejected as Error');
+    }
+}
+check($ty->decode('', ['max_bytes' => null]) instanceof \Pbwire\Message, 'null limit value means default');
+
+/* A directory is not a descriptor set in either build (the FFI wrapper
+ * used to read it as an empty set on some platforms). */
+try {
+    Schema::fromFile(__DIR__);
+    check(false, 'fromFile(directory) accepted');
+} catch (Error) {
+    check(true, 'fromFile(directory) rejected');
+}
+
+/* fromFile takes the same limits as fromBytes in both builds. */
+try {
+    Schema::fromFile($desc, ['max_bytes' => 4]);
+    check(false, 'fromFile max_bytes accepted');
+} catch (Error) {
+    check(true, 'fromFile max_bytes');
+}
+
+/* A cyclic PHP array against a recursive schema must fail at the depth
+ * cap, not recurse until the stack or memory gives out. */
+$nodeTy = Schema::fromFile(__DIR__ . '/data/node.desc')->message('pbwire.node.Node');
+$cyclic = ['name' => 'x'];
+$cyclic['child'] = &$cyclic;
+try {
+    $nodeTy->encodeArray($cyclic);
+    check(false, 'cyclic array accepted');
+} catch (Error $e) {
+    check(str_contains($e->getMessage(), 'nesting'), 'cyclic array rejected at the depth cap');
+}
+/* Referenced values (by-ref foreach, shared sub-arrays) are ordinary PHP
+ * arrays and must encode, in both builds. */
+$refVal = -5;
+$refArr = ['nums' => [&$refVal]];
+$refVal = 300;
+check($ty->encodeArray($refArr) === $ty->encodeArray(['nums' => [300]]), 'referenced scalar encodes');
+$refSub = ['name' => 'kid', 'value' => 42];
+check($ty->encodeArray(['inner' => &$refSub]) === $ty->encodeArray(['inner' => $refSub]), 'referenced sub-array encodes');
+
+/* ...while a legitimately deep (but finite) nesting still encodes. */
+$deep = ['name' => 'leaf'];
+for ($i = 0; $i < 40; $i++) {
+    $deep = ['name' => "n$i", 'child' => $deep];
+}
+check(is_string($nodeTy->encodeArray($deep)), 'finite deep nesting encodes');
+
+/* An object materialized without its constructor must throw, not follow
+ * a null native pointer. */
+foreach ([\Pbwire\Type::class, \Pbwire\Field::class] as $cls) {
+    try {
+        /* The C extension's final internal classes refuse even this; the
+         * FFI wrapper's classes instantiate and must then throw on use. */
+        $bare = (new ReflectionClass($cls))->newInstanceWithoutConstructor();
+        $bare->name();
+        check(false, "uninitialized $cls accepted a call");
+    } catch (Throwable) {
+        check(true, "uninitialized $cls throws");
+    }
+}
+
+echo "OK   $checks checks passed\n";
+
+/* ------------------------------------------------------- round-2 regressions */
+
+/* Cloning a handle object must never free the original's native memory:
+ * the FFI clone throws at the clone, the C extension clone is
+ * uninitialized and throws on first use. The originals keep working. */
+$cloneMsg = $ty->newMessage();
+$cloneMsg->setString('tags', 'a')->setInt('i32', 5);
+$cloneVal = $cloneMsg->at('tags', 0);
+$cloneField = $ty->field('str');
+foreach ([
+    function () use ($schema) { $c = clone $schema; $c->message('structtest.Scalars3'); },
+    function () use ($ty) { $c = clone $ty; $c->name(); },
+    function () use ($cloneField) { $c = clone $cloneField; $c->name(); },
+    function () use ($cloneMsg) { $c = clone $cloneMsg; $c->encode(); },
+    function () use ($cloneVal) { $c = clone $cloneVal; $c->asString(); },
+] as $attempt) {
+    try {
+        $attempt();
+        check(false, 'cloned handle object accepted');
+    } catch (Throwable) {
+        check(true, 'cloned handle object rejected');
+    }
+    gc_collect_cycles();
+}
+check($ty->name() === 'structtest.Scalars3', 'original type survives clone attempts');
+check($cloneMsg->getInt('i32') === 5 && $cloneMsg->encode() !== '', 'original message survives clone attempts');
+check($cloneVal->asString() === 'a', 'original value survives clone attempts');
+check($schema->message('structtest.Scalars3')->name() === 'structtest.Scalars3', 'original schema survives clone attempts');
+
+/* A bare Field (unserialized, never initialized) passed as an argument
+ * must throw, not silently no-op in the C extension. */
+$bareField = unserialize('O:12:"Pbwire\\Field":0:{}');
+check($bareField instanceof \Pbwire\Field, 'bare field materialized');
+foreach ([
+    fn() => $ty->newMessage()->setString($bareField, 'x'),
+    fn() => $ty->nestedType($bareField),
+    fn() => $ty->isMessageField($bareField),
+] as $attempt) {
+    try {
+        $attempt();
+        check(false, 'bare field accepted as argument');
+    } catch (Throwable) {
+        check(true, 'bare field rejected as argument');
+    }
+}
+
+/* anyPack's type url crosses as a C string in both builds: an embedded
+ * NUL must reject instead of silently packing the truncated url. */
+try {
+    $adv->message('google.protobuf.Any')->anyPack("type\0x", '');
+    check(false, 'anyPack NUL url accepted');
+} catch (Error) {
+    check(true, 'anyPack NUL url rejected');
+}
+
+/* A referenced limit value is an ordinary PHP int in both builds. */
+$limitN = 1000000;
+check($ty->decode('', ['max_bytes' => &$limitN]) instanceof \Pbwire\Message, 'referenced limit value accepted');
+
+/* An empty path is this binding's Error in both builds, not a ValueError
+ * leaking out of the FFI wrapper's filesystem calls. */
+try {
+    Schema::fromFile('');
+    check(false, 'fromFile empty path accepted');
+} catch (Error) {
+    check(true, 'fromFile empty path rejected as Error');
+}
+
+/* decodeArray caps nesting like encodeArray and like the C extension:
+ * an 80-deep payload the core accepts fails at the array boundary. */
+$deepWireMsg = $nodeTy->newMessage();
+$cursor = $deepWireMsg;
+$cursor->setString('name', 'n0');
+for ($i = 1; $i < 80; $i++) {
+    $cursor = $cursor->setMessage('child');
+    $cursor->setString('name', "n$i");
+}
+try {
+    $nodeTy->decodeArray($deepWireMsg->encode());
+    check(false, 'decodeArray past the depth cap accepted');
+} catch (Error $e) {
+    check(str_contains($e->getMessage(), 'nesting'), 'decodeArray past the depth cap rejected');
+}
+check(is_array($nodeTy->decodeArray($nodeTy->encodeArray($deep))), 'decodeArray within the depth cap');
+
+/* A NUL byte in the path is the binding's Error in both builds (the C
+ * extension's Z_PARAM_PATH would otherwise leak a Zend ValueError). */
+try {
+    Schema::fromFile($desc . "\0junk");
+    check(false, 'fromFile NUL path accepted');
+} catch (Error) {
+    check(true, 'fromFile NUL path rejected as Error');
+}
+
+echo "OK   $checks checks passed\n";

@@ -353,6 +353,15 @@ testErrors(void)
     CHECK([error.localizedDescription rangeOfString:@"malformed"].location !=
           NSNotFound);
 
+    /* A nil path is an error, not an NSInvalidArgumentException from
+     * Foundation (which would take down the host process). */
+    error = nil;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wnonnull"
+    CHECK([PBWSchema schemaFromFile:nil error:&error] == nil);
+#pragma clang diagnostic pop
+    CHECK(error.code == PBW_ERR_INVALID);
+
     /* Schema error: a file that does not exist. */
     error = nil;
     CHECK([PBWSchema schemaFromFile:@"/nonexistent/probe.desc" error:&error] == nil);
@@ -459,6 +468,17 @@ testRepeatedHelpers(void)
     CHECK(![probe setValue:@(1) forField:@"nums" error:&error]);
     CHECK([probe setValues:nil forField:@"nums" error:&error]);
     CHECK([[probe valuesForField:@"nums"] count] == 0);
+    /* addValue:nil is an error, not a clear: the items stay put. */
+    NSArray *pair = @[ @(1), @(2) ];
+
+    CHECK([probe setValues:pair forField:@"nums" error:&error]);
+    error = nil;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wnonnull"
+    CHECK(![probe addValue:nil forField:@"nums" error:&error]);
+#pragma clang diagnostic pop
+    CHECK(error.code == PBW_ERR_INVALID);
+    CHECK([[probe valuesForField:@"nums"] count] == 2);
     NSArray *two = @[ @(4), @(6) ];
     CHECK([probe setValues:two forField:@"nums" error:&error]);
     wire = [probe encode:&error];
@@ -1085,6 +1105,332 @@ testConcurrency(void)
     concShared = nil;
 }
 
+/* An unsigned NSNumber must not wrap through longLongValue into a signed
+ * field (UINT64_MAX read as -1 used to pass the int32 range check), and a
+ * negative signed NSNumber must not wrap into an unsigned field. */
+static void
+testNumberRange(void)
+{
+    PBWSchema *schema = loadSchema();
+    PBWMessage *probe;
+    NSError *error = nil;
+
+    if (schema == nil) {
+        return;
+    }
+    probe = [schema messageByName:@"pbwobjc.Probe"];
+    CHECK(probe != nil);
+
+    CHECK(![probe setValue:@(18446744073709551615ULL) forField:@"i32" error:&error]);
+    CHECK(error.code == PBW_ERR_TYPE);
+    CHECK(![probe hasField:@"i32"]);
+    CHECK(![probe setValue:@(4000000000U) forField:@"i32" error:&error]);
+    CHECK(error.code == PBW_ERR_TYPE);
+    CHECK(![probe setValue:@18446744073709551615ULL forField:@"i64" error:&error]);
+    CHECK(error.code == PBW_ERR_TYPE);
+    CHECK(![probe setValue:@(-1) forField:@"u64" error:&error]);
+    CHECK(error.code == PBW_ERR_TYPE);
+    CHECK(![probe setValue:@(-5) forField:@"u32" error:&error]);
+    CHECK(error.code == PBW_ERR_TYPE);
+    /* A floating-point NSNumber must not truncate into an integer field:
+     * @1.9 stored 1 and @-0.9 for a uint32 stored 0, both reporting
+     * success. Even an integral double is rejected (use an integer
+     * NSNumber). */
+    error = nil;
+    CHECK(![probe setValue:@1.9 forField:@"i32" error:&error]);
+    CHECK(error.code == PBW_ERR_TYPE);
+    CHECK(![probe hasField:@"i32"]);
+    error = nil;
+    CHECK(![probe setValue:@(-0.9) forField:@"u32" error:&error]);
+    CHECK(error.code == PBW_ERR_TYPE);
+    error = nil;
+    CHECK(![probe setValue:@(2.0) forField:@"i64" error:&error]);
+    CHECK(error.code == PBW_ERR_TYPE);
+    /* The same magnitudes in range still land. */
+    CHECK([probe setValue:@(9223372036854775807ULL) forField:@"i64" error:&error]);
+    CHECK_NUMBER([probe valueForField:@"i64"], @9223372036854775807LL);
+    CHECK([probe setValue:@(4000000000U) forField:@"u32" error:&error]);
+    CHECK_NUMBER([probe valueForField:@"u32"], @(4000000000U));
+}
+
+/* Clearing a nested field frees its subtree: a view handed out earlier
+ * must read as absent and fail to encode, not follow the freed tree. */
+static void
+testStaleView(void)
+{
+    PBWSchema *schema = loadSchema();
+    PBWMessage *probe;
+    PBWMessage *inner;
+    PBWMessage *fresh;
+    NSError *error = nil;
+
+    if (schema == nil) {
+        return;
+    }
+    probe = [schema messageByName:@"pbwobjc.Probe"];
+    inner = [probe addMessageForField:@"inner" error:&error];
+    CHECK(inner != nil);
+    CHECK([inner setValue:@"label" forField:@"label" error:&error]);
+    CHECK([inner setValue:@9 forField:@"n" error:&error]);
+    CHECK([probe setValue:nil forField:@"inner" error:&error]);
+    /* The held view is dead now: no reads, no writes, no encode. */
+    CHECK(![inner hasField:@"label"]);
+    CHECK([inner valueForField:@"label"] == nil);
+    CHECK([inner valueForField:@"n"] == nil);
+    CHECK(![inner setValue:@"x" forField:@"label" error:&error]);
+    CHECK(error != nil);
+    error = nil;
+    CHECK([inner encode:&error] == nil);
+    CHECK(error != nil);
+    CHECK(error.code == PBW_ERR_INVALID);
+    /* The parent itself is fine and can grow a fresh nested message. */
+    fresh = [probe addMessageForField:@"inner" error:&error];
+    CHECK(fresh != nil);
+    CHECK([fresh setValue:@"new" forField:@"label" error:&error]);
+    CHECK_STRING([fresh valueForField:@"label"], @"new");
+    CHECK_STRING([[probe messageForField:@"inner"] valueForField:@"label"],
+                 @"new");
+    /* Even though the replacement nested message very likely reuses the
+     * freed allocation, the old view stays dead instead of aliasing it. */
+    CHECK([inner valueForField:@"label"] == nil);
+    CHECK(![inner hasField:@"label"]);
+}
+
+/* Two wrappers can view the same tree node (every atIndex: call makes a
+ * fresh one): clearing a nested field through one alias must retire
+ * views made through the other, or a recreated subtree reusing the freed
+ * address resurrects them as aliases of the new message. Uses the
+ * committed examples/addressbook.desc (AddressBook -> Person ->
+ * PhoneNumber) so no extra fixture is needed. */
+static void
+testStaleViewViaAlias(void)
+{
+    NSString *root = [[[[@(__FILE__) stringByDeletingLastPathComponent]
+        stringByDeletingLastPathComponent]
+        stringByDeletingLastPathComponent]
+        stringByDeletingLastPathComponent];
+    NSString *path =
+        [root stringByAppendingPathComponent:@"examples/addressbook.desc"];
+    NSError *error = nil;
+    PBWSchema *schema = [PBWSchema schemaFromFile:path error:&error];
+    PBWMessage *book;
+    PBWMessage *person;
+    PBWMessage *personA;
+    PBWMessage *personB;
+    PBWMessage *phone;
+    PBWMessage *fresh;
+
+    CHECK(schema != nil);
+    if (schema == nil) {
+        return;
+    }
+    book = [schema messageByName:@"tutorial.AddressBook"];
+    person = [book addMessageForField:@"people" error:&error];
+    CHECK(person != nil);
+    CHECK([person setValue:@"bob" forField:@"name" error:&error]);
+    CHECK([person setValue:@7 forField:@"id" error:&error]);
+    phone = [person addMessageForField:@"phones" error:&error];
+    CHECK(phone != nil);
+    CHECK([phone setValue:@"111" forField:@"number" error:&error]);
+
+    personA = [book valueForField:@"people" atIndex:0];
+    personB = [book valueForField:@"people" atIndex:0];
+    CHECK(personA != nil && personB != nil && personA != personB);
+    phone = [personA valueForField:@"phones" atIndex:0];
+    CHECK_STRING([phone valueForField:@"number"], @"111");
+
+    /* Clear and recreate the phones list through the other alias. */
+    CHECK([personB setValues:nil forField:@"phones" error:&error]);
+    fresh = [personB addMessageForField:@"phones" error:&error];
+    CHECK(fresh != nil);
+    CHECK([fresh setValue:@"222" forField:@"number" error:&error]);
+    CHECK_STRING([[personA valueForField:@"phones" atIndex:0]
+                     valueForField:@"number"],
+                 @"222");
+    /* The held phone view is dead, not an alias of the new phone. */
+    CHECK([phone valueForField:@"number"] == nil);
+    CHECK(![phone hasField:@"number"]);
+    error = nil;
+    CHECK([phone encode:&error] == nil);
+    CHECK(error.code == PBW_ERR_INVALID);
+}
+
+/* On a read-only (context-decoded) message the core refuses a clear
+ * silently, so clearing through the binding must fail loudly. */
+static void
+testContextReadonlyClears(void)
+{
+    PBWSchema *schema = loadSchema();
+    PBWMessage *probe;
+    PBWMessage *held;
+    PBWContext *ctx;
+    NSData *wire;
+    NSError *error = nil;
+
+    if (schema == nil) {
+        return;
+    }
+    probe = filledProbe(schema);
+    CHECK([probe setEntries:@{@"k" : [probe messageForField:@"inner"]}
+                   forField:@"msg_attrs"
+                      error:&error]);
+    wire = [probe encode:&error];
+    CHECK(wire != nil);
+    ctx = [[PBWContext alloc] init];
+    held = [probe decode:wire withContext:ctx error:&error];
+    CHECK(held != nil);
+    CHECK([held hasField:@"text"]);
+    PBWMessage *heldValue =
+        [held entriesForField:@"msg_attrs"][@"k"];
+
+    CHECK_STRING([heldValue valueForField:@"label"], @"nested");
+    /* A failed write on the read-only tree must not retire held views:
+     * the core changed nothing, so the data is still there to read. */
+    error = nil;
+    CHECK(![held setEntries:@{@"k" : [held messageForField:@"inner"]}
+                   forField:@"msg_attrs"
+                      error:&error]);
+    CHECK(error.code == PBW_ERR_INVALID);
+    CHECK_STRING([heldValue valueForField:@"label"], @"nested");
+
+    error = nil;
+    CHECK(![held setValue:nil forField:@"text" error:&error]);
+    CHECK(error.code == PBW_ERR_INVALID);
+    CHECK([held hasField:@"text"]);
+    error = nil;
+    CHECK(![held setValues:nil forField:@"nums" error:&error]);
+    CHECK(error.code == PBW_ERR_INVALID);
+    error = nil;
+    CHECK(![held setEntries:nil forField:@"attrs" error:&error]);
+    CHECK(error.code == PBW_ERR_INVALID);
+}
+
+/* A pool must not absorb a context it did not hand out (the freelist
+ * would hold a workspace its standalone wrapper later frees), and
+ * dropping an acquired wrapper returns its context to the pool. */
+static void
+testPoolOwnership(void)
+{
+    PBWPool *pool = [[PBWPool alloc] initWithMaxIdle:2 retainCap:0];
+    PBWPool *other = [[PBWPool alloc] initWithMaxIdle:2 retainCap:0];
+    PBWContext *standalone = [[PBWContext alloc] init];
+    PBWContext *mine;
+
+    CHECK(pool != nil && other != nil && standalone != nil);
+    [pool releaseContext:standalone];
+    CHECK([pool idleCount] == 0);
+    /* Untouched: still live and usable by its owner. */
+    CHECK(standalone.usedBytes == 0);
+    [standalone reset];
+
+    mine = [pool acquire];
+    CHECK(mine != nil);
+    [other releaseContext:mine];
+    CHECK([other idleCount] == 0);
+    CHECK(mine.usedBytes == 0); /* still ours, releasable to the real pool */
+    [pool releaseContext:mine];
+    CHECK([pool idleCount] == 1);
+    mine = nil;
+
+    /* Dropping an acquired wrapper without releasing returns the
+     * workspace instead of leaking it outside every freelist. */
+    @autoreleasepool {
+        PBWContext *dropped = [pool acquire];
+
+        CHECK(dropped != nil);
+        CHECK([pool idleCount] == 0);
+        dropped = nil;
+    }
+    CHECK([pool idleCount] == 1);
+}
+
+/* entriesForField: returns PBWMessage values for a message-valued map;
+ * setEntries: must accept them back (the round trip used to fail with
+ * "use addMessageForField:", which a map entry cannot be reached by). */
+static void
+testMapMessageValues(void)
+{
+    PBWSchema *schema = loadSchema();
+    PBWMessage *inner;
+    PBWMessage *probe;
+    PBWMessage *back;
+    PBWMessage *valueView;
+    NSData *wire;
+    NSDictionary *entries;
+    NSError *error = nil;
+
+    if (schema == nil) {
+        return;
+    }
+    inner = [schema messageByName:@"pbwobjc.Inner"];
+    CHECK(inner != nil);
+    CHECK([inner setValue:@"x" forField:@"label" error:&error]);
+    CHECK([inner setValue:@3 forField:@"n" error:&error]);
+
+    probe = [schema messageByName:@"pbwobjc.Probe"];
+    CHECK([probe setEntries:@{@"k" : inner} forField:@"msg_attrs" error:&error]);
+    entries = [probe entriesForField:@"msg_attrs"];
+    CHECK(entries.count == 1);
+    CHECK_STRING([entries[@"k"] valueForField:@"label"], @"x");
+    CHECK_NUMBER([entries[@"k"] valueForField:@"n"], @3);
+    /* A non-message value for a message-valued map still fails. */
+    error = nil;
+    PBWMessage *wrong = [schema messageByName:@"pbwobjc.Probe"];
+
+    CHECK(![wrong setEntries:@{@"k" : @1} forField:@"msg_attrs" error:&error]);
+    CHECK(error.code == PBW_ERR_TYPE);
+
+    /* Wire round trip, then dictionary round trip through a fresh probe. */
+    wire = [probe encode:&error];
+    CHECK(wire != nil);
+    back = [probe decode:wire error:&error];
+    CHECK(back != nil);
+    entries = [back entriesForField:@"msg_attrs"];
+    CHECK_STRING([entries[@"k"] valueForField:@"label"], @"x");
+    PBWMessage *again = [schema messageByName:@"pbwobjc.Probe"];
+
+    CHECK([again setEntries:entries forField:@"msg_attrs" error:&error]);
+    CHECK([[again encode:&error] isEqualToData:wire]);
+    /* The same round trip on the message the entries came from: the
+     * values are views into the tree being cleared, so they must be
+     * snapshotted first (it used to fail stale and leave a placeholder
+     * entry with an empty value behind). */
+    CHECK([back setEntries:entries forField:@"msg_attrs" error:&error]);
+    CHECK_STRING([[back entriesForField:@"msg_attrs"][@"k"]
+                     valueForField:@"label"],
+                 @"x");
+    /* Clearing the map kills the value view handed out from it. */
+    valueView = entries[@"k"];
+    CHECK([back setEntries:nil forField:@"msg_attrs" error:&error]);
+    CHECK([valueView valueForField:@"label"] == nil);
+}
+
+/* Interior NULs must not truncate C-string lookups or length-blind
+ * parse calls into accepting a prefix of the real input. */
+static void
+testInteriorNul(void)
+{
+    PBWSchema *schema = loadSchema();
+    PBWMessage *probe;
+    NSString *nul = [NSString stringWithCharacters:(unichar[]){0} length:1];
+    NSString *json = [@"{}" stringByAppendingFormat:@"%@trailing", nul];
+    NSString *fieldName = [@"i32" stringByAppendingFormat:@"%@nums", nul];
+    NSError *error = nil;
+
+    if (schema == nil) {
+        return;
+    }
+    probe = [schema messageByName:@"pbwobjc.Probe"];
+    CHECK([probe parseJSONString:json error:&error] == nil);
+    CHECK(error != nil);
+    error = nil;
+    CHECK(![probe setValue:@1 forField:fieldName error:&error]);
+    CHECK(error.code == PBW_ERR_NOT_FOUND);
+    CHECK(![probe hasField:@"i32"]);
+    CHECK([schema messageByName:[@"pbwobjc.Probe"
+                                    stringByAppendingString:nul]] == nil);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1107,6 +1453,13 @@ main(int argc, char **argv)
         testLimits();
         testCoverSchema();
         testContextPool();
+        testNumberRange();
+        testStaleView();
+        testStaleViewViaAlias();
+        testContextReadonlyClears();
+        testPoolOwnership();
+        testMapMessageValues();
+        testInteriorNul();
         testConcurrency();
 
         if (failures == 0) {

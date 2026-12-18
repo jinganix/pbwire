@@ -75,7 +75,10 @@ pub struct Tag {
 
 impl Tag {
     pub fn new(fnum: u32, wt: u8) -> Tag {
-        let mut tag = fnum as u64 * 8 + wt as u64;
+        // Truncate to a u32 tag (the reference reader's rule): a field number
+        // past the protobuf max then still fits the five-byte buffer instead
+        // of indexing past it.
+        let mut tag = (fnum as u64 * 8 + wt as u64) as u32 as u64;
         let mut bytes = [0u8; 5];
         let mut n = 0;
         while tag > 0x7f {
@@ -562,6 +565,14 @@ mod tests {
         assert_eq!(w.len(), 10);
         let mut r = Reader::new(&w);
         assert_eq!(r.r_var64().unwrap(), i64::MIN as u64);
+    }
+
+    #[test]
+    fn tag_new_never_overruns_its_buffer() {
+        // A field number past the protobuf max truncates to a u32 tag rather
+        // than indexing past the five-byte buffer.
+        assert_eq!(Tag::new(u32::MAX, 0).as_slice().len(), 5);
+        assert_eq!(Tag::new(536_870_911, 2).as_slice().len(), 5);
     }
 
     #[test]

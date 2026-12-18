@@ -31,6 +31,23 @@ final class PbwireTests: XCTestCase {
         XCTAssertThrowsError(try ty.decode(wire, maxDepth: -1))
     }
 
+    func testOversizedFileRejectedBySize() throws {
+        // The 1 MiB cap fires on the file size before the file is read whole;
+        // a negative cap is rejected up front as well.
+        let path = NSTemporaryDirectory() + "pbwire-oversized-\(UUID().uuidString).desc"
+        FileManager.default.createFile(atPath: path, contents: nil)
+        let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
+        try handle.truncate(atOffset: (1 << 20) + 1)
+        try handle.close()
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        XCTAssertThrowsError(try Schema(contentsOfFile: path)) { error in
+            XCTAssertEqual((error as? PbwireError)?.status, 5) // PBW_ERR_LIMIT
+        }
+        XCTAssertThrowsError(try Schema(contentsOfFile: Self.fixture, maxBytes: -1)) { error in
+            XCTAssertEqual((error as? PbwireError)?.status, 1) // PBW_ERR_INVALID
+        }
+    }
+
     func testSchemaLoad() throws {
         let schema = try loadSchema()
         XCTAssertNotNil(schema.message("pbwswift.Probe"))
@@ -179,6 +196,9 @@ final class PbwireTests: XCTestCase {
         XCTAssertEqual(message.at("tags", 1), .string("bb"))
         XCTAssertEqual(message.at("nums", 1), .int(-5))
         XCTAssertNil(message.at("tags", 2))
+        // A negative index reads as absent; it must not trap converting to
+        // the C `size_t` parameter.
+        XCTAssertNil(message.at("tags", -1))
 
         let decoded = try message.decode(try message.encode())
         XCTAssertEqual(decoded.count("tags"), 2)

@@ -6,8 +6,8 @@
  * embedded in the generated Java code; no .desc file is read.
  *
  * Run it after bindings/kotlin/build.sh:
- *   java --enable-native-access=ALL-UNNAMED -Dpbwire.library=... \
- *        -cp out/pbwire.jar RoundtripKt ../../examples/addressbook.bin
+ *   java -cp out/pbwire.jar:out/java-classes RoundtripKt \
+ *        ../../examples/addressbook.bin   (from bindings/kotlin, see build.sh)
  */
 
 import java.nio.file.Files

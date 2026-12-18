@@ -204,12 +204,10 @@ final class Lib
         }
         $v = $limits[$key];
         if (!is_int($v)) {
-            throw new \InvalidArgumentException(
-                "pbwire: limits['$key'] must be an integer");
+            throw new Error("pbwire: limits['$key'] must be an integer");
         }
         if ($v < 0 || $v > $max) {
-            throw new \InvalidArgumentException(
-                "pbwire: limits['$key'] must be between 0 and $max");
+            throw new Error("pbwire: limits['$key'] must be between 0 and $max");
         }
 
         return $v;
@@ -252,8 +250,32 @@ final class Schema
         $this->handle = $handle;
     }
 
+    /* A clone would copy the native handle without taking a reference, so
+     * the clone's destructor would free the schema under the original.
+     * Neutralize this copy first: the destructor still runs on it when the
+     * exception propagates, and must find nothing to release. */
+    public function __clone()
+    {
+        $this->handle = null;
+        $this->refs = 0;
+        $this->closed = true;
+        throw new Error('pbwire: cloning a Schema is not supported');
+    }
+
     public static function fromFile(string $path, ?array $limits = null): self
     {
+        /* Empty/NUL paths throw a ValueError from the filesystem functions
+         * below instead of this binding's Error (the C extension rejects
+         * both, the empty one with an Error already). */
+        if ($path === '' || str_contains($path, "\0")) {
+            throw new Error("pbwire: cannot read $path");
+        }
+        /* A directory reads as an empty descriptor set on some platforms
+         * (an empty schema that fails later with a confusing message);
+         * refuse it up front like the C extension's fread error does. */
+        if (is_dir($path)) {
+            throw new Error("pbwire: cannot read $path");
+        }
         $bytes = @file_get_contents($path);
 
         if ($bytes === false) {
@@ -309,6 +331,9 @@ final class Schema
     /** One service with its methods and streaming flags; throws when unknown. */
     public function service(string $name): array
     {
+        if (str_contains($name, "\0")) {
+            throw new Error('service name must not contain NUL bytes');
+        }
         $ffi = Lib::ffi();
         $svc = $ffi->pbw_schema_service_find($this->cdata(), $name);
         if ($svc === null) {
@@ -337,18 +362,27 @@ final class Schema
      * the service or the method is unknown. */
     public function resolve(string $service, string $method): array
     {
+        if (str_contains($service, "\0") || str_contains($method, "\0")) {
+            throw new Error('service and method names must not contain NUL bytes');
+        }
         $ffi = Lib::ffi();
-        $in = Lib::newSlot('void*[1]');
-        $out = Lib::newSlot('void*[1]');
-        $status = $ffi->pbw_service_resolve($this->cdata(), $service, $method, FFI::addr($in[0]), FFI::addr($out[0]));
+        /* One reused two-slot array: fresh newSlot('void*[1]') out-slots
+         * leak ~120 bytes each through FFI::addr() (see Lib::slot), and
+         * resolve() is on the per-request routing path. The call is
+         * synchronous, so sharing the slot is safe; the descriptor
+         * pointers are copied out of it below. */
+        $both = Lib::slot('void*[2]');
+        $status = $ffi->pbw_service_resolve($this->cdata(), $service, $method, FFI::addr($both[0]), FFI::addr($both[1]));
         if ($status !== 0) {
             throw new Error("resolve $service/$method: " . Lib::errorText($status));
         }
-        if ($in[0] === null || $out[0] === null) {
+        $in = $both[0];
+        $out = $both[1];
+        if ($in === null || $out === null) {
             throw new Error("resolve $service/$method: no type returned");
         }
 
-        return ['input' => new Type($this, $in[0]), 'output' => new Type($this, $out[0])];
+        return ['input' => new Type($this, $in), 'output' => new Type($this, $out)];
     }
 
     /** Looks up a message by fully qualified name, e.g. "structtest.Scalars3". */
@@ -356,6 +390,9 @@ final class Schema
     {
         if ($this->closed) {
             throw new Error('schema is closed');
+        }
+        if (str_contains($fullName, "\0")) {
+            throw new Error('message type name must not contain NUL bytes');
         }
         $desc = Lib::ffi()->pbw_schema_find($this->cdata(), $fullName);
 
@@ -386,10 +423,10 @@ final class Schema
     /** @internal A Type drops its reference on destruction. */
     public function release(): void
     {
-        if ($this->refs <= 0) {
+        if (!isset($this->refs) || $this->refs <= 0) {
             return;
         }
-        if (--$this->refs === 0 && $this->handle !== null) {
+        if (--$this->refs === 0 && isset($this->handle) && $this->handle !== null) {
             Lib::ffi()->pbw_schema_free($this->handle);
             $this->handle = null;
         }
@@ -438,7 +475,21 @@ final class Type
 
     public function __destruct()
     {
-        $this->schema->release();
+        /* isset(), not a direct read: an object materialized without its
+         * constructor (reflection) has no schema to release, and reading
+         * the uninitialized typed property would fatal in the destructor. */
+        if (isset($this->schema)) {
+            $this->schema->release();
+        }
+    }
+
+    /* A clone copies the descriptor pointer without retaining the schema,
+     * so the clone's destructor would release a reference it never took
+     * and free the schema under the original Type. See Schema::__clone. */
+    public function __clone()
+    {
+        unset($this->schema, $this->desc, $this->fields, $this->ordered);
+        throw new Error('pbwire: cloning a Type is not supported');
     }
 
     public function name(): string
@@ -449,6 +500,9 @@ final class Type
     /** Resolves a field once and caches it: a set/get then costs one native call. */
     public function field(string $name): Field
     {
+        if (str_contains($name, "\0")) {
+            throw new Error('field name must not contain NUL bytes');
+        }
         if (!isset($this->fields[$name])) {
             $ptr = Lib::ffi()->pbw_descriptor_find_field_name($this->desc, $name);
 
@@ -522,7 +576,7 @@ final class Type
     public function decodeDelimited(string $wire, ?array $limits = null): array
     {
         $out = Lib::slot('void*[1]');
-        $used = Lib::newSlot('size_t');
+        $used = Lib::slot('size_t');
         if ($limits === null) {
             $status = Lib::ffi()->pbw_decode_delimited($this->desc, $wire, strlen($wire), FFI::addr($out[0]), FFI::addr($used));
         } else {
@@ -545,7 +599,7 @@ final class Type
     public function fromJson(string $json, bool $ignore = false, ?array $limits = null): Message
     {
         $ffi = Lib::ffi();
-        $opts = Lib::newSlot('pbw_json_parse_options');
+        $opts = Lib::slot('pbw_json_parse_options');
         $opts->ignore_unknown_fields = $ignore ? 1 : 0;
         $out = Lib::slot('void*[1]');
         if ($limits === null) {
@@ -589,6 +643,11 @@ final class Type
     /** Packs already-encoded bytes into a new google.protobuf.Any tree. */
     public function anyPack(string $typeUrl, string $payload): Message
     {
+        /* The url crosses as a C string: an embedded NUL would silently
+         * truncate it instead of packing the url the caller passed. */
+        if (str_contains($typeUrl, "\0")) {
+            throw new Error('type url must not contain NUL bytes');
+        }
         $out = Lib::slot('void*[1]');
         $status = Lib::ffi()->pbw_any_pack($this->desc, $typeUrl, $payload, strlen($payload), FFI::addr($out[0]));
 
@@ -683,7 +742,7 @@ final class Type
         $msg = $this->decode($wire, $limits);
 
         try {
-            return self::messageToArray($msg, $this);
+            return self::messageToArray($msg, $this, 0);
         } finally {
             $msg->close();
         }
@@ -714,8 +773,14 @@ final class Type
         return $this->ordered = $out;
     }
 
-    private static function fillArray(Message $msg, self $type, array $message): void
+    private static function fillArray(Message $msg, self $type, array $message, int $depth = 0): void
     {
+        /* A cyclic array against a recursive schema recurses without bound
+         * here; cap it like the C extension's array walk (64) so hostile
+         * input fails with an exception instead of exhausting the stack. */
+        if ($depth > 64) {
+            throw new Error('nesting limit exceeded');
+        }
         foreach ($message as $key => $_) {
             if (!is_string($key) || $key === '') {
                 throw new Error('message arrays need string field names');
@@ -758,7 +823,7 @@ final class Type
                             throw new Error("field $name: expected a nested array");
                         }
 
-                        self::fillArray($msg->setMessage($field), $sub, $item);
+                        self::fillArray($msg->setMessage($field), $sub, $item, $depth + 1);
                     }
                 } else {
                     foreach ($value as $item) {
@@ -781,7 +846,7 @@ final class Type
                 }
 
                 $msg->clear($field);
-                self::fillArray($msg->setMessage($field), $sub, $value);
+                self::fillArray($msg->setMessage($field), $sub, $value, $depth + 1);
             } else {
                 self::setScalar($msg, $field, $value);
             }
@@ -911,8 +976,14 @@ final class Type
         return ($hi << 32) | $lo;
     }
 
-    private static function messageToArray(Message $msg, self $type): array
+    private static function messageToArray(Message $msg, self $type, int $depth): array
     {
+        /* Same 64 cap as the C extension's array decode (and the encode
+         * walk above): a 65..100-deep wire payload the core accepts must
+         * fail identically in both builds instead of recursing here. */
+        if ($depth > 64) {
+            throw new Error('nesting limit exceeded');
+        }
         $out = [];
 
         foreach ($type->fieldsInOrder() as $field) {
@@ -935,7 +1006,7 @@ final class Type
                         if ($child === null) {
                             throw new Error("field $name: no message item");
                         }
-                        $list[] = self::messageToArray($child, $sub);
+                        $list[] = self::messageToArray($child, $sub, $depth + 1);
                     }
                 } else {
                     for ($i = 0; $i < $count; $i++) {
@@ -964,7 +1035,7 @@ final class Type
                 if ($sub === null || $child === null) {
                     throw new Error("field $name: no nested message");
                 }
-                $out[$name] = self::messageToArray($child, $sub);
+                $out[$name] = self::messageToArray($child, $sub, $depth + 1);
             } else {
                 $out[$name] = self::scalarFromMessage($msg, $field);
             }
@@ -1035,6 +1106,15 @@ final class Field
         $this->type = $type;
     }
 
+    /* Handle objects are not cloneable in the C extension either (its
+     * clone is uninitialized); forbid it here instead of copying the
+     * native field pointer into a second owner. See Schema::__clone. */
+    public function __clone()
+    {
+        unset($this->ptr, $this->type);
+        throw new Error('pbwire: cloning a Field is not supported');
+    }
+
     public function name(): string
     {
         return (string) Lib::ffi()->pbw_field_name($this->ptr);
@@ -1091,6 +1171,18 @@ final class Message
         $this->ctx = $ctx;
     }
 
+    /* A clone would copy the tree/ctx pointers the original owns, so the
+     * clone's destructor would free them under the original. Neutralize
+     * this copy first (see Schema::__clone). */
+    public function __clone()
+    {
+        $this->handle = null;
+        $this->ctx = null;
+        $this->parent = null;
+        $this->owned = false;
+        throw new Error('pbwire: cloning a Message is not supported');
+    }
+
     /** @internal */
     public static function root(Type $type, CData $handle, ?CData $ctx = null): self
     {
@@ -1111,8 +1203,10 @@ final class Message
     /** A value constructor that builds into the message's arena when it has one. */
     private function newUint(int $bits): mixed
     {
+        /* Check before allocating: a rejected value stays caller-owned, and
+         * allocating first would leak it when an ancestor is closed. */
+        $this->cdata();
         if ($this->ctx !== null) {
-            $this->cdata(); /* throws when an ancestor already closed */
             return Lib::ffi()->pbw_value_new_uint_ctx($this->ctx, $bits);
         }
 
@@ -1122,8 +1216,8 @@ final class Message
     /** Bytes builder with explicit length, so embedded NULs survive. */
     private function newBytes(string $value): mixed
     {
+        $this->cdata(); /* throws when an ancestor already closed */
         if ($this->ctx !== null) {
-            $this->cdata(); /* throws when an ancestor already closed */
             return Lib::ffi()->pbw_value_new_bytes_ctx($this->ctx, $value, strlen($value));
         }
 
@@ -1143,14 +1237,17 @@ final class Message
 
     public function setFloat(Field|string $field, float $value): self
     {
-        $bits = unpack('L', pack('f', $value))[1];
+        /* 'g'/'V' are little-endian regardless of host order: the core
+         * stores the IEEE bits as a uint32 integer value. */
+        $bits = unpack('V', pack('g', $value))[1];
 
         return $this->store($this->resolve($field), $this->newUint($bits));
     }
 
     public function setDouble(Field|string $field, float $value): self
     {
-        $bits = unpack('Q', pack('d', $value))[1];
+        /* 'e'/'P' are little-endian regardless of host order (see setFloat). */
+        $bits = unpack('P', pack('e', $value))[1];
 
         return $this->store($this->resolve($field), $this->newUint($bits));
     }
@@ -1536,6 +1633,9 @@ final class Message
 
     public function close(): void
     {
+        if (!isset($this->handle)) {
+            return; /* uninitialized (reflection) or already closed */
+        }
         if ($this->parent === null && $this->ctx !== null) {
             /* Context-built root: freeing the context releases the whole
              * tree at once. A nested view inherits the context to build
@@ -1575,6 +1675,14 @@ final class Value
         private Message $owner,
         private ?Type $type,
     ) {
+    }
+
+    /* See Schema::__clone: a copied value pointer must not outlive the
+     * owner copy it was cloned from. */
+    public function __clone()
+    {
+        unset($this->ptr, $this->owner, $this->type);
+        throw new Error('pbwire: cloning a Value is not supported');
     }
 
     /** The value pointer, after proving its owner is still live. */

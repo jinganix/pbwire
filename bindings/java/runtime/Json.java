@@ -2,6 +2,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -88,6 +89,12 @@ public final class Json {
             upper = false;
         }
         return sb.toString();
+    }
+
+    /** The descriptor's explicit json_name wins over the computed spelling. */
+    private static String jsonName(GenericCodec.Field f) {
+        return f.jsonName == null || f.jsonName.isEmpty()
+                ? jsonName(f.fieldName) : f.jsonName;
     }
 
     /** protoc's ToCamelCase with a lowercased first letter: the parse spelling. */
@@ -328,7 +335,7 @@ public final class Json {
 
     private static String keyName(GenericCodec.Field f) {
         return f.extension && f.fullName != null
-                ? "[" + f.fullName + "]" : jsonName(f.fieldName);
+                ? "[" + f.fullName + "]" : jsonName(f);
     }
 
     /** Whether a field prints: proto3 drops defaults, presence prints. */
@@ -1336,7 +1343,7 @@ public final class Json {
             }
             if (kind == JK_STR) {
                 String t = parseString();
-                String lower = t.toLowerCase();
+                String lower = t.toLowerCase(Locale.ROOT);
                 if (lower.equals("true") || lower.equals("1")
                         || lower.equals("t") || lower.equals("y")
                         || lower.equals("yes")) {
@@ -1381,7 +1388,7 @@ public final class Json {
         /** strtod semantics: specials either spelling, then a full-consume parse. */
         private double atodSpecial(String text) {
             String u = text.trim();
-            String lower = u.toLowerCase();
+            String lower = u.toLowerCase(Locale.ROOT);
             String body = lower;
             boolean neg = false;
             if (body.startsWith("-")) {
@@ -1560,7 +1567,7 @@ public final class Json {
             }
             for (int s = 0; s < def.fields.length; s++) {
                 GenericCodec.Field f = def.fields[s];
-                if (!f.extension && jsonName(f.fieldName).equals(key)) {
+                if (!f.extension && jsonName(f).equals(key)) {
                     return s;
                 }
             }

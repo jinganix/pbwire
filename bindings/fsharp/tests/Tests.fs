@@ -26,6 +26,13 @@ let throws op =
     with :? PbwireException ->
         true
 
+let argNull op =
+    try
+        op ()
+        false
+    with :? ArgumentNullException ->
+        true
+
 let rejects op (expected: string) =
     try
         op ()
@@ -279,7 +286,8 @@ let main argv =
     check (Pbwire.getFloat decoded "f64" = -123456.789) "f64"
     check (Pbwire.getInt64 decoded "color" = 2L) "color"
     check (Pbwire.getInt64 decoded "opt_i32" = -7L) "opt_i32"
-    check (Pbwire.has decoded "opt_str" && not (ty.NewMessage().Has "i32")) "presence"
+    use fresh = ty.NewMessage()
+    check (Pbwire.has decoded "opt_str" && not (fresh.Has "i32")) "presence"
     check (Pbwire.count decoded "nums" = 3) "nums count"
     check ((Pbwire.at decoded "nums" 1 |> Option.map (fun v -> v.AsLong())) = Some -5L) "nums[1]"
     check ((Pbwire.at decoded "tags" 1 |> Option.bind asStringOpt) = Some "bb") "tags[1]"
@@ -305,6 +313,16 @@ let main argv =
     check (throws (fun () -> Pbwire.parse ty [| 0x80uy |] |> ignore)) "truncated tag accepted"
     check (throws (fun () -> Pbwire.messageType schema "structtest.Nope" |> ignore)) "unknown message accepted"
     check (throws (fun () -> ty.Field "nope" |> ignore)) "unknown field accepted"
+
+    // Null wire/bytes are caller errors, never a silently empty message, and
+    // a throwing `build` initializer propagates (its message is disposed).
+    check (match Pbwire.tryParse ty (Unchecked.defaultof<byte[]>) with Error _ -> true | Ok _ -> false) "null wire parsed as empty message"
+    check (argNull (fun () -> Pbwire.parse ty (Unchecked.defaultof<byte[]>) |> ignore)) "null wire not refused"
+    check (argNull (fun () -> Pbwire.schemaBytes (Unchecked.defaultof<byte[]>) |> ignore)) "null descriptor bytes not refused"
+    check (throws (fun () -> Pbwire.build ty (fun msg -> msg.Set("nope", 1L) |> ignore) |> ignore)) "throwing build init swallowed"
+    check (Pbwire.at decoded "nums" 99 = None) "at past the end is not None"
+    check (Pbwire.at decoded "nums" -1 = None) "at with a negative index is not None"
+    check (throws (fun () -> Pbwire.serviceAt schema 0 |> ignore)) "serviceAt past the end accepted"
 
     // The cases a binding can get wrong even when the core is right: payloads
     // with embedded NULs / invalid UTF-8, non-ASCII text, a negative enum, an
@@ -354,10 +372,12 @@ let main argv =
     check (Pbwire.has edgeBack "maybe" && Pbwire.tryString edgeBack "maybe" = Some "") "optional present and empty"
     check (Pbwire.has edgeBack "pick_str" && not (Pbwire.has edgeBack "pick_num")) "oneof keeps only the last member"
     check (edgeBack.Encode() = edgeOracle) "edge decode -> encode is byte-exact"
+    check (argNull (fun () -> Pbwire.setAll edgeBack [ "raw", Bytes (Unchecked.defaultof<byte[]>) ] |> ignore)) "null bytes value not refused"
     printfn "OK   edge payload: bytes, UTF-8, negative enum, empty elements, oneof"
 
     // A default message is zero bytes both ways.
-    check (edgeTy.NewMessage().Encode().Length = 0) "empty message encodes to zero bytes"
+    use emptyMsg = edgeTy.NewMessage()
+    check (emptyMsg.Encode().Length = 0) "empty message encodes to zero bytes"
     use emptyDecoded = Pbwire.parse edgeTy [||]
     check (emptyDecoded.Encode().Length = 0) "empty wire decodes and re-encodes to zero bytes"
     check (not (Pbwire.has emptyDecoded "text")) "empty message has no fields"

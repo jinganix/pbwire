@@ -144,7 +144,16 @@ Object? toJs(Field f, Object? v) {
 }
 
 /// A plain map: proto field names, BigInt for 64-bit, nested maps.
-Map<String, Object?> toObject(Msg m) {
+Map<String, Object?> toObject(Msg m) => _toObject(m, 0);
+
+/// Depth-capped twin: a hand-built cyclic Msg (the slots are public) would
+/// otherwise recurse to a stack overflow; decoded trees are already within
+/// the cap, so this only rejects cycles and over-deep hand-built trees,
+/// like encode does.
+Map<String, Object?> _toObject(Msg m, int depth) {
+  if (depth > maxDepth) {
+    throw CoreError('nesting exceeds $maxDepth', 4);
+  }
   final def = m.def;
   final out = <String, Object?>{};
   for (var s = 0; s < def.fields.length; s++) {
@@ -162,14 +171,14 @@ Map<String, Object?> toObject(Msg m) {
       for (var i = 0; i < arr.length; i++) {
         final item = arr[i];
         list[i] = (f.kind == K.message || f.kind == K.group) && item is Msg
-            ? toObject(item)
+            ? _toObject(item, depth + 1)
             : toJs(f, item);
       }
       out[f.name] = list;
       continue;
     }
     if ((f.kind == K.message || f.kind == K.group) && v is Msg) {
-      out[f.name] = toObject(v);
+      out[f.name] = _toObject(v, depth + 1);
       continue;
     }
     out[f.name] = toJs(f, v);
@@ -178,7 +187,7 @@ Map<String, Object?> toObject(Msg m) {
 }
 
 /// The stored form for one field value from a plain map.
-Object? _fromJs(Field f, Object? v) {
+Object? _fromJs(Field f, Object? v, int depth) {
   switch (f.kind) {
     case K.int32:
     case K.sint32:
@@ -206,13 +215,21 @@ Object? _fromJs(Field f, Object? v) {
     case K.bytes:
       return v is Uint8List ? v : Uint8List.fromList(v as List<int>);
     default: // K.message / K.group
-      return v is Msg ? v : fromObject(f.msgType!, v as Map<String, Object?>);
+      return v is Msg ? v : _fromObject(f.msgType!, v as Map<String, Object?>, depth + 1);
   }
 }
 
 /// Builds a tree from a plain map (proto field names, BigInt for 64-bit;
 /// absent or null keys stay absent).
-Msg fromObject(MsgDef def, Map<String, Object?> obj) {
+Msg fromObject(MsgDef def, Map<String, Object?> obj) => _fromObject(def, obj, 0);
+
+/// Depth-capped twin: a cyclic plain map recurses one frame per nesting
+/// level, so cap it at the same bound decode/encode enforce instead of
+/// overflowing the stack.
+Msg _fromObject(MsgDef def, Map<String, Object?> obj, int depth) {
+  if (depth > maxDepth) {
+    throw CoreError('nesting exceeds $maxDepth', 4);
+  }
   final m = Msg(def);
   for (var s = 0; s < def.fields.length; s++) {
     final f = def.fields[s];
@@ -227,11 +244,11 @@ Msg fromObject(MsgDef def, Map<String, Object?> obj) {
         }
         final arr = List<Object?>.filled(v.length, null);
         for (var i = 0; i < v.length; i++) {
-          arr[i] = _fromJs(f, v[i]);
+          arr[i] = _fromJs(f, v[i], depth);
         }
         m.v[s] = arr;
       } else {
-        setSlot(m, s, _fromJs(f, v) as Object);
+        setSlot(m, s, _fromJs(f, v, depth) as Object);
       }
     } on CoreError catch (e) {
       throw CoreError('${def.fullName}.${f.name}: ${e.message}');

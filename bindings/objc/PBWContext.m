@@ -1,9 +1,12 @@
 #import "PBWContext.h"
 
+#import "PBWPool.h"
+
 @implementation PBWContext {
     pbw_ctx *_ctx;
     BOOL _ownsCtx;
     BOOL _released;
+    __weak PBWPool *_pool; /* the pool that acquired this wrapper, if any */
 }
 
 @synthesize retainCap = _retainCap;
@@ -30,11 +33,28 @@
 - (void)dealloc
 {
     /* A pooled workspace belongs to its pool: dropping the wrapper without
-     * -[PBWPool releaseContext:] leaks it back nowhere, so release first. */
+     * -[PBWPool releaseContext:] would leak it back nowhere (the pool's
+     * freelist never held it), so hand it back here. No message decoded
+     * with this context can be alive at this point: they retain the
+     * wrapper, and dealloc runs only when the last reference goes. */
+    if (!_ownsCtx && !_released && _pool != nil) {
+        /* releaseContext: verifies the pool stamp, so leave it in place. */
+        [_pool releaseContext:self];
+    }
     if (_ownsCtx) {
         pbw_ctx_free(_ctx);
     }
     _ctx = NULL;
+}
+
+- (void)setPool:(PBWPool *)pool
+{
+    _pool = pool;
+}
+
+- (BOOL)isFromPool:(PBWPool *)pool
+{
+    return _pool != nil && _pool == pool;
 }
 
 /* A wrapper the pool took back must not touch the workspace: the pool may

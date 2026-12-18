@@ -5,8 +5,9 @@
  * the Java Builders, and every assertion below calls the Java API from
  * idiomatic Kotlin (property syntax, apply, runCatching).
  *
- *   java --enable-native-access=ALL-UNNAMED -Dpbwire.library=... \
- *        -cp out/pbwire.jar:../java/out GeneratedTestKt matrix3.bin oneof1.bin
+ *   java -cp out/pbwire.jar:out/java-classes GeneratedTestKt \
+ *        ../../bindings/c/tests/data/matrix3.bin ../../codegen/testdata/oneof1.bin
+ *        (from bindings/kotlin, see build.sh)
  */
 
 import java.nio.file.Files
@@ -128,7 +129,17 @@ private data class Summary(
             nums == other.nums && inner == other.inner && hasOpt == other.hasOpt
     }
 
-    override fun hashCode(): Int = wire.contentHashCode()
+    // Must agree with equals: every field it compares feeds the hash, so
+    // two equal summaries (distinct ByteArray instances) hash alike.
+    override fun hashCode(): Int {
+        var r = wire.contentHashCode()
+        r = 31 * r + str.hashCode()
+        r = 31 * r + i32
+        r = 31 * r + nums.hashCode()
+        r = 31 * r + inner.hashCode()
+        r = 31 * r + hasOpt.hashCode()
+        return r
+    }
 }
 
 private fun <B, M> workflow(

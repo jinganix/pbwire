@@ -9,6 +9,7 @@ namespace Pbwire.Test;
 
 using Pbwire.Core;
 using System.Diagnostics;
+using System.Text;
 
 internal static class CoreTests
 {
@@ -32,6 +33,35 @@ internal static class CoreTests
     private static FieldDef Field(string desc, string type, string field) =>
         Type(desc, type).Field(field) ?? throw new InvalidOperationException("no field " + field);
 
+    /* Hand-built FileDescriptorSet pieces for the hostile-descriptor checks:
+     * protoc never emits these shapes, so no fixture covers them. */
+    private static byte[] V64(ulong v)
+    {
+        var w = new W(10);
+        Wire.WVar64(w, v);
+        return w.B.Take(w.Pos).ToArray();
+    }
+
+    private static byte[] Cat(params byte[][] parts) => parts.SelectMany(p => p).ToArray();
+
+    private static byte[] LenF(int fnum, byte[] payload) =>
+        Cat(Wire.TagBytes(fnum, Wt.Len), V64((ulong)payload.Length), payload);
+
+    private static byte[] StrF(int fnum, string s) => LenF(fnum, Encoding.UTF8.GetBytes(s));
+
+    private static byte[] VarF(int fnum, ulong v) => Cat(Wire.TagBytes(fnum, Wt.Varint), V64(v));
+
+    private static byte[] FieldBytes(string name, ulong number, int label, int type, string? typeName = null) =>
+        Cat(StrF(1, name), VarF(3, number), VarF(4, (ulong)label), VarF(5, (ulong)type),
+            typeName is null ? Array.Empty<byte>() : StrF(6, typeName));
+
+    private static byte[] MessageBytes(string name, params byte[][] fields) =>
+        Cat(new[] { StrF(1, name) }.Concat(fields.Select(f => LenF(2, f))).ToArray());
+
+    private static byte[] SetBytes(string syntax, params byte[][] messages) =>
+        LenF(1, Cat(StrF(1, "x.proto"), StrF(2, "t"),
+            Cat(messages.Select(m => LenF(4, m)).ToArray()), StrF(12, syntax)));
+
     /// <summary>Runs every core check; returns the number of assertions.</summary>
     public static int Run(string dataDir)
     {
@@ -40,6 +70,7 @@ internal static class CoreTests
         DescriptorGate();
         EncodeParity();
         DecodeRetention();
+        ClosedEnums();
         Concurrency();
         return _checks;
     }
@@ -123,6 +154,62 @@ internal static class CoreTests
         var matrix2 = Type("matrix2.desc", "structtest.Scalars2");
         Check(matrix2.Def.HasRequired && matrix2.Def.Fields[0].Presence == Presence.Required, "proto2 required");
         Check(matrix2.Def.Fields[1].Presence == Presence.Explicit, "proto2 explicit presence");
+
+        // Hostile descriptors fail as CoreException, never as a crash or a
+        // silently wrapped tag: 536870912 wraps to field 0 in the tag bytes,
+        // and 0xFFFFFFFF truncates to a negative slot index.
+        Check(Throws(() => Schema.FromBytes(SetBytes("proto3",
+            MessageBytes("M", FieldBytes("f", 536870912, 1, 5))))),
+            "field number above PBW_MAX_FIELD_NUMBER rejected");
+        Check(Throws(() => Schema.FromBytes(SetBytes("proto3",
+            MessageBytes("M", FieldBytes("f", 0xFFFFFFFFUL, 1, 5))))),
+            "negative field number rejected");
+        Check(Throws(() => Schema.FromBytes(SetBytes("proto3",
+            MessageBytes("M", FieldBytes("a", 1, 1, 5), FieldBytes("b", 1, 1, 5))))),
+            "duplicate field number rejected");
+        Check(Throws(() => Schema.FromBytes(SetBytes("proto3",
+            MessageBytes("M", FieldBytes("a", 1, 1, 5), FieldBytes("a", 2, 1, 5))))),
+            "duplicate field name rejected");
+        // ...but an extension may share a regular field's name (the C core
+        // identifies extensions by number only).
+        var extField = Cat(StrF(1, "a"), StrF(2, ".t.M"), VarF(3, 2), VarF(4, 1), VarF(5, 5));
+        var extFile = Cat(StrF(1, "x.proto"), StrF(2, "t"),
+            LenF(4, MessageBytes("M", FieldBytes("a", 1, 1, 5))), LenF(7, extField), StrF(12, "proto3"));
+        var extSchema = Schema.FromBytes(LenF(1, extFile));
+        var extTy = extSchema.Message("t.M");
+        Check(extTy.Def.Fields.Length == 2 && extTy.Def.Fields[1].FullName == "t.a",
+            "extension sharing a field name loads");
+        Check(extTy.Decode(new byte[] { 0x10, 0x07 }).V[1] is int ev && ev == 7,
+            "extension decodes by number despite the shared name");
+
+        // A long type-reference chain (M0 -> M1 -> ... -> M19999) used to
+        // recurse in BuildDef until the stack overflowed the process.
+        const int chain = 20000;
+        var chainMsgs = new byte[chain][];
+        for (var i = 0; i < chain; i++)
+        {
+            chainMsgs[i] = i + 1 < chain
+                ? MessageBytes($"M{i}", FieldBytes("next", 1, 1, 11, $".t.M{i + 1}"))
+                : MessageBytes($"M{i}", FieldBytes("v", 1, 1, 5));
+        }
+        var chainSchema = Schema.FromBytes(SetBytes("proto3", chainMsgs));
+        Check(chainSchema.Message("t.M0").Def.Fields[0].MsgType!.FullName == "t.M1",
+            "long reference chain links M0 -> M1");
+        Check(chainSchema.Message($"t.M{chain - 1}").Field("v") is not null,
+            "long reference chain tail loads");
+
+        // DeepRequired propagates backwards over a reference chain.
+        const int reqChain = 200;
+        var reqMsgs = new byte[reqChain][];
+        for (var i = 0; i < reqChain; i++)
+        {
+            reqMsgs[i] = i + 1 < reqChain
+                ? MessageBytes($"R{i}", FieldBytes("next", 1, 1, 11, $".t.R{i + 1}"))
+                : MessageBytes($"R{i}", FieldBytes("v", 1, 2, 5));
+        }
+        var reqSchema = Schema.FromBytes(SetBytes("proto2", reqMsgs));
+        Check(reqSchema.Message("t.R0").Def.DeepRequired, "required propagates over the chain head");
+        Check(!reqSchema.Message("t.R0").Def.HasRequired, "chain head itself has no required field");
     }
 
     /// <summary>Encode is byte-identical with the pinned protoc bytes, on every fixture.</summary>
@@ -185,6 +272,34 @@ internal static class CoreTests
         maps0.GetRep("by_int").Add(entry);
         var mBytes = maps.Encode(maps0);
         Check(maps.Encode(maps.Decode(mBytes)).SequenceEqual(mBytes), "map entry re-encodes exactly");
+
+        // Plain-object conversion is depth-capped like the wire paths: a
+        // cyclic or over-deep dictionary used to overflow the stack.
+        var nodeTy = Schema.FromBytes(SetBytes("proto2",
+            MessageBytes("Node", FieldBytes("next", 1, 1, 11, ".t.Node"), FieldBytes("v", 2, 1, 5))))
+            .Message("t.Node");
+        var cyclic = new Dictionary<string, object?>();
+        cyclic["next"] = cyclic;
+        cyclic["v"] = 1L;
+        Check(Throws(() => nodeTy.EncodeObject(cyclic)), "cyclic plain object rejected");
+        var deepRoot = new Dictionary<string, object?>();
+        var deepCur = deepRoot;
+        for (var i = 0; i < 200; i++)
+        {
+            var nx = new Dictionary<string, object?>();
+            deepCur["next"] = nx;
+            deepCur["v"] = (long)i;
+            deepCur = nx;
+        }
+        deepCur["v"] = 1L;
+        Check(Throws(() => nodeTy.EncodeObject(deepRoot)), "over-deep plain object rejected");
+        var deepMsg = nodeTy.NewMessage();
+        var curMsg = deepMsg;
+        for (var i = 0; i < 200; i++)
+        {
+            curMsg = curMsg.NewMessage("next");
+        }
+        Check(Throws(() => Tree.ToObject(deepMsg)), "over-deep ToObject rejected");
     }
 
     /// <summary>Decode: unknown retention in input order, wrong wire types, truncation.</summary>
@@ -226,6 +341,21 @@ internal static class CoreTests
 
         // A decoded tree re-encodes byte-exactly.
         Check(scalars.Encode(scalars.Decode(pinned)).SequenceEqual(pinned), "decode/encode round trip is byte-exact");
+
+        // DecodeSlice validates its window: overruns, negative offsets and an
+        // off+len int overflow are CoreExceptions -- never an
+        // IndexOutOfRangeException, and never a silently empty message.
+        Check(Throws(() => scalars.DecodeSlice(pinned, -1, 1)), "DecodeSlice negative offset rejected");
+        Check(Throws(() => scalars.DecodeSlice(pinned, 0, pinned.Length + 1)), "DecodeSlice length overrun rejected");
+        Check(Throws(() => scalars.DecodeSlice(pinned, int.MaxValue, 1)), "DecodeSlice off+len overflow rejected");
+        Check(Throws(() => scalars.DecodeSlice(pinned, 0, -1)), "DecodeSlice negative length rejected");
+        Check(scalars.DecodeSlice(pinned, 0, pinned.Length).Get("str") is string whole && whole == "hello",
+            "DecodeSlice whole-buffer window still decodes");
+
+        // Buffer growth from a zero-length workspace grows instead of spinning.
+        var w0 = new W(0);
+        Wire.WVar32(w0, 300);
+        Check(w0.Pos == 2 && w0.B[0] == 0xAC && w0.B[1] == 0x02, "zero-capacity W grows");
     }
 
     /// <summary>
@@ -271,6 +401,17 @@ internal static class CoreTests
         msg.Add("flags", true).Add("flags", false).Add("flags", true);
         msg.NewMessage("inner").Set("name", "kid").Set("value", 42L);
         return msg;
+    }
+
+    private static void ClosedEnums()
+    {
+        var scalars = Type("matrix2.desc", "structtest.Scalars2");
+        // id (required) = 1, then shade (closed proto2 enum) = 9 (undeclared).
+        var wire = new byte[] { 0x08, 0x01, 0x40, 0x09 };
+        var m = scalars.Decode(wire);
+        Check(!m.Has("shade"), "closed enum unknown leaves the field");
+        Check(m.Unknown is not null && m.Unknown.Count == 1, "closed enum unknown retained");
+        Check(scalars.Encode(m).SequenceEqual(wire), "closed enum unknown re-emits verbatim");
     }
 
     /// <summary>

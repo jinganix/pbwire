@@ -506,6 +506,9 @@ func (s *Schema) fillMessage(full string, m *descriptorpb.DescriptorProto, f *de
 			return fmt.Errorf("codec: message %s has duplicate field number %d", full, fp.Number)
 		}
 		mp.byNumber[fp.Number] = fp
+		if _, dup := mp.byName[fp.Name]; dup {
+			return fmt.Errorf("codec: message %s has duplicate field name %q", full, fp.Name)
+		}
 		mp.byName[fp.Name] = fp
 		// First wins in each derived namespace, mirroring the linear
 		// scans this replaces (they return the earliest field match).
@@ -650,7 +653,7 @@ func (s *Schema) buildField(fs featureSet, oneofs []string, fd *descriptorpb.Fie
 		// Proto3 optional owns a synthetic oneof; the explicit presence is
 		// what matters, so the oneof index is ignored.
 		fp.Presence = PresenceProto3Optional
-	case fd.OneofIndex != nil && int(*fd.OneofIndex) < len(oneofs):
+	case fd.OneofIndex != nil && int(*fd.OneofIndex) >= 0 && int(*fd.OneofIndex) < len(oneofs):
 		fp.Presence = PresenceOneof
 		fp.Oneof = oneofs[*fd.OneofIndex]
 	case fp.Repeated:

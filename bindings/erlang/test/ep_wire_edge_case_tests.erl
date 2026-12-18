@@ -41,7 +41,10 @@ nested_defs() ->
 
 packed_defs() ->
     [{{msg, m1}, [
-        #field{name = a, fnum = 1, rnum = 2, type = int32, occurrence = repeated, opts = [{packed, true}]}
+        %% gpb carries packed as a bare atom opt, not a {packed, true} tuple;
+        %% the tuple shape is rejected at load time and would mask the
+        %% decode assertions below behind a load error.
+        #field{name = a, fnum = 1, rnum = 2, type = int32, occurrence = repeated, opts = [packed]}
     ]}].
 
 start_group(N) ->
@@ -207,3 +210,66 @@ group_length_prefix_wider_than_32_bits_raises_test() ->
 group_field_number_zero_raises_test() ->
     %% Field number 0 is invalid inside a skipped group too.
     ?assertError(_, decode(optional_int32_defs(), <<16#1b, 16#00, 16#1c>>)).
+
+%% -- top-level node kind, packed bounds, depth caps, encoder recursion ----
+
+%% decode/encode name a message, not an enum: enum nodes store
+%% ep_enum_field_t fields, so walking one as a message reads out of bounds.
+enum_name_at_top_level_raises_test() ->
+    Defs = [{{msg, m1}, []}, {{enum, e}, [{v1, 100}, {v2, -2}, {v3, 3}]}],
+    ok = ep_test_helpers:load_cache(Defs),
+    ?assertError(e, pbwire:decode(<<>>, e)),
+    ?assertError(e, pbwire:encode({e, 1, 2, 3})).
+
+%% A packed element that runs past its length prefix is truncated data,
+%% even when the bytes after the payload would complete the varint.
+packed_element_past_payload_end_raises_test() ->
+    ?assertError(_, decode(packed_defs(), <<10, 1, 128, 1>>)),
+    ?assertError(_, decode(packed_defs(), <<10, 2, 128, 128, 1>>)),
+    %% ... and a well-formed packed payload still decodes.
+    ?assertEqual({m1, [1, 2]}, decode(packed_defs(), <<10, 2, 1, 2>>)).
+
+repeated_defs() ->
+    [{{msg, m1}, [
+        #field{name = a, fnum = 1, rnum = 2, type = {msg, m1}, occurrence = repeated, opts = []},
+        #field{name = v, fnum = 2, rnum = 3, type = int32, occurrence = optional, opts = []}
+    ]}].
+
+len_varint(N) when N < 128 -> <<N>>;
+len_varint(N) -> <<(128 bor (N band 127)), (len_varint(N bsr 7))/binary>>.
+
+nested_repeated_wire(Depth) ->
+    lists:foldl(
+        fun(_, Acc) ->
+            Len = byte_size(Acc),
+            <<10, (len_varint(Len))/binary, Acc/binary>>
+        end,
+        <<16, 7>>,
+        lists:seq(1, Depth)
+    ).
+
+%% Repeated (and map) nesting takes the same spot-stack cap as singular
+%% nesting; without it a hostile payload grows the retained per-scheduler
+%% stack without bound. 400 levels (the pinned deep case) still decode.
+repeated_nesting_over_limit_raises_test() ->
+    ok = ep_test_helpers:load_cache(repeated_defs()),
+    ?assertMatch({m1, [_ | _], undefined}, pbwire:decode(nested_repeated_wire(400), m1)),
+    ?assertError(_, pbwire:decode(nested_repeated_wire(1100), m1)).
+
+%% Unknown-group items recurse in the encoder; the decoder never collects
+%% groups deeper than the group cap, so hand-built deeper terms raise
+%% instead of overflowing the scheduler stack.
+encode_unknown_group_over_limit_raises_test() ->
+    ok = ep_test_helpers:load_cache(unknown_defs()),
+    Deep = lists:foldl(fun(_, Acc) -> {group, 1, [Acc]} end, {varint, 1, 5}, lists:seq(1, 200)),
+    ?assertError(_, pbwire:encode({m1, undefined, [Deep]})).
+
+%% The with_utf8 string path recurses over nested iolists; cap it the same
+%% way instead of following attacker-built nesting off the C stack.
+encode_deep_nested_string_raises_test() ->
+    Defs = [{{msg, m1}, [
+        #field{name = s, fnum = 1, rnum = 2, type = string, occurrence = optional, opts = []}
+    ]}],
+    ok = ep_test_helpers:load_cache(Defs),
+    Deep = lists:foldl(fun(_, Acc) -> [Acc] end, [8364], lists:seq(1, 2000)),
+    ?assertError(_, pbwire:encode({m1, Deep})).

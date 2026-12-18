@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 
@@ -69,6 +70,7 @@ public final class GenericCodec {
         public String fullName; // extensions only: [pkg.name] in JSON and text
         public byte[] tag; // precomputed tag bytes (singular/packed form)
         public String fieldName;
+        public String jsonName; // explicit JSON spelling, null when absent
     }
 
     /** One enum type: its value names (aliases repeat a number) and openness. */
@@ -276,30 +278,44 @@ public final class GenericCodec {
             return s;
         }
 
+        /* Least fixpoint of "has a required field, or a sub-message that
+         * does", as a reverse-edge worklist: the old rescan-until-stable
+         * loop was O(defs^2) on a long required chain (tens of thousands
+         * of types fit the 1 MiB load cap). Same result: seeds are the
+         * directly-required defs, edges propagate to dependents. */
         private static void finishTransitive(Schema s) {
-            boolean changed = true;
-            while (changed) {
-                changed = false;
-                for (MessageDef d : s.byName.values()) {
-                    if (!d.deepRequired && needsRequired(d)) {
-                        d.deepRequired = true;
-                        changed = true;
+            java.util.ArrayDeque<MessageDef> work = new java.util.ArrayDeque<>();
+            Map<MessageDef, java.util.List<MessageDef>> dependents =
+                    new HashMap<>();
+            for (MessageDef d : s.byName.values()) {
+                boolean direct = false;
+                for (Field f : d.fields) {
+                    if (f.presence == REQUIRED) {
+                        direct = true;
+                    }
+                    if ((f.kind == K_MESSAGE || f.kind == K_GROUP)
+                            && f.msgType != null) {
+                        dependents.computeIfAbsent(f.msgType,
+                                k -> new ArrayList<>()).add(d);
+                    }
+                }
+                if (direct && !d.deepRequired) {
+                    d.deepRequired = true;
+                    work.add(d);
+                }
+            }
+            while (!work.isEmpty()) {
+                java.util.List<MessageDef> deps =
+                        dependents.get(work.poll());
+                if (deps != null) {
+                    for (MessageDef dep : deps) {
+                        if (!dep.deepRequired) {
+                            dep.deepRequired = true;
+                            work.add(dep);
+                        }
                     }
                 }
             }
-        }
-
-        private static boolean needsRequired(MessageDef d) {
-            for (Field f : d.fields) {
-                if (f.presence == REQUIRED) {
-                    return true;
-                }
-                if ((f.kind == K_MESSAGE || f.kind == K_GROUP)
-                        && f.msgType != null && f.msgType.deepRequired) {
-                    return true;
-                }
-            }
-            return false;
         }
 
         private void buildEnum(Proto.Enum e) {
@@ -330,35 +346,52 @@ public final class GenericCodec {
             }
         }
 
-        private MessageDef buildDef(Proto.Message m) {
-            return buildDef(m, 1);
-        }
+        /* Defs whose fields are fully built in this load. Load-time only:
+         * the schema is unpublished until load() returns. */
+        private final java.util.Set<MessageDef> builtDefs =
+                java.util.Collections.newSetFromMap(
+                        new java.util.IdentityHashMap<>());
 
-        private MessageDef buildDef(Proto.Message m, int depth) {
-            if (depth > Wire.MAX_DEPTH) {
-                throw new IllegalArgumentException("descriptor nesting exceeds "
-                        + Wire.MAX_DEPTH);
-            }
-            MessageDef done = byName.get(m.fullName);
-            if (done != null) {
-                return done;
-            }
-            MessageDef d = new MessageDef();
-            d.fullName = m.fullName;
-            d.mapEntry = m.mapEntry;
-            d.reservedNames = m.reservedNames.toArray(new String[0]);
-            d.schema = this;
-            byName.put(m.fullName, d); // before fields: recursion-safe
-            List<Field> fs = new ArrayList<>();
-            Map<Proto.Oneof, Integer> oneofs = new HashMap<>();
-            for (Proto.Field f : m.fields) {
-                fs.add(buildField(f, oneofs));
-            }
-            finishDef(d, fs, oneofs);
-            for (Proto.Message n : m.nested) {
-                buildDef(n, depth + 1);
+        private MessageDef shellDef(Proto.Message m) {
+            MessageDef d = byName.get(m.fullName);
+            if (d == null) {
+                d = new MessageDef();
+                d.fullName = m.fullName;
+                d.mapEntry = m.mapEntry;
+                d.reservedNames = m.reservedNames.toArray(new String[0]);
+                d.schema = this;
+                byName.put(m.fullName, d); // before fields: chains/cycles safe
             }
             return d;
+        }
+
+        private MessageDef buildDef(Proto.Message m) {
+            /* Iterative over the type graph: a descriptor set can chain
+             * tens of thousands of distinct message types through field
+             * references (each a few dozen bytes, well under the load cap),
+             * and recursing here overflowed the JVM stack with a raw
+             * StackOverflowError. Containment nesting is already capped by
+             * the parser; the worklist below is heap-bound instead. */
+            MessageDef root = shellDef(m);
+            java.util.ArrayDeque<Proto.Message> work = new java.util.ArrayDeque<>();
+            work.push(m);
+            while (!work.isEmpty()) {
+                Proto.Message cur = work.pop();
+                MessageDef d = shellDef(cur);
+                if (!builtDefs.add(d)) {
+                    continue;
+                }
+                List<Field> fs = new ArrayList<>();
+                Map<Proto.Oneof, Integer> oneofs = new HashMap<>();
+                for (Proto.Field f : cur.fields) {
+                    fs.add(buildField(f, oneofs, work));
+                }
+                finishDef(d, fs, oneofs);
+                for (Proto.Message n : cur.nested) {
+                    work.push(n);
+                }
+            }
+            return root;
         }
 
         private MessageDef buildFromMeta(Meta<?, ?> m) {
@@ -496,6 +529,13 @@ public final class GenericCodec {
 
         private Field buildField(Proto.Field f,
                 Map<Proto.Oneof, Integer> oneofs) {
+            return buildField(f, oneofs,
+                    new java.util.ArrayDeque<Proto.Message>());
+        }
+
+        private Field buildField(Proto.Field f,
+                Map<Proto.Oneof, Integer> oneofs,
+                java.util.ArrayDeque<Proto.Message> work) {
             Field s = new Field();
             s.number = f.number;
             s.type = f.type;
@@ -503,6 +543,8 @@ public final class GenericCodec {
             s.repeated = f.label == Proto.Label.REPEATED;
             s.packed = f.packed;
             s.fieldName = f.name;
+            s.jsonName = f.jsonName == null || f.jsonName.isEmpty()
+                    ? null : f.jsonName;
             s.utf8 = f.type == Proto.Type.STRING && f.utf8 == 2;
             if (f.enumType != null) {
                 s.enumType = enums.get(f.enumType.fullName);
@@ -530,7 +572,10 @@ public final class GenericCodec {
                 s.presence = IMPLICIT;
             }
             if (s.type == Proto.Type.MESSAGE || s.type == Proto.Type.GROUP) {
-                s.msgType = buildDef(f.messageType);
+                s.msgType = shellDef(f.messageType);
+                if (!builtDefs.contains(s.msgType)) {
+                    work.push(f.messageType);
+                }
             }
             s.wt = wireType(s.type, s.repeated && s.packed);
             s.tag = Wire.tagBytes(s.number, s.wt);
@@ -538,6 +583,10 @@ public final class GenericCodec {
         }
 
         private void attachExtension(Proto.Field e) {
+            if (e.extendee == null) {
+                throw new IllegalArgumentException("extension " + e.fullName
+                        + " has no extendee");
+            }
             String extendee = e.extendee;
             if (extendee.startsWith(".")) {
                 extendee = extendee.substring(1);
@@ -565,6 +614,22 @@ public final class GenericCodec {
         private void finishDef(MessageDef d, List<Field> fs,
                 Map<Proto.Oneof, Integer> oneofs) {
             fs.sort((a, b) -> Integer.compare(a.number, b.number));
+            /* Duplicates would silently shadow each other in the slot and
+             * name tables (the later field wins lookups, both encode):
+             * reject them like the core's link step. Extensions may share
+             * a name with a regular field, only the number identifies one. */
+            java.util.Set<String> names = new HashSet<>();
+            for (int i = 0; i < fs.size(); i++) {
+                Field f = fs.get(i);
+                if (i > 0 && fs.get(i - 1).number == f.number) {
+                    throw new IllegalArgumentException("duplicate field number "
+                            + f.number + " in " + d.fullName);
+                }
+                if (!f.extension && !names.add(f.fieldName)) {
+                    throw new IllegalArgumentException("duplicate field name "
+                            + f.fieldName + " in " + d.fullName);
+                }
+            }
             int max = 0;
             boolean req = false;
             for (Field f : fs) {
@@ -806,7 +871,11 @@ public final class GenericCodec {
                     num[s] = Double.doubleToRawLongBits(((Number) v).doubleValue());
                     return;
                 case K_STRING:
-                    ref[s] = (String) v;
+                    if (!(v instanceof String)) {
+                        throw new IllegalArgumentException("field " + f.number
+                                + " needs String");
+                    }
+                    ref[s] = v;
                     return;
                 case K_BYTES:
                     if (!(v instanceof byte[])) {
@@ -862,6 +931,18 @@ public final class GenericCodec {
             if (v == null) {
                 throw new IllegalArgumentException("null value");
             }
+            if (f.kind == K_STRING && !(v instanceof String)) {
+                throw new IllegalArgumentException("field " + f.number
+                        + " needs String");
+            }
+            if (f.kind == K_BYTES && !(v instanceof byte[])) {
+                throw new IllegalArgumentException("field " + f.number
+                        + " needs byte[]");
+            }
+            if (f.kind >= K_MESSAGE && !(v instanceof DMsg)) {
+                throw new IllegalArgumentException("field " + f.number
+                        + " needs DMsg");
+            }
             // Repeated presence lives in has[], like singular fields: the
             // encode loop gates every slot on it (see encodeInto).
             has[s] = true;
@@ -882,10 +963,6 @@ public final class GenericCodec {
             if (a == null || n == a.length) {
                 a = growObj(a, n + 1);
                 rp.ref[s] = a;
-            }
-            if (f.kind >= K_MESSAGE && !(v instanceof DMsg)) {
-                throw new IllegalArgumentException("field " + f.number
-                        + " needs DMsg");
             }
             a[n] = v;
             rp.refLen[s] = n + 1;
@@ -1156,11 +1233,17 @@ public final class GenericCodec {
         if (a.length >= need) {
             return a;
         }
-        int n = a.length * 2;
+        /* Long math, like Wire.grow: int doubling wrapped negative past
+         * 2^30 elements and looped forever instead of failing. */
+        long n = Math.max(16L, a.length);
         while (n < need) {
             n *= 2;
         }
-        return Arrays.copyOf(a, n);
+        if (n > Integer.MAX_VALUE - 8) {
+            throw new PbwireException(
+                    "repeated field exceeds the array limit", 5);
+        }
+        return Arrays.copyOf(a, (int) n);
     }
 
     private static Object[] growObj(Object[] a, int need) {
@@ -1170,11 +1253,15 @@ public final class GenericCodec {
         if (a.length >= need) {
             return a;
         }
-        int n = a.length * 2;
+        long n = Math.max(16L, a.length);
         while (n < need) {
             n *= 2;
         }
-        Object[] r = new Object[n];
+        if (n > Integer.MAX_VALUE - 8) {
+            throw new PbwireException(
+                    "repeated field exceeds the array limit", 5);
+        }
+        Object[] r = new Object[(int) n];
         System.arraycopy(a, 0, r, 0, a.length);
         return r;
     }
@@ -1604,7 +1691,7 @@ public final class GenericCodec {
             }
             return;
         }
-        writeGroup(b, f, (DMsg) v, depth, sc);
+        writeGroup(b, f, (DMsg) v, depth, sc, deterministic);
     }
 
     /** One dispatch per field; the loops below it are branch-free writes. */
@@ -1801,9 +1888,9 @@ public final class GenericCodec {
     }
 
     private static void writeGroup(Wire.Buf b, Field f, DMsg m, int depth,
-            StrCache sc) {
+            StrCache sc, boolean deterministic) {
         writeBytes(b, Wire.tagBytes(f.number, 3));
-        encodeInto(m, b, depth + 1, sc);
+        encodeInto(m, b, depth + 1, sc, deterministic);
         writeBytes(b, Wire.tagBytes(f.number, 4));
     }
 
@@ -2122,7 +2209,8 @@ public final class GenericCodec {
             if (data == null && n > 0) {
                 throw new IllegalArgumentException("null payload");
             }
-            if (off < 0 || n < 0 || off + n > (data == null ? 0 : data.length)) {
+            if (off < 0 || n < 0
+                    || (long) off + n > (data == null ? 0 : data.length)) {
                 throw new IllegalArgumentException("feed out of range");
             }
             if (n == 0) {
@@ -2131,6 +2219,33 @@ public final class GenericCodec {
             if (start > 0) { // compact the consumed prefix first
                 System.arraycopy(buf, start, buf, 0, len);
                 start = 0;
+            }
+            /* Bound never-completing bytes, like the core's stream reader:
+             * past maxBytes + 5 buffered bytes the buffer must already hold
+             * one complete in-cap frame (next() drains and polices each
+             * frame), or a sender that never finishes a frame grows this
+             * buffer forever. The +5 is the length-prefix slack. */
+            if (lim.maxBytes > 0 && lim.maxBytes < Integer.MAX_VALUE
+                    && (long) len + n > lim.maxBytes + 5) {
+                long v = 0;
+                int shift = 0;
+                int p = 0;
+                int total = len + n;
+                boolean prefixDone = false;
+                while (p < total && shift < 35) {
+                    byte c = p < len ? buf[p] : data[off + (p - len)];
+                    v |= (long) (c & 0x7F) << shift;
+                    shift += 7;
+                    p++;
+                    if (c >= 0) {
+                        prefixDone = true;
+                        break;
+                    }
+                }
+                if (!prefixDone || v > lim.maxBytes || (long) p + v > total) {
+                    throw new PbwireException("stream buffer exceeds the "
+                            + lim.maxBytes + "-byte limit", 5);
+                }
             }
             long need = (long) len + n;
             if (need > Integer.MAX_VALUE - 8) {
@@ -2330,6 +2445,31 @@ public final class GenericCodec {
      * Groups validate to their matching end tag (numbers must pair); anything
      * else only checks value shape -- unknown LEN payloads stay opaque.
      */
+    /** A closed enum's unknown number leaves the field: it is kept as an
+     *  unknown field, like the reference parsers. */
+    private static boolean closedUnknown(Field f, long v) {
+        return f.kind == K_ENUM && f.enumClosed && f.enumType != null
+                && !f.enumType.byNumber.containsKey((int) v);
+    }
+
+    private static void addUnknown(DMsg m, Wire.Reader r, int fieldStart) {
+        if (m.unknown == null) {
+            m.unknown = new ArrayList<>(4);
+        }
+        m.unknown.add(Arrays.copyOfRange(r.b, fieldStart, r.pos));
+    }
+
+    private static void addRawUnknown(DMsg m, byte[] tag, byte[] src,
+            int off, int end) {
+        byte[] raw = new byte[tag.length + (end - off)];
+        System.arraycopy(tag, 0, raw, 0, tag.length);
+        System.arraycopy(src, off, raw, tag.length, end - off);
+        if (m.unknown == null) {
+            m.unknown = new ArrayList<>(4);
+        }
+        m.unknown.add(raw);
+    }
+
     private static void retainUnknown(DMsg m, Wire.Reader r, int fieldStart,
             int fnum, int wt, int depth) {
         Wire.skipUnknown(r, fnum, wt, depth);
@@ -2370,12 +2510,23 @@ public final class GenericCodec {
                         }
                     } else { // packed varints: at most len elements
                         a = needLong(m, s, n + Math.min(len, 4096));
+                        boolean closed = f.kind == K_ENUM && f.enumClosed
+                                && f.enumType != null;
+                        byte[] tag = closed
+                                ? Wire.tagBytes(f.number, Wire.WT_VARINT) : null;
                         while (r.pos < end) {
+                            int start = r.pos;
+                            long val = readPackedVar(r, f.kind);
+                            if (closed && !f.enumType.byNumber
+                                    .containsKey((int) val)) {
+                                addRawUnknown(m, tag, r.b, start, r.pos);
+                                continue;
+                            }
                             if (n == a.length) {
                                 a = growLong(a, n + 1);
                                 m.rep.num[s] = a;
                             }
-                            a[n++] = readPackedVar(r, f.kind);
+                            a[n++] = val;
                         }
                     }
                     if (r.pos != end) {
@@ -2386,8 +2537,13 @@ public final class GenericCodec {
                     m.has[s] = n > 0;
                     return;
                 }
+                long elem = readNumSingle(r, f.kind);
+                if (closedUnknown(f, elem)) {
+                    addUnknown(m, r, fieldStart);
+                    return;
+                }
                 a = needLong(m, s, n + 1); // unpacked element
-                a[n] = readNumSingle(r, f.kind);
+                a[n] = elem;
                 m.rep.numLen[s] = n + 1;
                 m.has[s] = true;
                 return;
@@ -2420,6 +2576,10 @@ public final class GenericCodec {
         }
         if (f.kind <= K_DOUBLE) {
             long v = readNumSingle(r, f.kind);
+            if (closedUnknown(f, v)) {
+                addUnknown(m, r, fieldStart);
+                return;
+            }
             m.num[s] = v;
             // Implicit presence is decided on the *field's* zero, not the raw
             // wire bits: an int32/uint32 varint wider than 32 bits truncates,

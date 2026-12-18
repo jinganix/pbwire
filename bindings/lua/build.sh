@@ -13,6 +13,22 @@ lua=${LUA:-lua}
 
 if [ -n "${LUA_INCDIR:-}" ]; then
     inc="$LUA_INCDIR"
+elif [ "$(basename "$lua")" = luajit ] || [ "$(basename "$lua")" = luajit-* ]; then
+    # LuaJIT needs its own headers: building against stock Lua headers
+    # produces a .so that fails at load (missing _luaL_checkversion_). 
+    inc=$(pkg-config --cflags-only-I luajit 2>/dev/null | sed 's/-I//' | head -n 1)
+    if [ -z "$inc" ]; then
+        for d in /opt/homebrew/include/luajit-2.1 /usr/local/include/luajit-2.1 /usr/include/luajit-2.1; do
+            if [ -d "$d" ]; then
+                inc=$d
+                break
+            fi
+        done
+    fi
+    if [ -z "$inc" ]; then
+        echo "build.sh: LuaJIT headers not found; set LUA_INCDIR" >&2
+        exit 1
+    fi
 elif [ -d /opt/homebrew/include/lua ]; then
     inc=/opt/homebrew/include/lua
 else

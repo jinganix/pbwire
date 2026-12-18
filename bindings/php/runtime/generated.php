@@ -222,6 +222,14 @@ final class RepeatedField implements \ArrayAccess, \IteratorAggregate, \Countabl
     #[\ReturnTypeWillChange]
     public function offsetGet($offset)
     {
+        /* Mirror offsetSet: an absent index is an out-of-range error, not
+         * an undefined-key warning that returns null into user code. The
+         * label avoids interpolating a non-scalar offset into the message. */
+        if (!is_int($offset) || $offset < 0 || $offset >= count($this->items)) {
+            $label = is_scalar($offset) ? (string) $offset : get_debug_type($offset);
+            throw new \OutOfRangeException("cannot get element at index $label");
+        }
+
         return $this->items[$offset];
     }
 
@@ -237,7 +245,8 @@ final class RepeatedField implements \ArrayAccess, \IteratorAggregate, \Countabl
         }
 
         if (!is_int($offset) || $offset < 0 || $offset >= count($this->items)) {
-            throw new \OutOfRangeException("cannot set element at index $offset");
+            $label = is_scalar($offset) ? (string) $offset : get_debug_type($offset);
+            throw new \OutOfRangeException("cannot set element at index $label");
         }
 
         $this->items[$offset] = $value;
@@ -251,7 +260,9 @@ final class RepeatedField implements \ArrayAccess, \IteratorAggregate, \Countabl
 
     public function offsetExists($offset): bool
     {
-        return isset($this->items[$offset]);
+        /* is_int first: a float/null offset deprecates (and truncates)
+         * inside isset, and an object offset throws a TypeError there. */
+        return is_int($offset) && isset($this->items[$offset]);
     }
 
     public function getIterator(): \Traversable

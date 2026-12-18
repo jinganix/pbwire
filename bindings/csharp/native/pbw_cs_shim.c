@@ -199,7 +199,9 @@ pbw_cs_shim_type_new(void *handle, const char *message, const pbw_cs_row *rows,
         return PBW_ERR_INVALID;
     }
     *out = NULL;
-    if (schema == NULL || message == NULL || rows == NULL || size == 0) {
+    /* size 0 is a fieldless message's image (an empty generated layout):
+     * valid, and distinct from a NULL rows table. */
+    if (schema == NULL || message == NULL || rows == NULL) {
         return PBW_ERR_INVALID;
     }
     desc = pbw_schema_find(schema->schema, message);
@@ -315,7 +317,10 @@ pbw_cs_shim_decode(void *handle, const uint8_t *wire, size_t wire_len,
     pbw_struct_arena *arena;
     pbw_status status;
 
-    if (type == NULL || wire == NULL || image == NULL || arena_mem == NULL) {
+    /* An empty wire is a valid decode (defaults + required-field checks).
+     * C# passes a NULL pointer for a zero-length span. */
+    if (type == NULL || (wire == NULL && wire_len != 0) || image == NULL ||
+        arena_mem == NULL) {
         return PBW_ERR_INVALID;
     }
     memset(image, 0, type->size);

@@ -102,13 +102,14 @@ let handle (schema: Schema) (requestTy: MessageType) (responseTy: MessageType) (
                 match parsed with
                 | Error e -> answer responseTy parseError e.Message
                 | Ok parsed ->
+                    use parsed = parsed
                     try
-                        let out = Pbwire.printJson parsed
-                        let txt = Pbwire.printText parsed printUnknown
+                        // Print only the requested format: a printer for an
+                        // unrequested format must not fail a good request.
                         if wanted = int64 json then
-                            answer responseTy jsonPayload out
+                            answer responseTy jsonPayload (Pbwire.printJson parsed)
                         elif wanted = int64 text then
-                            answer responseTy textPayload txt
+                            answer responseTy textPayload (Pbwire.printText parsed printUnknown)
                         else
                             answerBytes responseTy (parsed.Encode())
                     with :? PbwireException as e ->
@@ -133,10 +134,13 @@ let readRequest (stdin: Stream) : byte[] option =
             ||| (int header[1] <<< 8)
             ||| (int header[2] <<< 16)
             ||| (int header[3] <<< 24)
-        let body = Array.zeroCreate size
-        let read, _ = readExactly stdin body 0 size
-        if read < size then failwith "truncated conformance request"
-        Some body
+        if size < 0 then
+            None // a negative length prefix is not a frame: end cleanly
+        else
+            let body = Array.zeroCreate size
+            let read, _ = readExactly stdin body 0 size
+            if read < size then failwith "truncated conformance request"
+            Some body
 
 let writeResponse (stdout: Stream) (payload: byte[]) =
     let len = payload.Length

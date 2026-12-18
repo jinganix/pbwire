@@ -133,6 +133,9 @@ fn bad_input_is_an_error() {
     /* Truncated tag: refused, not a crash. */
     assert!(ty.decode(&[0x80]).is_err());
     assert!(schema.message("structtest.Nope").is_err());
+    /* An enum is not a message: refuse it here instead of failing later with
+     * an out-of-memory-looking error when a message is created from it. */
+    assert!(schema.message("structtest.Color3").is_err());
     assert!(ty.field("nope").is_err());
 }
 
@@ -215,6 +218,25 @@ fn empty_message_roundtrip() {
     assert_eq!(decoded.encode().expect("encode"), Vec::<u8>::new());
 }
 
+/// A string holding an embedded NUL round-trips whole: `set_str` must not
+/// refuse it and `get_str` must not truncate at it (the C string form would
+/// stop there and call the tail past it valid).
+#[test]
+fn embedded_nul_string_roundtrips() {
+    let schema = Schema::from_file(EDGE_DESC).expect("load edge descriptor set");
+    let ty = schema.message("edge.Edge").expect("Edge");
+    let text = ty.field("text").unwrap();
+
+    let mut msg = ty.new_message();
+    msg.set_str(text, "a\0b");
+    let mut via_bytes = ty.new_message();
+    via_bytes.set_bytes(text, b"a\0b");
+    assert_eq!(msg.encode().unwrap(), via_bytes.encode().unwrap());
+
+    let decoded = ty.decode(&msg.encode().unwrap()).expect("decode");
+    assert_eq!(decoded.get_str(text), Some("a\0b"));
+}
+
 /// A value of the wrong kind is refused, not written: the core validates, the
 /// binding must not swallow it or free something it still owns.
 #[test]
@@ -234,10 +256,6 @@ fn set_message_on_scalar_is_rejected() {
     ty.new_message().set_message(ty.field("text").unwrap());
 }
 
-/// The extended surface round-trips: deterministic/delimited encode, JSON and
-/// text print/parse, bounded decode, and the single-level visit scan.
-#[test]
-
 #[test]
 fn parse_limits_are_honored() {
     let schema = Schema::from_file(DESC).expect("load descriptor set");
@@ -251,6 +269,9 @@ fn parse_limits_are_honored() {
     assert!(ty.parse_text_limits(text, 1, 0).is_err());
 }
 
+/// The extended surface round-trips: deterministic/delimited encode, JSON and
+/// text print/parse, bounded decode, and the single-level visit scan.
+#[test]
 fn extended_surface_round_trips() {
     let schema = Schema::from_file(DESC).expect("load descriptor set");
     let ty = schema.message(MSG).expect("message type");
@@ -301,4 +322,14 @@ fn extended_surface_round_trips() {
     /* Unknown services fail to resolve; the schema simply has none. */
     assert_eq!(schema.service_count(), 0);
     assert!(schema.resolve_method("no.Such", "Nope").is_err());
+}
+
+/// A panicking visit callback must not unwind through the C frame (that would
+/// abort the process): the scan reports it as a failed visit instead.
+#[test]
+fn visit_callback_panic_is_an_error() {
+    let schema = Schema::from_file(DESC).expect("load descriptor set");
+    let ty = schema.message(MSG).expect("message type");
+    let result = ty.visit(&[0x08, 0x01], &mut |_| panic!("callback boom"));
+    assert!(result.is_err(), "panicking callback fails the scan, got {result:?}");
 }

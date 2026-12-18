@@ -39,6 +39,7 @@ module Spectest_MapValue =
         }
 
     let decode (wire: byte[]) : Spectest_MapValue =
+        if isNull (box wire) then raise (ArgumentNullException("wire"))
         use msg = ty().Decode(ReadOnlySpan wire)
         load msg
 
@@ -74,6 +75,7 @@ module Spectest_MapTest_ByIntEntry =
         }
 
     let decode (wire: byte[]) : Spectest_MapTest_ByIntEntry =
+        if isNull (box wire) then raise (ArgumentNullException("wire"))
         use msg = ty().Decode(ReadOnlySpan wire)
         load msg
 
@@ -109,6 +111,7 @@ module Spectest_MapTest_ByStrEntry =
         }
 
     let decode (wire: byte[]) : Spectest_MapTest_ByStrEntry =
+        if isNull (box wire) then raise (ArgumentNullException("wire"))
         use msg = ty().Decode(ReadOnlySpan wire)
         load msg
 
@@ -144,6 +147,7 @@ module Spectest_MapTest_ByMsgEntry =
         }
 
     let decode (wire: byte[]) : Spectest_MapTest_ByMsgEntry =
+        if isNull (box wire) then raise (ArgumentNullException("wire"))
         use msg = ty().Decode(ReadOnlySpan wire)
         load msg
 
@@ -183,6 +187,7 @@ module Spectest_MapTest =
         }
 
     let decode (wire: byte[]) : Spectest_MapTest =
+        if isNull (box wire) then raise (ArgumentNullException("wire"))
         use msg = ty().Decode(ReadOnlySpan wire)
         load msg
 

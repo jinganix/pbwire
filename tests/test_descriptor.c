@@ -2327,9 +2327,107 @@ test_service_validation(void)
     pbw_schema_free(schema);
 }
 
+/* A descriptor set with an explicit json_name that differs from the computed
+ * camel spelling, produced by protoc from `int32 foo = 1 [json_name = "Zed"]`. */
+static void
+test_json_name(void)
+{
+    static const unsigned char set[] = {
+        0x0a, 0x2d, 0x0a, 0x08, 0x6a, 0x6e, 0x2e, 0x70, 0x72, 0x6f, 0x74,
+        0x6f, 0x12, 0x02, 0x6a, 0x6e, 0x22, 0x15, 0x0a, 0x01, 0x4d, 0x12,
+        0x10, 0x0a, 0x03, 0x66, 0x6f, 0x6f, 0x18, 0x01, 0x20, 0x01, 0x28,
+        0x05, 0x52, 0x03, 0x5a, 0x65, 0x64, 0x62, 0x06, 0x70, 0x72, 0x6f,
+        0x74, 0x6f, 0x33};
+    pbw_schema *schema = NULL;
+    const pbw_descriptor *m;
+    pbw_message *msg = NULL;
+    char *out = NULL;
+    size_t len = 0;
+
+    CHECK_OK(pbw_descriptor_set_load(set, sizeof(set), &schema));
+    m = pbw_schema_find(schema, "jn.M");
+    CHECK(m != NULL);
+    if (m != NULL) {
+        CHECK_OK(pbw_json_parse(m, "{\"Zed\":7}", 9, &msg));
+        CHECK(msg != NULL && pbw_message_get(msg, 1) != NULL);
+        pbw_message_free(msg);
+        msg = NULL;
+        CHECK_OK(pbw_json_parse(m, "{\"foo\":7}", 9, &msg));
+        CHECK_OK(pbw_json_print(msg, &out, &len));
+        CHECK(len == 9 && memcmp(out, "{\"Zed\":7}", 9) == 0);
+        pbw_free(out);
+        pbw_message_free(msg);
+    }
+    pbw_schema_free(schema);
+
+    /* A name with an embedded NUL would compare as its prefix later, so the
+     * loader must reject the set instead of accepting an alias. */
+    {
+        unsigned char bad[sizeof(set)];
+
+        memcpy(bad, set, sizeof(set));
+        bad[27] = 0; /* the last 'o' in the field name "foo" */
+        schema = NULL;
+        CHECK_STATUS(PBW_ERR_INVALID,
+                     pbw_descriptor_set_load(bad, sizeof(bad), &schema));
+        pbw_schema_free(schema);
+    }
+}
+
+/* A proto2 string default carries the raw value, so protoc legitimately
+ * emits an embedded NUL for `default = "a\000b"`. The loader must keep
+ * loading the set (the C-string view ends at the NUL) instead of rejecting
+ * a valid descriptor as a hostile alias. */
+static void
+test_default_with_nul(void)
+{
+    unsigned char field[64];
+    unsigned char msg[96];
+    unsigned char file[128];
+    unsigned char set[192];
+    static const char def[3] = {'a', '\0', 'b'};
+    ds_w fw;
+    ds_w mw;
+    ds_w sw;
+    ds_w w;
+    pbw_schema *schema = NULL;
+    const pbw_field *fd;
+
+    fw.p = field;
+    fw.len = 0;
+    w_str(&fw, 1, "s");
+    w_int(&fw, 3, 1); /* number */
+    w_int(&fw, 4, 1); /* LABEL_OPTIONAL */
+    w_int(&fw, 5, 9); /* TYPE_STRING */
+    w_sub(&fw, 7, (const uint8_t *)def, sizeof(def));
+    mw.p = msg;
+    mw.len = 0;
+    w_str(&mw, 1, "M");
+    w_sub(&mw, 2, field, fw.len);
+    sw.p = file;
+    sw.len = 0;
+    w_str(&sw, 1, "d.proto");
+    w_str(&sw, 12, "proto2");
+    w_sub(&sw, 4, msg, mw.len);
+    w.p = set;
+    w.len = 0;
+    w_sub(&w, 1, file, sw.len);
+    CHECK_STATUS(PBW_OK, pbw_descriptor_set_load(set, w.len, &schema));
+    fd = schema == NULL ? NULL : pbw_descriptor_find_field(pbw_schema_find(schema, "M"), 1);
+    CHECK(fd != NULL);
+    if (fd != NULL) {
+        const char *text = pbw_field_default_value(fd);
+
+        CHECK(text != NULL && strcmp(text, "a") == 0);
+    }
+    pbw_schema_free(schema);
+}
+
 int
 main(void)
 {
+    test_json_name();
+    test_default_with_nul();
     test_schema();
     test_wire();
     test_proto2_dialect();

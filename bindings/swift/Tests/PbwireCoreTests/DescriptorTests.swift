@@ -153,6 +153,135 @@ final class DescriptorTests: XCTestCase {
         }
     }
 
+    /// A message field without a type name cannot link (the decoder would
+    /// have no message type to build), and duplicate field numbers/names
+    /// shadow each other in the slot maps: the C loader rejects both.
+    func testUnlinkableAndDuplicateFieldsAreRejected() throws {
+        func field(_ name: String, _ number: UInt32, _ type: UInt32, _ typeName: String?) -> [UInt8] {
+            var f = ld(1, Array(name.utf8))
+            f.append(contentsOf: vint(3, UInt64(number)))
+            f.append(contentsOf: vint(4, 1))
+            f.append(contentsOf: vint(5, UInt64(type)))
+            if let typeName { f.append(contentsOf: ld(6, Array(typeName.utf8))) }
+            return f
+        }
+        func setWith(_ fields: [[UInt8]]) -> [UInt8] {
+            var msg = ld(1, Array("Node".utf8))
+            for f in fields { msg.append(contentsOf: ld(2, f)) }
+            var file = ld(1, Array("deep.proto".utf8))
+            file.append(contentsOf: ld(2, Array("deep".utf8)))
+            file.append(contentsOf: ld(4, msg))
+            file.append(contentsOf: ld(12, Array("proto3".utf8)))
+            return ld(1, file)
+        }
+        // Message-typed field with no type_name.
+        XCTAssertThrowsError(try Schema(bytes: setWith([field("kid", 1, 11, nil)])))
+        // Enum-typed field with no type_name, and one naming a missing enum.
+        XCTAssertThrowsError(try Schema(bytes: setWith([field("e", 1, 14, nil)])))
+        XCTAssertThrowsError(try Schema(bytes: setWith([field("e", 1, 14, ".deep.Nope")])))
+        // Duplicate field number, then duplicate field name.
+        XCTAssertThrowsError(try Schema(bytes: setWith([
+            field("a", 1, 5, nil), field("b", 1, 5, nil),
+        ])))
+        XCTAssertThrowsError(try Schema(bytes: setWith([
+            field("a", 1, 5, nil), field("a", 2, 5, nil),
+        ])))
+        // Two extensions sharing one name load fine (the conformance
+        // suite's MessageSetCorrect declares two `message_set_extension`
+        // extensions with different numbers): only the number identifies
+        // an extension, like the C loader.
+        func extensionField(_ number: UInt32) -> [UInt8] {
+            var f = ld(1, Array("ext".utf8))
+            f.append(contentsOf: ld(2, Array(".deep.Node".utf8)))
+            f.append(contentsOf: vint(3, UInt64(number)))
+            f.append(contentsOf: vint(4, 1))
+            f.append(contentsOf: vint(5, 5))
+            return f
+        }
+        var msgSet = ld(1, Array("Node".utf8))
+        msgSet.append(contentsOf: ld(2, field("id", 1, 5, nil)))
+        var fileSet = ld(1, Array("deep.proto".utf8))
+        fileSet.append(contentsOf: ld(2, Array("deep".utf8)))
+        fileSet.append(contentsOf: ld(4, msgSet))
+        fileSet.append(contentsOf: ld(7, extensionField(100)))
+        fileSet.append(contentsOf: ld(7, extensionField(101)))
+        fileSet.append(contentsOf: ld(12, Array("proto2".utf8)))
+        let setSchema = try Schema(bytes: ld(1, fileSet))
+        XCTAssertEqual(try setSchema.message("deep.Node").def.fields.count, 3)
+    }
+
+    /// The `contentsOfFile` cap fires on the file size, before the oversized
+    /// file is read into memory.
+    func testOversizedFileIsRejectedBySize() throws {
+        let path = NSTemporaryDirectory() + "pbwire-oversized-\(UUID().uuidString).desc"
+        FileManager.default.createFile(atPath: path, contents: nil)
+        let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
+        try handle.truncate(atOffset: (1 << 20) + 1)
+        try handle.close()
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        XCTAssertThrowsError(try Schema(contentsOfFile: path)) { error in
+            XCTAssertEqual((error as? CoreError)?.status, 5)
+        }
+    }
+
+    /// Field numbers past protobuf's 2^29-1 maximum (or encoded negative)
+    /// are rejected at load; they cannot form a five-byte tag.
+    func testFieldNumberRangeIsValidated() throws {
+        for number in [UInt64(536_870_912), UInt64.max] {
+            var fld = ld(1, Array("kid".utf8))
+            fld.append(contentsOf: vint(3, number))
+            fld.append(contentsOf: vint(4, 1))
+            fld.append(contentsOf: vint(5, 11))
+            fld.append(contentsOf: ld(6, Array(".deep.Node".utf8)))
+            var msg = ld(1, Array("Node".utf8))
+            msg.append(contentsOf: ld(2, fld))
+            var file = ld(1, Array("deep.proto".utf8))
+            file.append(contentsOf: ld(2, Array("deep".utf8)))
+            file.append(contentsOf: ld(4, msg))
+            file.append(contentsOf: ld(12, Array("proto3".utf8)))
+            XCTAssertThrowsError(try Schema(bytes: ld(1, file)), "field number \(number) must fail")
+        }
+    }
+
+    /// `deepRequired` propagates along a long message chain declared
+    /// leaf-first (the ordering that defeats a repeated fixpoint scan):
+    /// M0 -> M1 -> ... -> M1999, the last carrying a required field, all
+    /// under the default 1 MiB load cap.
+    func testDeepRequiredPropagatesAlongAChain() throws {
+        func msgField(_ name: String, _ number: UInt32, _ target: String) -> [UInt8] {
+            var f = ld(1, Array(name.utf8))
+            f.append(contentsOf: vint(3, UInt64(number)))
+            f.append(contentsOf: vint(4, 1))
+            f.append(contentsOf: vint(5, 11))
+            f.append(contentsOf: ld(6, Array(target.utf8)))
+            return f
+        }
+        let n = 2000
+        var file = ld(1, Array("chain.proto".utf8))
+        file.append(contentsOf: ld(2, Array("t".utf8)))
+        // proto2: `optional`/`required` labels carry presence.
+        file.append(contentsOf: ld(12, Array("proto2".utf8)))
+        for i in (0..<n).reversed() {
+            var msg = ld(1, Array("M\(i)".utf8))
+            if i + 1 < n {
+                msg.append(contentsOf: ld(2, msgField("next", 1, ".t.M\(i + 1)")))
+            } else {
+                var req = ld(1, Array("id".utf8))
+                req.append(contentsOf: vint(3, 1))
+                req.append(contentsOf: vint(4, 2)) // LABEL_REQUIRED
+                req.append(contentsOf: vint(5, 5)) // TYPE_INT32
+                msg.append(contentsOf: ld(2, req))
+            }
+            file.append(contentsOf: ld(4, msg))
+        }
+        let schema = try Schema(bytes: ld(1, file))
+        XCTAssertTrue(try schema.message("t.M\(n - 1)").def.hasRequired)
+        XCTAssertTrue(
+            try schema.message("t.M0").def.deepRequired,
+            "required-ness reaches the head of the chain")
+        XCTAssertTrue(try schema.message("t.M\(n / 2)").def.deepRequired)
+    }
+
     // ------------------------------------------------------------ fixtures
 
     private func varint(_ v: UInt64) -> [UInt8] {

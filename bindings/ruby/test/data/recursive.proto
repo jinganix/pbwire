@@ -1,0 +1,7 @@
+syntax = "proto3";
+package pbwire.ruby.test;
+message Node {
+  string name = 1;
+  Node next = 2;
+  repeated Node kids = 3;
+}
