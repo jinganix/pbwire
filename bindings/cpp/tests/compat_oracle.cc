@@ -309,7 +309,10 @@ struct StructAdapter {
         size_t n = 0;
 
         CHECK_OK(structtest_scalars3_encode(schema, &m, &w, &n));
-        std::string s((const char *)w, n);
+        /* A failed encode leaves w NULL: string(NULL, 0) is not a valid
+         * way to spell empty, so branch instead of relying on memcpy. */
+        std::string s(w != nullptr ? std::string((const char *)w, n)
+                                   : std::string());
         pbw_free(w);
         return s;
     }
@@ -323,8 +326,8 @@ struct StructAdapter {
         s.str = m.str != nullptr ? m.str : "";
         s.i32 = m.i32;
         s.n_nums = m.n_nums;
-        s.nums[0] = m.n_nums > 0 ? m.nums[0] : 0;
-        s.nums[1] = m.n_nums > 1 ? m.nums[1] : 0;
+        s.nums[0] = m.nums != nullptr && m.n_nums > 0 ? m.nums[0] : 0;
+        s.nums[1] = m.nums != nullptr && m.n_nums > 1 ? m.nums[1] : 0;
         s.inner = m.inner != nullptr && m.inner->name != nullptr
                       ? m.inner->name
                       : "";

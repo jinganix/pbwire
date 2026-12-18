@@ -123,7 +123,7 @@ one thread, like the C core.
 | tests | `Tests/PbwireTests/PbwireTests.swift`, `GeneratedTest.swift`, `InPlaceTest.swift` | XCTest self-check: descriptor load, full round trip, pinned bytes, presence, repeated fields, errors, lifetime loop, JSON/text, deterministic encoding, delimited framing, explicit limits; the generated models; and the mirror gate (bytes, fields, re-encode, layout rows) |
 | benchmark | `Sources/Bench/main.swift`, `Sources/Pbench/` (arms, payload, provisional compare), `benchmarks/baseline/` | the four standard tiers with both rows (`pbwire-swift-tree`, `pbwire-swift-shim`) vs apple/swift-protobuf (`benchmarks/bench.sh`) |
 | fixture | `tests/data/probe.proto` + committed `probe.desc`, `tests/data/matrix3.desc`, `tests/data/maptest.desc` (maps for the deterministic row) | regenerate with `protoc -Itests/data --descriptor_set_out=tests/data/probe.desc tests/data/probe.proto` (`build.sh` also regenerates `matrix3.desc`/`maptest.desc` from `bindings/c/tests/data` when protoc exists) |
-| conformance | `conformance/README.md` | how the official suite covers this binding (via the C testee) |
+| conformance | `conformance/README.md` | how the official suite covers this binding (pure-core testee; the FFI path shares the C testee's codec) |
 
 ## Benchmarks
 

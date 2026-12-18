@@ -47,15 +47,20 @@ pub const Tutorial_Person_PhoneNumber = struct {
 
     pub fn load(allocator: std.mem.Allocator, _ : *const pbwire.Schema, msg: *const pbwire.Message, ty: pbwire.MessageType) !Tutorial_Person_PhoneNumber {
         var out: Tutorial_Person_PhoneNumber = .{};
+        errdefer out.deinit(allocator);
         {
             const f = try ty.field("number");
             out.number = (if (msg.getStr(f)) |s| try allocator.dupe(u8, s) else "");
         }
         {
             const f = try ty.field("type");
-            if (msg.has(f)) { out.type_ = @enumFromInt(msg.getI64(f)); }
+            if (msg.has(f)) { out.type_ = std.enums.fromInt(Tutorial_Person_PhoneType, @as(i32, @truncate(msg.getI64(f)))) orelse .MOBILE; }
         }
         return out;
+    }
+
+    pub fn deinit(self: *const Tutorial_Person_PhoneNumber, allocator: std.mem.Allocator) void {
+        if (self.number.len > 0) allocator.free(self.number);
     }
 };
 
@@ -128,6 +133,7 @@ pub const Tutorial_Person = struct {
 
     pub fn load(allocator: std.mem.Allocator, schema: *const pbwire.Schema, msg: *const pbwire.Message, ty: pbwire.MessageType) !Tutorial_Person {
         var out: Tutorial_Person = .{};
+        errdefer out.deinit(allocator);
         {
             const f = try ty.field("name");
             out.name = (if (msg.getStr(f)) |s| try allocator.dupe(u8, s) else "");
@@ -145,6 +151,8 @@ pub const Tutorial_Person = struct {
             if (msg.value(f)) |v| {
                 const sty = try schema.messageType("tutorial.Person.PhoneNumber");
                 var xs = try allocator.alloc(Tutorial_Person_PhoneNumber, v.len());
+                @memset(xs, std.mem.zeroes(Tutorial_Person_PhoneNumber));
+                out.phones = xs;
                 for (0..v.len()) |i| {
                     if (v.at(i)) |item| {
                         if (item.asMessage()) |sub| {
@@ -152,10 +160,16 @@ pub const Tutorial_Person = struct {
                         }
                     }
                 }
-                out.phones = xs;
             }
         }
         return out;
+    }
+
+    pub fn deinit(self: *const Tutorial_Person, allocator: std.mem.Allocator) void {
+        if (self.name.len > 0) allocator.free(self.name);
+        if (self.email) |v| { if (v.len > 0) allocator.free(v); }
+        for (self.phones) |el| el.deinit(allocator);
+        if (self.phones.len > 0) allocator.free(self.phones);
     }
 };
 
@@ -221,11 +235,14 @@ pub const Tutorial_AddressBook = struct {
 
     pub fn load(allocator: std.mem.Allocator, schema: *const pbwire.Schema, msg: *const pbwire.Message, ty: pbwire.MessageType) !Tutorial_AddressBook {
         var out: Tutorial_AddressBook = .{};
+        errdefer out.deinit(allocator);
         {
             const f = try ty.field("people");
             if (msg.value(f)) |v| {
                 const sty = try schema.messageType("tutorial.Person");
                 var xs = try allocator.alloc(Tutorial_Person, v.len());
+                @memset(xs, std.mem.zeroes(Tutorial_Person));
+                out.people = xs;
                 for (0..v.len()) |i| {
                     if (v.at(i)) |item| {
                         if (item.asMessage()) |sub| {
@@ -233,10 +250,14 @@ pub const Tutorial_AddressBook = struct {
                         }
                     }
                 }
-                out.people = xs;
             }
         }
         return out;
+    }
+
+    pub fn deinit(self: *const Tutorial_AddressBook, allocator: std.mem.Allocator) void {
+        for (self.people) |el| el.deinit(allocator);
+        if (self.people.len > 0) allocator.free(self.people);
     }
 };
 

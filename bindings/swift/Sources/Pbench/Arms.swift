@@ -113,7 +113,7 @@ public final class ShimArm {
         if back.innersValues.count != n { return "inners count" }
         if n > 0 {
             let last = back.innersValues[n - 1]
-            if last.value != Int32(n) || String(cString: last.name!) != "grandkid" {
+            if last.value != Int32(n) || last.name.map({ String(cString: $0) }) != "grandkid" {
                 return "inners last"
             }
         }

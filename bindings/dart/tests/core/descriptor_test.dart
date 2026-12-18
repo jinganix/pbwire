@@ -25,16 +25,168 @@ MessageType typeOf(String file, String name) {
 void main(List<String> args) {
   data = args.isNotEmpty
       ? args[0]
-      : File.fromUri(Platform.script).parent.parent.parent.path +
-          '/../c/tests/data';
+      : File.fromUri(Platform.script).parent.parent.parent.path + '/../c/tests/data';
 
   _matrix3();
   _matrix2();
   _grouptest();
   _oneoftest();
   _synthetic();
+  _badFieldNumbers();
 
   done('core/descriptor_test');
+}
+
+/* Field numbers come from untrusted descriptor bytes: the C core only
+ * accepts 1..536870911 and no duplicates (ds_add_field), so the pure
+ * reader must reject the same inputs instead of indexing its slot table
+ * out of range or accepting a wrapped tag. */
+void _badFieldNumbers() {
+  Uint8List varint(int v) {
+    final out = <int>[];
+    var x = BigInt.from(v).toUnsigned(64);
+    final m127 = BigInt.from(0x7f);
+    while (x > m127) {
+      out.add((x & m127).toInt() | 0x80);
+      x = x >> 7;
+    }
+    out.add(x.toInt());
+    return Uint8List.fromList(out);
+  }
+
+  Uint8List ld(int field, List<int> payload) =>
+      Uint8List.fromList([(field << 3) | 2, ...varint(payload.length), ...payload]);
+  Uint8List vi(int field, int v) => Uint8List.fromList([(field << 3), ...varint(v)]);
+  Uint8List buildSet(int number, {bool dup = false}) {
+    Uint8List fld() => Uint8List.fromList([
+          ...ld(1, [0x78]),
+          ...vi(3, number),
+          ...vi(4, 1),
+          ...vi(5, 5),
+        ]);
+    final msg = Uint8List.fromList([
+      ...ld(1, [0x4d]),
+      ...ld(2, fld()),
+      if (dup) ...ld(2, fld()),
+    ]);
+    return ld(1, ld(4, msg));
+  }
+
+  bool coreThrows(void Function() op) {
+    try {
+      op();
+      return false;
+    } on CoreError {
+      return true;
+    }
+  }
+
+  check(coreThrows(() => Schema.fromBytes(buildSet(-1))), 'negative field number rejected');
+  check(coreThrows(() => Schema.fromBytes(buildSet(536870912))), 'over-max field number rejected');
+  check(coreThrows(() => Schema.fromBytes(buildSet(1, dup: true))),
+      'duplicate field number rejected');
+  check(Schema.fromBytes(buildSet(536870911)).message('M').def.fields.single.number == 536870911,
+      'max field number accepted');
+
+  // The C core's link-time rejections (schema.c): a message/group/enum
+  // field without a type name, a repeated oneof member, and packed on a
+  // non-repeated or non-packable field fail the load here too, instead of
+  // reaching the codec with no type to decode into.
+  Uint8List setForField(List<int> fld, {bool withOneof = false}) {
+    final msg = <int>[
+      ...ld(1, [0x4d]),
+      ...ld(2, fld),
+      if (withOneof) ...ld(8, ld(1, 'choice'.codeUnits)),
+    ];
+    return ld(1, ld(4, Uint8List.fromList(msg)));
+  }
+
+  List<int> fieldOf(
+          {int type = 5,
+          int label = 1,
+          bool typeName = false,
+          int? oneofIndex,
+          bool packed = false}) =>
+      [
+        ...ld(1, [0x78]),
+        ...vi(3, 1),
+        ...vi(4, label),
+        ...vi(5, type),
+        if (typeName) ...ld(6, '.M'.codeUnits),
+        if (oneofIndex != null) ...vi(9, oneofIndex),
+        if (packed) ...ld(8, vi(2, 1)),
+      ];
+
+  check(coreThrows(() => Schema.fromBytes(setForField(fieldOf(type: 11)))),
+      'message field without a type name rejected');
+  check(coreThrows(() => Schema.fromBytes(setForField(fieldOf(type: 14)))),
+      'enum field without a type name rejected');
+  check(!coreThrows(() => Schema.fromBytes(setForField(fieldOf(type: 11, typeName: true)))),
+      'message field with a type name still loads');
+  check(
+      coreThrows(
+          () => Schema.fromBytes(setForField(fieldOf(label: 3, oneofIndex: 0), withOneof: true))),
+      'repeated oneof member rejected');
+  check(coreThrows(() => Schema.fromBytes(setForField(fieldOf(packed: true)))),
+      'packed on a singular field rejected');
+  check(!coreThrows(() => Schema.fromBytes(setForField(fieldOf(label: 3, packed: true)))),
+      'packed on a repeated numeric field still loads');
+
+  // MessageSet-style extensions: two holders nested in the extendee each
+  // declare an extension with the same short name but different numbers.
+  // They are distinct fields (global names differ by declaring scope), so
+  // the descriptor set the conformance suite carries must load.
+  Uint8List extSet() {
+    List<int> extField(int number) => [
+          ...ld(1, [0x78]),
+          ...ld(2, '.M'.codeUnits),
+          ...vi(3, number),
+          ...vi(4, 1),
+          ...vi(5, 5),
+        ];
+    List<int> holder(String name, int number) => [
+          ...ld(1, name.codeUnits),
+          ...ld(6, extField(number)),
+        ];
+    final msg = <int>[
+      ...ld(1, [0x4d]),
+      ...ld(3, holder('A', 100)),
+      ...ld(3, holder('B', 101)),
+    ];
+    return ld(1, ld(4, Uint8List.fromList(msg)));
+  }
+
+  check(!coreThrows(() => Schema.fromBytes(extSet())),
+      'same short-named extensions from different scopes load');
+  check(Schema.fromBytes(extSet()).message('M').def.fields.length == 2,
+      'both same-named extensions attach to the extendee');
+
+  // A type-reference chain M0 -> M1 -> ... is flat in the descriptor bytes
+  // (no nesting for the parse cap to see) but recurses once per type at
+  // build time: it must fail as a CoreError, not overflow the stack.
+  Uint8List chainSet(int n) {
+    final out = <int>[];
+    for (var i = 0; i < n; i++) {
+      final msg = <int>[
+        ...ld(1, 'M$i'.codeUnits),
+        if (i + 1 < n)
+          ...ld(2, [
+            ...ld(1, 'next'.codeUnits),
+            ...vi(3, 1),
+            ...vi(4, 1),
+            ...vi(5, 11),
+            ...ld(6, '.M${i + 1}'.codeUnits),
+          ]),
+      ];
+      out.addAll(ld(4, msg));
+    }
+    return ld(1, out);
+  }
+
+  check(coreThrows(() => Schema.fromBytes(chainSet(1500))),
+      'deep type-reference chain rejected as CoreError');
+  check(Schema.fromBytes(chainSet(10)).message('M9').def.fullName == 'M9',
+      'short type chain still loads');
 }
 
 void _matrix3() {
@@ -42,8 +194,7 @@ void _matrix3() {
   check(fieldCount(def) == 22, 'matrix3.desc: 22 fields');
   check(def.fullName == 'structtest.Scalars3', 'matrix3.desc: full name');
   for (var i = 0; i < 22; i++) {
-    check(def.fields[i].number == i + 1,
-        'field ${i + 1} is numbered ${def.fields[i].number}');
+    check(def.fields[i].number == i + 1, 'field ${i + 1} is numbered ${def.fields[i].number}');
   }
   check(def.fields[0].name == 'i32', 'first field is i32');
   check(def.fields[21].name == 'flags', 'last field is flags');

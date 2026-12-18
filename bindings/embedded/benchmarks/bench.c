@@ -89,11 +89,11 @@ fill_tree(pbw_ctx *ctx, pbw_message *msg, int samples)
 {
     float temp = 21.5f;
     double pressure = 1013.25;
-    uint64_t temp_bits;
+    uint64_t temp_bits = 0;
     uint64_t pressure_bits;
     int i;
 
-    memcpy(&temp_bits, &temp, sizeof(temp_bits));
+    memcpy(&temp_bits, &temp, sizeof(temp));
     memcpy(&pressure_bits, &pressure, sizeof(pressure_bits));
     pbw_message_set(msg, 1, pbw_value_new_uint_ctx(ctx, 42));
     pbw_message_set(msg, 2, pbw_value_new_uint_ctx(ctx, 1700000000));

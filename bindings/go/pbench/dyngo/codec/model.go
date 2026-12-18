@@ -15,6 +15,9 @@ func EncodeModel(msg any, t *Table) ([]byte, error) {
 	if msg == nil || (reflect.ValueOf(msg).Kind() == reflect.Ptr && reflect.ValueOf(msg).IsNil()) {
 		return []byte{}, nil
 	}
+	if t == nil {
+		return nil, ErrNilTable
+	}
 	cap0 := t.capHint()
 	if cap0 < 256 {
 		cap0 = 256
@@ -33,6 +36,9 @@ func EncodeModel(msg any, t *Table) ([]byte, error) {
 func DecodeModel(wire []byte, msg any, t *Table) error {
 	if msg == nil || (reflect.ValueOf(msg).Kind() == reflect.Ptr && reflect.ValueOf(msg).IsNil()) {
 		return fmt.Errorf("pbwire: unmarshal into a nil message")
+	}
+	if t == nil {
+		return ErrNilTable
 	}
 	d := Decoder{Buf: wire}
 	a := Arena{}

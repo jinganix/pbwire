@@ -149,4 +149,34 @@ check(Spectest_Oneof1::fromString($reference_oneof)->getName() === 'a', 'cleared
 PbwireFile_Oneof1::init();
 check(Spectest_Oneof1::fromString($reference_oneof)->getName() === 'a', 'init keeps embedded');
 
+/* RepeatedField out-of-range reads fail like writes do (no warning+null). */
+$rf = new \Pbwire\RepeatedField('int32', [1, 2]);
+foreach ([2, -1, 'a'] as $badIndex) {
+    try {
+        $rf[$badIndex];
+        check(false, "RepeatedField get at $badIndex accepted");
+    } catch (\OutOfRangeException) {
+        check(true, "RepeatedField get at $badIndex rejected");
+    }
+}
+check($rf[1] === 2 && isset($rf[0]) && !isset($rf[5]), 'RepeatedField in-range access intact');
+
+/* Non-integer offsets: isset must not deprecate or throw, and get/set must
+ * fail with OutOfRangeException, not a string-conversion Error. */
+check(!isset($rf[1.5]) && !isset($rf[null]) && !isset($rf[new stdClass]), 'RepeatedField isset rejects non-int offsets');
+foreach ([1.5, new stdClass] as $badKey) {
+    try {
+        $rf[$badKey];
+        check(false, 'RepeatedField get non-int accepted');
+    } catch (\OutOfRangeException) {
+        check(true, 'RepeatedField get non-int rejected');
+    }
+    try {
+        $rf[$badKey] = 1;
+        check(false, 'RepeatedField set non-int accepted');
+    } catch (\OutOfRangeException) {
+        check(true, 'RepeatedField set non-int rejected');
+    }
+}
+
 printf("generated_test: %d checks passed\n", $checks);

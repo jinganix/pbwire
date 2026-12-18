@@ -238,6 +238,12 @@ void _utf8() {
       wire.utf8Decode(Uint8List.fromList([0x61, 0xff, 0x62]), 0, 3) ==
           'a\ufffdb',
       'a malformed byte decodes to one U+FFFD');
+  // Overlong 2-byte forms are malformed units too, not their ASCII face:
+  // C0 80 must not decode to a NUL, nor C1 A1 to 'a'.
+  check(wire.utf8Decode(Uint8List.fromList([0xc0, 0x80]), 0, 2) == '\ufffd',
+      'overlong NUL decodes to U+FFFD');
+  check(wire.utf8Decode(Uint8List.fromList([0xc1, 0xa1]), 0, 2) == '\ufffd',
+      'overlong a decodes to U+FFFD');
 }
 
 /// The test's own UTF-8 encoder: `utf8Encode` from wire.dart is not exported.

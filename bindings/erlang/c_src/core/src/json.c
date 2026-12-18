@@ -77,6 +77,25 @@ j_json_name(const char *name, char *out, size_t cap)
     return json_camel_impl(name, out, cap, 0);
 }
 
+/* The descriptor's json_name wins over the computed spelling. A name too
+ * long for the buffer reports its full length, so callers reject it just
+ * like a truncated computed name. */
+static size_t
+j_field_json_name(const pbw_field *field, char *out, size_t cap)
+{
+    size_t n;
+
+    if (field->json_name == NULL || field->json_name[0] == '\0') {
+        return j_json_name(field->name, out, cap);
+    }
+    n = strlen(field->json_name);
+    if (n >= cap) {
+        return n;
+    }
+    memcpy(out, field->json_name, n + 1);
+    return n;
+}
+
 /* protoc's ToCamelCase with a lowercased first letter. Same overflow
  * contract as j_json_name. */
 static size_t
@@ -93,7 +112,7 @@ j_camel_name(const char *name, char *out, size_t cap)
 static int
 j_print_name(const pbw_field *field, char *out, size_t cap)
 {
-    return j_json_name(field->name, out, cap) < cap;
+    return j_field_json_name(field, out, cap) < cap;
 }
 
 /* The reference parser matches camelCase names, then proto names, then json
@@ -233,7 +252,7 @@ j_index_build(j_index *ix, const pbw_descriptor *desc)
         }
         ix->camel[slot].hash = h;
         ix->camel[slot].row = (uint32_t)(i + 1);
-        m = j_json_name(f->name, tmp, sizeof(tmp));
+        m = j_field_json_name(f, tmp, sizeof(tmp));
         if (m >= sizeof(tmp)) {
             continue;
         }
@@ -278,7 +297,7 @@ j_index_lookup(const pbw_descriptor *desc, const j_slot *tab, size_t size,
                 /* The accepted spelling length stays PBW_NAME_BUF (like
                  * the linear loops below): the scratch only grew to
                  * share the buffer with the extension-key probe. */
-                m = use_json ? j_json_name(f->name, tmp, PBW_NAME_BUF)
+                m = use_json ? j_field_json_name(f, tmp, PBW_NAME_BUF)
                              : j_camel_name(f->name, tmp, PBW_NAME_BUF);
                 /* Truncated spellings never match: m >= PBW_NAME_BUF
                  * implies m != len (len < PBW_NAME_BUF was checked by
@@ -450,7 +469,7 @@ j_field_by_name(j_cache *cache, const pbw_descriptor *desc, const char *key,
         if (f->is_extension) {
             continue;
         }
-        m = j_json_name(f->name, tmp, PBW_NAME_BUF);
+        m = j_field_json_name(f, tmp, PBW_NAME_BUF);
         if (m >= PBW_NAME_BUF) {
             continue;
         }
@@ -1677,11 +1696,33 @@ j_print_struct_value(j_out *j, const pbw_message *msg)
     size_t i;
     size_t k;
     int first = 1;
+    uint8_t *skip = NULL;
 
     j_ch(j, '{');
     if (fields != NULL && fields->kind == PBW_VALUE_LIST) {
         if (!j_list_items_ok(j, fields)) {
             return;
+        }
+        /* Struct entries are map-shaped: reuse the map printer's sort-based
+         * winner pass so a duplicate-heavy Struct is not quadratic. */
+        if (fields->as.list.len > 32) {
+            int winners;
+
+            skip = (uint8_t *)calloc(fields->as.list.len, 1);
+            if (skip == NULL) {
+                j->status = PBW_ERR_NOMEM;
+                return;
+            }
+            winners = j_map_winners(fields, skip);
+            if (winners < 0) {
+                free(skip);
+                j->status = PBW_ERR_NOMEM;
+                return;
+            }
+            if (winners > 0) {
+                free(skip);
+                skip = NULL;
+            }
         }
         for (i = 0; i < fields->as.list.len; i++) {
             const pbw_value *item = fields->as.list.items[i];
@@ -1693,6 +1734,7 @@ j_print_struct_value(j_out *j, const pbw_message *msg)
             if (item == NULL || item->kind != PBW_VALUE_MESSAGE ||
                 item->as.msg == NULL) {
                 j->status = PBW_ERR_INVALID;
+                free(skip);
                 return;
             }
             m = item->as.msg;
@@ -1701,27 +1743,32 @@ j_print_struct_value(j_out *j, const pbw_message *msg)
             if (key == NULL || key->kind != PBW_VALUE_BYTES ||
                 val == NULL || !pbw_bytes_readable(key)) {
                 j->status = PBW_ERR_INVALID;
+                free(skip);
                 return;
             }
             /* Binary input may repeat a key: only the last one prints,
              * like j_print_map does for map fields. */
-            for (k = i + 1; k < fields->as.list.len; k++) {
-                const pbw_value *later = fields->as.list.items[k];
-                const pbw_value *later_key;
+            if (skip != NULL) {
+                last = !skip[i];
+            } else {
+                for (k = i + 1; k < fields->as.list.len; k++) {
+                    const pbw_value *later = fields->as.list.items[k];
+                    const pbw_value *later_key;
 
-                if (later == NULL || later->kind != PBW_VALUE_MESSAGE ||
-                    later->as.msg == NULL) {
-                    continue;
-                }
-                later_key = pbw_message_get(later->as.msg, 1);
-                if (later_key != NULL &&
-                    later_key->kind == PBW_VALUE_BYTES &&
-                    later_key->as.bytes.len == key->as.bytes.len &&
-                    pbw_bytes_readable(later_key) &&
-                    memcmp(later_key->as.bytes.data, key->as.bytes.data,
-                           key->as.bytes.len) == 0) {
-                    last = 0;
-                    break;
+                    if (later == NULL || later->kind != PBW_VALUE_MESSAGE ||
+                        later->as.msg == NULL) {
+                        continue;
+                    }
+                    later_key = pbw_message_get(later->as.msg, 1);
+                    if (later_key != NULL &&
+                        later_key->kind == PBW_VALUE_BYTES &&
+                        later_key->as.bytes.len == key->as.bytes.len &&
+                        pbw_bytes_readable(later_key) &&
+                        memcmp(later_key->as.bytes.data, key->as.bytes.data,
+                               key->as.bytes.len) == 0) {
+                        last = 0;
+                        break;
+                    }
                 }
             }
             if (!last) {
@@ -1743,10 +1790,12 @@ j_print_struct_value(j_out *j, const pbw_message *msg)
                 j_print_value(j, val->as.msg);
             } else {
                 j->status = PBW_ERR_INVALID;
+                free(skip);
                 return;
             }
         }
     }
+    free(skip);
     j_ch(j, '}');
 }
 

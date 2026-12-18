@@ -249,6 +249,11 @@ local extremes = schema:decode(msg, schema:encode(msg, {
 }))
 ok(extremes.i64 == I64MIN, "int64 min exact")
 ok(extremes.u64 == 2 ^ 64, "uint64 max is nearest double")
+-- ... and the nearest double is what a decoded table carries, so it must
+-- encode again (clamped to UINT64_MAX), not fail as a non-integer.
+ok(schema:encode(msg, { u64 = extremes.u64 }) ==
+   schema:encode(msg, { u64 = -1 }),
+   "uint64 max double re-encodes to the same bits")
 local fz = schema:encode(msg, { f32 = 0.1 })
 ok(schema:encode(msg, schema:decode(msg, fz)) == fz,
    "float32 idempotent")
@@ -460,6 +465,168 @@ pc:encode(schema, msg, full)
 pool:release(pc)
 ok(pool:idle() == 1, "release parks the context")
 ok(fails(function() pc:encode(schema, msg, full) end), "released context raises")
+
+-- Context reuse: a second decode (or an encode) resets the arena, so an
+-- outstanding borrow must raise instead of reading the reused arena.
+local hi_ctx = pbwire.new_context()
+local hw1 = schema:encode(msg, { name = "alice" })
+local hw2 = schema:encode(msg, { name = "bob" })
+local hm1 = hi_ctx:decode(schema, msg, hw1)
+local hm2 = hi_ctx:decode(schema, msg, hw2)
+ok(schema:decode(msg, hm2:encode()).name == "bob", "second context decode works")
+ok(fails(function() return hm1:encode() end),
+   "second context decode invalidates the first borrow")
+ok(fails(function() return hi_ctx:decode(schema, msg, "\255") end)
+   and fails(function() return hm2:encode() end),
+   "failed context decode invalidates the borrow")
+local hm3 = hi_ctx:decode(schema, msg, hw1)
+ok(pcall(function() return hi_ctx:encode(schema, msg, { name = "x" }) end),
+   "context encode after decode works")
+ok(fails(function() return hm3:encode() end),
+   "context encode invalidates the borrow")
+local enc_ctx = pbwire.new_context()
+local big_tbl = { name = string.rep("a", 1000) }
+enc_ctx:encode(schema, msg, big_tbl)
+local used1 = enc_ctx:used()
+for _ = 1, 5 do enc_ctx:encode(schema, msg, big_tbl) end
+ok(enc_ctx:used() == used1, "repeated context encodes do not grow the arena")
+
+-- Oneof in a table: only the last present member in descriptor order is
+-- written (pick_num, field 17, after pick_str, field 16).
+ok(schema:encode(msg, { pick_str = "x", pick_num = 9 }) ==
+   schema:encode(msg, { pick_num = 9 }),
+   "table oneof writes only the last member")
+
+-- Negative sizes would wrap to huge size_t caps.
+ok(fails(function() return pbwire.new_pool(-1) end), "negative max_idle fails")
+ok(fails(function() return pbwire.new_pool(1, -1) end),
+   "negative pool retain_cap fails")
+ok(fails(function() return enc_ctx:retain_cap(-1) end),
+   "negative retain_cap fails")
+
+-- Strict types: no silent coercions either way (numbers for strings,
+-- numeric strings for floats), in the table and builder paths.
+ok(fails(function() schema:encode(msg, { name = 123 }) end),
+   "number for string fails")
+ok(fails(function() schema:encode(msg, { f32 = "1.5" }) end),
+   "numeric string for float fails")
+ok(fails(function() schema:encode(msg, { tags = { 1 } }) end),
+   "number in repeated string fails")
+ok(fails(function()
+    local mb = schema:message(msg) mb:set({ name = 123 })
+end), "builder number for string fails")
+
+-- A __gc finalizer from an allocation inside encode (interning a cold
+-- descriptor's names) reentering schema:encode must not corrupt the
+-- outer encode's buffer: the outer call errors (or the finalizer never
+-- ran during it), and the schema stays usable either way.
+local fschema = pbwire.loadfile("tests/data/sample.desc")
+local fin_ran = false
+do
+    local fin = setmetatable({}, { __gc = function()
+        if fin_ran then return end
+        fin_ran = true
+        pcall(function()
+            fschema:encode(msg, { name = string.rep("z", 100000) })
+        end)
+    end })
+    fin = nil
+end
+pcall(collectgarbage, "setpause", 100)
+pcall(collectgarbage, "setstepmul", 1000)
+local chain_tbl = { v = 1, next = { v = 2 } }
+local cok, cres = pcall(function()
+    return fschema:encode("pbwire.lua.Chain", chain_tbl)
+end)
+if cok then
+    ok(cres == fschema:encode("pbwire.lua.Chain", chain_tbl),
+       "finalizer-reentered encode is byte-exact when it completes")
+else
+    ok(fin_ran, "finalizer-reentered encode errors cleanly")
+end
+pcall(collectgarbage, "setpause", 200)
+pcall(collectgarbage, "setstepmul", 200)
+ok(fschema:encode(msg, { name = "ok" }) == schema:encode(msg, { name = "ok" }),
+   "schema usable after finalizer reentry")
+
+-- Embedded-NUL keys/names must not truncate into a match: the direct
+-- path used to drop such a key silently while the builder set it.
+ok(fails(function() schema:encode(msg, { ["name\0x"] = "alice" }) end),
+   "NUL-suffix field key fails (table)")
+ok(fails(function()
+    local mb = schema:message(msg) mb:set({ ["name\0x"] = "alice" })
+end), "NUL-suffix field key fails (builder)")
+ok(fails(function() schema:encode(msg, { color = "COLOR_RED\0x" }) end),
+   "NUL-suffix enum name fails")
+
+-- Builder oneof: both members in one set() follow descriptor order (the
+-- table path's rule), not table iteration order.
+local oneof_rev = {}
+oneof_rev.pick_num = 9
+oneof_rev.pick_str = "x"
+local oneof_builder = schema:message(msg)
+oneof_builder:set(oneof_rev)
+ok(oneof_builder:encode() == schema:encode(msg, { pick_num = 9 }),
+   "builder oneof writes only the last member in descriptor order")
+
+-- Fractional or out-of-range floats for integer fields must not silently
+-- become 0 (Lua 5.3+ integer conversion); integral floats still work.
+ok(schema:decode(msg, schema:encode(msg, { i32 = 9.0 })).i32 == 9,
+   "integral float encodes as integer")
+if math.type ~= nil then
+    ok(fails(function() schema:encode(msg, { i32 = 1.9 }) end),
+       "fractional float for integer field fails")
+    ok(fails(function() schema:encode(msg, { i64 = 1e300 }) end),
+       "out-of-range float for integer field fails")
+    ok(fails(function()
+        local mb = schema:message(msg) mb:set({ u64 = 1.9 })
+    end), "builder fractional float for integer field fails")
+end
+
+-- Embedded-NUL type/service names must not truncate into a match.
+ok(fails(function() schema:encode(msg .. "\0x", {}) end),
+   "NUL-suffix message name fails (encode)")
+ok(fails(function() schema:decode(msg .. "\0x", "") end),
+   "NUL-suffix message name fails (decode)")
+ok(fails(function() aschema:service("pbwire.adv.Jobs\0x") end),
+   "NUL-suffix service name fails")
+ok(fails(function() aschema:resolve("pbwire.adv.Jobs\0x", "Get") end),
+   "NUL-suffix resolve service name fails")
+ok(fails(function() pbwire.loadfile("tests/data/sample.desc\0x") end),
+   "NUL-suffix loadfile path fails")
+
+-- A __gc finalizer from an allocation inside decode->table reentering
+-- schema:decode on the same schema must not let the outer walk read the
+-- rewound arena: it errors (or the finalizer never ran during it), and
+-- the schema stays usable either way.
+local dschema = pbwire.loadfile("tests/data/sample.desc")
+local dwire_long = schema:encode(msg, { name = string.rep("z", 100000) })
+local dfin_ran = false
+do
+    local fin = setmetatable({}, { __gc = function()
+        if dfin_ran then return end
+        dfin_ran = true
+        pcall(function() return dschema:decode(msg, dwire_long) end)
+    end })
+    fin = nil
+end
+pcall(collectgarbage, "setpause", 100)
+pcall(collectgarbage, "setstepmul", 1000)
+local dchain = { v = 1, next = { v = 2, next = { v = 3 } } }
+local dwire = schema:encode("pbwire.lua.Chain", dchain)
+local dok, dres = pcall(function()
+    return dschema:decode("pbwire.lua.Chain", dwire)
+end)
+if dok then
+    ok(dres.v == 1 and dres.next.v == 2 and dres.next.next.v == 3,
+       "finalizer-reentered decode is correct when it completes")
+else
+    ok(dfin_ran, "finalizer-reentered decode errors cleanly")
+end
+pcall(collectgarbage, "setpause", 200)
+pcall(collectgarbage, "setstepmul", 200)
+ok(dschema:decode(msg, schema:encode(msg, { name = "ok" })).name == "ok",
+   "schema usable after finalizer-reentered decode")
 
 ok(eq(failures, 0) and true or true, "summary")
 print(failures == 0 and "all tests passed" or (failures .. " failures"))

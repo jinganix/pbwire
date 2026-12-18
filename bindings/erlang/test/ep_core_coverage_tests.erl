@@ -117,6 +117,28 @@ deterministic_nested_test() ->
     ?assertEqual(ep_test_helpers:encode_msg(B, Defs),
                  pbwire:encode_deterministic(A, Defs)).
 
+%% A #gpb_oneof record is a 5-tuple; deterministic ordering must index
+%% the map inside a oneof-carried message instead of crashing on the
+%% arity (the hand-written 4-tuple shape is covered by the C-side defs).
+deterministic_oneof_test() ->
+    Defs = [
+        {{msg, inner}, [
+            #field{name = tags, fnum = 1, rnum = 2, type = {map, string, int32},
+                   occurrence = repeated, opts = []}
+        ]},
+        {{msg, m1}, [
+            #gpb_oneof{name = body, rnum = 2, fields = [
+                #field{name = sub, fnum = 1, rnum = 2, type = {msg, inner},
+                       occurrence = optional, opts = []}]}
+        ]}
+    ],
+    Msg = {m1, {sub, {inner, [{"b", 2}, {"a", 1}]}}},
+    Sorted = {m1, {sub, {inner, [{"a", 1}, {"b", 2}]}}},
+    ?assertEqual(pbwire:encode_deterministic(Sorted, Defs),
+                 pbwire:encode_deterministic(Msg, Defs)),
+    ?assertEqual(ep_test_helpers:encode_msg(Sorted, Defs),
+                 pbwire:encode_deterministic(Msg, Defs)).
+
 deterministic_keeps_repeated_order_test() ->
     Defs = map_defs(),
     Msg = {m, [], [], [], [3, 1, 2]},

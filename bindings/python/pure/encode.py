@@ -1,4 +1,4 @@
-"""Encoder: one pass into a reusable buffer, fields in schema (field-number)
+"""Encoder: one pass into a fresh buffer, fields in schema (field-number)
 order, unknown fields appended verbatim in input order. Nested payloads use a
 one-byte length placeholder patched afterwards, packed runs use a five-byte
 placeholder shifted down once, and untouched Raw slices copy verbatim (tag
@@ -54,13 +54,11 @@ from .wire import (
     zig64,
 )
 
-# One workspace buffer: an encode pays no allocation but the result copy.
-_WORKSPACE = Writer()
-
-
 def encode(m):
-    w = _WORKSPACE
-    w.reset()
+    # A fresh buffer per call: a shared workspace would corrupt concurrent
+    # encodes from two threads (and a nested encode re-entered from a
+    # value's __eq__/__bool__), exactly what a reused pbw_ctx forbids.
+    w = Writer()
     encode_into(m, w, 0)
     return bytes(w.b[:w.pos])
 

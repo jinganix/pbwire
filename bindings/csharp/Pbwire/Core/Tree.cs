@@ -211,8 +211,17 @@ public static class Tree
     }
 
     /// <summary>A plain object: proto field names, long/ulong for 64-bit, nested objects.</summary>
-    public static Dictionary<string, object?> ToObject(Msg m)
+    public static Dictionary<string, object?> ToObject(Msg m) => ToObject(m, 0);
+
+    // Depth-capped like every other walk over nested messages: a Msg tree
+    // built by hand (Decode caps at this) recursed here until the stack
+    // overflowed the process.
+    private static Dictionary<string, object?> ToObject(Msg m, int depth)
     {
+        if (depth > Wire.MaxDepth)
+        {
+            throw new CoreException("nesting exceeds " + Wire.MaxDepth, 4);
+        }
         var def = m.Def;
         var output = new Dictionary<string, object?>();
         for (var s = 0; s < def.Fields.Length; s++)
@@ -234,14 +243,14 @@ public static class Tree
                 for (var i = 0; i < arr.Count; i++)
                 {
                     var item = arr[i];
-                    list[i] = f.Kind is K.Message or K.Group && item is Msg nested ? ToObject(nested) : ToJs(f, item);
+                    list[i] = f.Kind is K.Message or K.Group && item is Msg nested ? ToObject(nested, depth + 1) : ToJs(f, item);
                 }
                 output[f.Name] = list;
                 continue;
             }
             if (f.Kind is K.Message or K.Group && v is Msg child)
             {
-                output[f.Name] = ToObject(child);
+                output[f.Name] = ToObject(child, depth + 1);
                 continue;
             }
             output[f.Name] = ToJs(f, v);
@@ -250,7 +259,9 @@ public static class Tree
     }
 
     /// <summary>One value from its plain form (nested messages included).</summary>
-    public static object? FromJs(FieldDef f, object? v) => f.Kind switch
+    public static object? FromJs(FieldDef f, object? v) => FromJs(f, v, 0);
+
+    private static object? FromJs(FieldDef f, object? v, int depth) => f.Kind switch
     {
         K.Int32 or K.Sint32 or K.Sfixed32 or K.Enum => (int)ToInt64(v),
         K.Uint32 or K.Fixed32 => (uint)ToUInt64(v),
@@ -269,15 +280,24 @@ public static class Tree
         },
         _ => v is Msg m
             ? m
-            : FromObject(f.MsgType ?? throw new CoreException("message field without a type"), AsObject(v)),
+            : FromObject(f.MsgType ?? throw new CoreException("message field without a type"), AsObject(v), depth + 1),
     };
 
     /// <summary>
     /// Builds a tree from a plain object (proto field names, long/ulong for
     /// 64-bit; absent or null keys stay absent).
     /// </summary>
-    public static Msg FromObject(MsgDef def, IDictionary<string, object?> obj)
+    public static Msg FromObject(MsgDef def, IDictionary<string, object?> obj) => FromObject(def, obj, 0);
+
+    // Depth-capped: a cyclic or over-deep plain object (a dictionary that
+    // contains itself under a message field) recursed here until the stack
+    // overflowed the process; Encode rejects the same depth anyway.
+    private static Msg FromObject(MsgDef def, IDictionary<string, object?> obj, int depth)
     {
+        if (depth > Wire.MaxDepth)
+        {
+            throw new CoreException("nesting exceeds " + Wire.MaxDepth, 4);
+        }
         var m = new Msg(def);
         for (var s = 0; s < def.Fields.Length; s++)
         {
@@ -298,13 +318,13 @@ public static class Tree
                     var arr = new List<object?>(items.Count);
                     foreach (var item in items)
                     {
-                        arr.Add(FromJs(f, item));
+                        arr.Add(FromJs(f, item, depth));
                     }
                     m.V[s] = arr;
                 }
                 else
                 {
-                    SetSlot(m, s, FromJs(f, v));
+                    SetSlot(m, s, FromJs(f, v, depth));
                 }
             }
             catch (CoreException e)

@@ -82,7 +82,11 @@ defmodule Pbwire do
   `Protobuf.encode/1`.
 
   Raises when no schema is loaded for the struct's module, or when a value
-  does not fit its field (for example a missing `required` field).
+  does not fit its field (for example a missing `required` field). Also
+  raises `ArgumentError` when the struct carries extensions or unknown
+  fields: the tuple form has no storage for them (extensions are not
+  covered by this binding), and dropping them silently would lose data
+  the oracle would write.
   """
   @spec encode(struct()) :: binary()
   def encode(%mod{} = struct) do
@@ -172,7 +176,32 @@ defmodule Pbwire do
     end
   end
 
+  # An enum spec in the table has no fields; encoding its struct must say so
+  # instead of handing the NIF a bare {mod} tuple to reject.
+  defp to_tuple(%{enum_values: values, mod: mod}, _struct) when is_map(values) do
+    raise ArgumentError, "Pbwire.encode/1: #{inspect(mod)} is an enum, not a message"
+  end
+
   defp to_tuple(%{name: name, fields: fields} = spec, struct) do
+    # Extensions and unknown fields live outside the declared fields; the
+    # oracle writes both, the tuple form cannot carry either. Refuse loudly
+    # instead of silently dropping data.
+    extensions = Map.get(struct, :__pb_extensions__)
+    unknown_fields = Map.get(struct, :__unknown_fields__)
+
+    cond do
+      is_map(extensions) and map_size(extensions) > 0 ->
+        raise ArgumentError,
+              "Pbwire.encode/1: extensions are not supported by this binding (#{inspect(name)})"
+
+      is_list(unknown_fields) and unknown_fields != [] ->
+        raise ArgumentError,
+              "Pbwire.encode/1: struct carries unknown fields the oracle would re-encode (#{inspect(name)}); decode with Pbwire.decode/2 to drop them explicitly"
+
+      true ->
+        :ok
+    end
+
     values = Enum.map(fields, &encode_field(&1, Map.fetch!(struct, field_key(&1)), spec))
     List.to_tuple([name | values])
   end
@@ -180,9 +209,22 @@ defmodule Pbwire do
   defp field_key(%{kind: {:oneof, group, _}}), do: group
   defp field_key(%{key: key}), do: key
 
-  defp encode_field(%{occurrence: :repeated, kind: {:map, _, val_kind}}, value, spec) do
+  defp encode_field(
+         %{occurrence: :repeated, kind: {:map_entry, entry, _, val_kind}},
+         value,
+         spec
+       ) do
     items = if is_map(value), do: Map.to_list(value), else: value || []
-    Enum.map(items, fn {k, v} -> {encode_map_key(k), encode_map_value(val_kind, v, spec)} end)
+
+    Enum.map(items, fn {k, v} ->
+      {entry, encode_map_key(k), encode_map_value(val_kind, v, spec)}
+    end)
+  end
+
+  # elixir-protobuf skips nil elements of a repeated message field (a nil
+  # embedded message is absent); nil scalar/enum elements stay errors.
+  defp encode_field(%{occurrence: :repeated, kind: {:message, _} = kind}, value, spec) do
+    (value || []) |> Enum.reject(&is_nil/1) |> Enum.map(&encode_value(kind, &1, spec))
   end
 
   defp encode_field(%{occurrence: :repeated, kind: kind}, value, spec) do
@@ -194,6 +236,9 @@ defmodule Pbwire do
   defp encode_field(%{kind: {:oneof, _, members}}, {member, value}, spec) do
     case Enum.find(members, &(&1.key == member)) do
       nil -> raise ArgumentError, "Pbwire.encode/1: unknown oneof member #{inspect(member)}"
+      # elixir-protobuf treats {member, nil} as an unset oneof for every
+      # member type; the NIF rejects {:member, :undefined}, so drop it here.
+      _ when is_nil(value) -> :undefined
       %{kind: kind} -> {member, encode_value(kind, value, spec)}
     end
   end
@@ -211,29 +256,83 @@ defmodule Pbwire do
     if value == default, do: :undefined, else: encode_value(field.kind, value, spec)
   end
 
+  # Required presence is enforced here, not by the NIF: the NIF defs carry
+  # required fields as :optional so an absent required field decodes to
+  # :undefined (mapped to nil, like the oracle) instead of a zero value the
+  # NIF materializes for required fields. A nil/:undefined required value
+  # never reaches the wire.
+  defp encode_field(%{occurrence: :required, kind: kind, key: key}, value, spec) do
+    case encode_value(kind, value, spec) do
+      :undefined -> :erlang.error(key)
+      encoded -> encoded
+    end
+  end
+
   defp encode_field(%{kind: kind}, value, spec), do: encode_value(kind, value, spec)
 
   defp encode_value({:scalar, type}, nil, _spec), do: scalar_absent(type)
   defp encode_value({:scalar, type}, value, _spec), do: encode_scalar(type, value)
   defp encode_value({:enum, _}, nil, _spec), do: :undefined
-  defp encode_value({:enum, _}, value, _spec), do: value
+  defp encode_value({:enum, mod}, value, _spec), do: canonical_enum(mod, value)
   defp encode_value({:message, _}, nil, _spec), do: :undefined
-  defp encode_value({:message, mod}, %_{} = value, _spec), do: to_tuple(fetch!(mod), value)
+
+  defp encode_value({:message, mod}, %_{} = value, _spec) do
+    # A struct of the wrong module has no business in this field even when
+    # its keys happen to line up: the oracle rejects it, and so do we.
+    if value.__struct__ == mod do
+      to_tuple(fetch!(mod), value)
+    else
+      raise ArgumentError,
+            "Pbwire.encode/1: expected a #{inspect(mod)} struct, got #{inspect(value.__struct__)}"
+    end
+  end
+
+  defp encode_value({:message, mod}, value, _spec) when not is_nil(value) do
+    raise ArgumentError,
+          "Pbwire.encode/1: expected a #{inspect(mod)} struct, got #{inspect(value)}"
+  end
 
   # The NIF skips `:undefined` for singular optional/defaulty/oneof fields.
   defp scalar_absent(_type), do: :undefined
 
-  defp encode_map_key([]), do: ""
+  # A nil key (and the charlist empty string) is an absent key in the
+  # entry, byte-identical to the oracle; default-valued keys are omitted
+  # by the NIF from the entry message's own presence, not here.
+  defp encode_map_key(key) when key in [nil, []], do: :undefined
   defp encode_map_key(key), do: key
 
-  defp encode_map_value({:message, mod}, %_{} = value, _spec), do: to_tuple(fetch!(mod), value)
+  # A nil scalar/enum/message map value encodes as an absent value in the
+  # entry, byte-identical to the oracle's key-only entry. A nil nested-map
+  # value is the exception: it stays an empty entry list (the
+  # {:map_entry, ...} clause below), which the NIF also writes as a
+  # key-only outer entry.
+  defp encode_map_value({:message, _}, nil, _spec), do: :undefined
+  defp encode_map_value({:scalar, _}, nil, _spec), do: :undefined
+  defp encode_map_value({:enum, _}, nil, _spec), do: :undefined
+  defp encode_map_value({:message, _} = kind, value, spec), do: encode_value(kind, value, spec)
   defp encode_map_value({:scalar, type}, value, _spec), do: encode_scalar(type, value)
-  defp encode_map_value({:enum, _}, value, _spec), do: value
+  defp encode_map_value({:enum, mod}, value, _spec), do: canonical_enum(mod, value)
 
-  defp encode_map_value({:map, _, inner_val}, value, spec) do
+  defp encode_map_value({:map_entry, entry, _, inner_val}, value, spec) do
     items = if is_map(value), do: Map.to_list(value), else: value || []
-    Enum.map(items, fn {k, v} -> {encode_map_key(k), encode_map_value(inner_val, v, spec)} end)
+
+    Enum.map(items, fn {k, v} ->
+      {entry, encode_map_key(k), encode_map_value(inner_val, v, spec)}
+    end)
   end
+
+  # Enum aliases share their canonical name's number; the NIF defs carry
+  # only canonical names, so an alias atom is mapped to canonical here.
+  # Integers (unknown enum numbers) and non-atom junk pass through for the
+  # NIF to accept or reject.
+  defp canonical_enum(mod, value) when is_atom(value) do
+    case fetch!(mod) do
+      %{enum_aliases: aliases} when is_map(aliases) -> Map.get(aliases, value, value)
+      _ -> value
+    end
+  end
+
+  defp canonical_enum(_mod, value), do: value
 
   defp encode_scalar(:string, value) when is_binary(value) or is_list(value), do: value
   defp encode_scalar(:bytes, value) when is_binary(value) or is_list(value), do: value
@@ -255,6 +354,12 @@ defmodule Pbwire do
     struct(mod, tuple_pairs(spec, tuple, 0, m, keys, flds, []))
   end
 
+  # Enum specs sit in the same table without keys/flds; naming one as the
+  # decode target is a caller error, not a FunctionClauseError.
+  defp from_tuple(%{mod: mod}, _tuple) do
+    raise ArgumentError, "Pbwire.decode/2: #{inspect(mod)} is not a message module"
+  end
+
   defp tuple_pairs(_spec, _tuple, j, m, _keys, _flds, acc) when j >= m, do: acc
 
   defp tuple_pairs(spec, tuple, j, m, keys, flds, acc) do
@@ -272,9 +377,15 @@ defmodule Pbwire do
     end
   end
 
-  defp decode_field(%{occurrence: :repeated, kind: {:map, _, val_kind}}, values, spec)
+  defp decode_field(
+         %{occurrence: :repeated, kind: {:map_entry, _, key_kind, val_kind}},
+         values,
+         spec
+       )
        when is_list(values) do
-    Map.new(values, fn {k, v} -> {decode_map_key(k), decode_map_value(val_kind, v, spec)} end)
+    Map.new(values, fn {_entry, k, v} ->
+      {decode_map_key(k, key_kind), decode_map_value(val_kind, v, spec)}
+    end)
   end
 
   defp decode_field(%{occurrence: :repeated, kind: kind}, values, spec) when is_list(values) do
@@ -295,8 +406,11 @@ defmodule Pbwire do
   defp decode_value({:message, mod}, tuple, _spec) when is_tuple(tuple),
     do: from_tuple(fetch!(mod), tuple)
 
-  defp decode_map_key([]), do: ""
-  defp decode_map_key(key), do: key
+  # An absent key in an optional-presence entry arrives as :undefined;
+  # like an absent scalar value (below) it decodes to the kind's zero.
+  defp decode_map_key(:undefined, {:scalar, type}), do: scalar_zero(type, nil)
+  defp decode_map_key([], {:scalar, :string}), do: ""
+  defp decode_map_key(key, _kind), do: key
 
   defp decode_map_value({:message, mod}, tuple, _spec) when is_tuple(tuple),
     do: from_tuple(fetch!(mod), tuple)
@@ -306,17 +420,32 @@ defmodule Pbwire do
   defp decode_map_value({:scalar, type}, :"-infinity", _spec) when type in [:float, :double],
     do: :negative_infinity
 
-  defp decode_map_value({:map, _, inner_val}, values, spec) when is_list(values) do
-    Map.new(values, fn {k, v} -> {decode_map_key(k), decode_map_value(inner_val, v, spec)} end)
+  defp decode_map_value({:map_entry, _, key_kind, inner_val}, values, spec)
+       when is_list(values) do
+    Map.new(values, fn {_entry, k, v} ->
+      {decode_map_key(k, key_kind), decode_map_value(inner_val, v, spec)}
+    end)
   end
 
+  # An explicit entry message carries an absent value as :undefined; the
+  # oracle reads an absent message/enum value as nil. Absent scalar
+  # values are materialized by the NIF (0/""/zero enum name) and never
+  # reach this fallback as :undefined in a proto3 entry.
+  defp decode_map_value({:message, _}, :undefined, _spec), do: nil
+  defp decode_map_value({:enum, _}, :undefined, _spec), do: nil
+  defp decode_map_value({:scalar, type}, :undefined, _spec), do: scalar_zero(type, nil)
   defp decode_map_value(_kind, value, _spec), do: value
 
   # What an absent field decodes to. The NIF already materializes repeated
   # (`[]`), proto3 implicit-presence zeros and map-entry defaults; only the
   # `:undefined` cases need Elixir-side defaults.
-  defp absent(%{kind: {:map, _, _}}, _spec), do: %{}
+  defp absent(%{kind: {:map_entry, _, _, _}}, _spec), do: %{}
   defp absent(%{kind: {:message, _}}, _spec), do: nil
+  # A proto2 enum with a custom [default = ...] decodes to that default when
+  # absent, like the scalar case below; this clause must precede the nil one.
+  defp absent(%{kind: {:enum, _}, default: default}, _spec) when not is_nil(default),
+    do: default
+
   defp absent(%{kind: {:enum, _}}, _spec), do: nil
   defp absent(%{occurrence: :repeated}, _spec), do: []
   defp absent(%{occurrence: :required}, _spec), do: nil
@@ -392,7 +521,8 @@ defmodule Pbwire do
     List.to_tuple([name | sorted])
   end
 
-  defp sort_field(%{kind: {:map, key_kind, val_kind}}, values) when is_list(values) do
+  defp sort_field(%{kind: {:map_entry, _, key_kind, val_kind}}, values)
+       when is_list(values) do
     sort_entries(values, key_kind, val_kind)
   end
 
@@ -414,7 +544,7 @@ defmodule Pbwire do
 
   defp sort_field(_field, value), do: value
 
-  defp sort_value({:map, key_kind, val_kind}, values) when is_list(values) do
+  defp sort_value({:map_entry, _, key_kind, val_kind}, values) when is_list(values) do
     sort_entries(values, key_kind, val_kind)
   end
 
@@ -424,7 +554,7 @@ defmodule Pbwire do
 
   defp sort_value(_kind, value), do: value
 
-  defp sort_map_value({:map, key_kind, val_kind}, values) when is_list(values) do
+  defp sort_map_value({:map_entry, _, key_kind, val_kind}, values) when is_list(values) do
     sort_entries(values, key_kind, val_kind)
   end
 
@@ -435,19 +565,23 @@ defmodule Pbwire do
   defp sort_map_value(_kind, value), do: value
 
   # Stable sort: the index tag keeps duplicate keys in input order, so the
-  # winner on decode (last value wins) is deterministic too.
+  # winner on decode (last value wins) is deterministic too. Entries are
+  # explicit entry tuples {entry, key, value}.
   defp sort_entries(entries, key_kind, val_kind) do
     entries
     |> Enum.with_index(1)
-    |> Enum.map(fn {{k, v}, i} ->
-      {canon_key(k, key_kind), i, {k, sort_map_value(val_kind, v)}}
+    |> Enum.map(fn {{head, k, v}, i} ->
+      {canon_key(k, key_kind), i, {head, k, sort_map_value(val_kind, v)}}
     end)
     |> Enum.sort()
     |> Enum.map(fn {_, _, e} -> e end)
   end
 
   # Canonical key for comparison, mirroring the core's map_key_cmp: strings
-  # byte-wise, signed integers signed, everything else unsigned.
+  # byte-wise, signed integers signed, everything else unsigned. An absent
+  # key (:undefined, from a nil/[] key) compares as its kind's zero.
+  defp canon_key(:undefined, {:scalar, :string}), do: ""
+  defp canon_key(:undefined, {:scalar, _type}), do: 0
   defp canon_key(key, {:scalar, :string}) when is_binary(key), do: key
   defp canon_key(key, {:scalar, :string}) when is_list(key), do: :erlang.iolist_to_binary(key)
   defp canon_key(true, {:scalar, :bool}), do: 1

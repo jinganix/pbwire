@@ -765,6 +765,255 @@ check 'pool and context recycle arenas' do
   assert raised(Pbwire::Error) { pool.release(pc) }, 'double release raises'
 end
 
+check 'negative caps are rejected instead of wrapping' do
+  msg = reference_message
+  assert raised(Pbwire::Error) { msg.encode_to(-1) }, 'encode_to(-1)'
+  assert raised(Pbwire::Error) { msg.encode_delimited_to(-1) }, 'encode_delimited_to(-1)'
+  assert raised(Pbwire::Error) { msg.encode_to(-100) }, 'encode_to(-100)'
+  assert raised(TypeError) { msg.encode_to(1.5) }, 'encode_to(Float)'
+  assert raised(Pbwire::Error) { Pbwire::Pool.new(-1) }, 'Pool.new(-1)'
+  assert raised(Pbwire::Error) { Pbwire::Pool.new(0, -1) }, 'Pool.new retain_cap -1'
+  ctx = Pbwire::Context.new
+  ctx.retain_cap = 64
+  assert raised(Pbwire::Error) { ctx.retain_cap = -1 }, 'retain_cap= -1'
+  assert_equal 64, ctx.retain_cap, 'a rejected retain_cap keeps the old value'
+end
+
+check 'assigning an ancestor into its descendant is refused without destroying it' do
+  rtest = Pbwire::Schema.from_file(File.expand_path('data/recursive.desc', __dir__))
+  root = rtest.message('pbwire.ruby.test.Node')
+  root['name'] = 'root'
+  child = rtest.message('pbwire.ruby.test.Node')
+  child['name'] = 'child'
+  root['next'] = child
+  borrowed = root['next']
+  error = raised(Pbwire::Error) { borrowed['next'] = root }
+  assert error && error.message.include?('cannot contain itself'), "ancestor assignment: #{error&.message}"
+  assert !root.closed?, 'the ancestor survives a refused assignment'
+  assert_equal 'root', root['name'], 'the ancestor tree is intact'
+  assert_equal 'child', borrowed['name'], 'the descendant still reads through the parent'
+  error = raised(Pbwire::Error) { borrowed['kids'] = [root] }
+  assert error, 'ancestor via a repeated field is refused too'
+  assert !root.closed?, 'still intact after the repeated refusal'
+end
+
+check 'a duplicate in a repeated message assignment destroys nothing' do
+  a = nested('a')
+  b = nested('b')
+  dup = schema.message(SAMPLE)
+  assert raised(Pbwire::Error) { dup['inners'] = [a, b, a] }, 'the same message twice'
+  assert !a.closed? && !b.closed?, 'neither message was moved by the refused assignment'
+  assert_equal [], dup['inners'], 'field stays empty'
+  assert_equal 'a', a['s'], 'a still usable'
+end
+
+check 'invalid UTF-8 in a proto3 string field is rejected everywhere' do
+  bad_wire = "\x42\x02\xff\xfe".b
+  assert raised(Pbwire::Error) { schema.message(SAMPLE).decode(bad_wire) }, 'wire view decode'
+  msg = schema.message(SAMPLE)
+  assert raised(ArgumentError) { msg['name'] = "\xff\xfe".b }, 'builder set'
+  assert_equal nil, msg['name'], 'a refused set stores nothing'
+  # bytes fields are never UTF-8 checked
+  msg['blob'] = "\xff\xfe".b
+  assert_equal "\xff\xfe".b, schema.message(SAMPLE).decode(msg.encode)['blob'], 'blob round trip'
+  # a nested invalid string is caught by the scan as well
+  nested_bad = "\x5a\x04\x0a\x02\xff\xfe".b
+  assert raised(Pbwire::Error) { schema.message(SAMPLE).decode(nested_bad) }, 'nested wire view decode'
+end
+
+check 'decode_object rejects invalid UTF-8 in a proto3 string field' do
+  bad = "\x0a\x02\xff\xfe".b
+  assert raised(Pbwire::Error) { inner3_type.decode_object(bad, 'structtest.Inner3' => Pbwire::Gen::Structtest_Inner3) }, 'decode_object invalid utf8'
+end
+
+check 'bare allocate objects report closed/not-initialized with Pbwire::Error' do
+  bare = Pbwire::Message.allocate
+  assert bare.closed?, 'a bare message is closed'
+  assert_equal 'message is closed', raised(Pbwire::Error) { bare.encode }&.message, 'bare encode'
+  assert_equal 'message is closed', raised(Pbwire::Error) { bare['name'] }&.message, 'bare get'
+  assert_equal 'message is closed', raised(Pbwire::Error) { bare.type }&.message, 'bare type'
+  bare_type = Pbwire::Type.allocate
+  error = raised(Pbwire::Error) { bare_type.encode_object(Object.new) }
+  assert error && !error.message.include?('out of memory'), "bare Type encode_object: #{error&.message}"
+  assert raised(Pbwire::Error) { bare_type.decode_object('', {}) }, 'bare Type decode_object'
+  bare_schema = Pbwire::Schema.allocate
+  assert bare_schema.closed?, 'a bare schema is closed'
+  assert bare_schema.inspect.include?('closed'), 'a bare schema inspects as closed'
+end
+
+check 'type construction survives GC.stress (marker never sees a half-built table)' do
+  loaded = Pbwire::Gen._schema(Pbwire::Gen::DESC_B64_MATRIX3)
+  begin
+    GC.stress = true
+    ty = loaded.type('structtest.Scalars3')
+    obj = Pbwire::Gen::Structtest_Scalars3.new(
+      i32: 1, str: 'stress',
+      inner: Pbwire::Gen::Structtest_Inner3.new(name: 'k', value: 3))
+    wire = ty.encode_object(obj)
+    back = ty.decode_object(wire, M3_CLASSES)
+    assert_equal 'stress', back.str, 'object decode under GC.stress'
+    assert_equal 'k', back.inner.name, 'nested object under GC.stress'
+  ensure
+    GC.stress = false
+  end
+end
+
+check 'closing a pool under an acquired context defers the free and corrupts no other pool' do
+  pool = Pbwire::Pool.new(2, 0)
+  ctx = pool.acquire
+  pool.close
+  assert raised(Pbwire::Error) { pool.acquire }, 'a close-pending pool hands out nothing'
+  named = schema.message(SAMPLE).tap { |m| m['name'] = 'alice' }
+  assert_equal named.encode, ctx.encode(named), 'the outstanding context still works'
+  ctx.close
+  assert raised(Pbwire::Error) { pool.idle }, 'the pool is gone once the last context returns'
+  other = Pbwire::Pool.new(2, 0)
+  assert_equal 0, other.idle, 'a fresh pool is unaffected by the deferred free'
+  oc = other.acquire
+  other.release(oc)
+  assert_equal 1, other.idle, 'the fresh pool still recycles'
+  # the release path (not just close) must also complete a deferred free
+  pool2 = Pbwire::Pool.new(2, 0)
+  ctx2 = pool2.acquire
+  pool2.close
+  pool2.release(ctx2)
+  assert raised(Pbwire::Error) { pool2.idle }, 'release completes the deferred free'
+end
+
+check 'a borrowed sub-message dies when its parent field is replaced' do
+  parent = schema.message(SAMPLE)
+  parent['inner'] = nested('child')
+  child = parent['inner']
+  assert_equal 'child', child['s'], 'live while stored'
+  parent['inner'] = nested('other')
+  error = raised(Pbwire::Error) { child['s'] }
+  assert error && error.message.include?('closed'), "replaced borrow: #{error&.message}"
+  assert raised(Pbwire::Error) { child.encode }, 'encode through a replaced borrow'
+  assert_equal 'other', parent['inner']['s'], 'the parent reads the replacement'
+  parent['inner'] = nested('third')
+  assert raised(Pbwire::Error) { child['s'] }, 'a second replacement cannot resurrect the borrow through a reused address'
+  parent['inners'] = [nested('a'), nested('b')]
+  kid = parent['inners'][1]
+  parent['inners'] = [nested('c')]
+  assert raised(Pbwire::Error) { kid['s'] }, 'a repeated replacement invalidates its elements'
+  rtest = Pbwire::Schema.from_file(File.expand_path('data/recursive.desc', __dir__))
+  root = rtest.message('pbwire.ruby.test.Node')
+  mid = rtest.message('pbwire.ruby.test.Node')
+  mid['name'] = 'mid'
+  leaf = rtest.message('pbwire.ruby.test.Node')
+  leaf['name'] = 'leaf'
+  mid['next'] = leaf
+  root['next'] = mid
+  grandchild = root['next']['next']
+  assert_equal 'leaf', grandchild['name'], 'the grandchild reads through both links'
+  root['next'] = rtest.message('pbwire.ruby.test.Node')
+  assert raised(Pbwire::Error) { grandchild['name'] }, 'a grandchild dies with its replaced ancestor'
+end
+
+check 'encode_sink streams a snapshot the block cannot invalidate' do
+  msg = schema.message(SAMPLE)
+  msg['name'] = 'n' * 20_000
+  msg['inner'] = nested('a' * 20_000)
+  expected = msg.encode
+  chunks = []
+  msg.encode_sink do |chunk|
+    chunks << chunk
+    msg['inner'] = nested('b')
+    msg['name'] = 'z'
+    true
+  end
+  assert_equal expected, chunks.join, 'the sink output is the message at call time'
+  view = schema.message(SAMPLE).decode(expected)
+  chunks = []
+  view.encode_sink do |chunk|
+    chunks << chunk
+    view.close
+    true
+  end
+  assert_equal expected, chunks.join, 'closing a wire view mid-sink cannot truncate it'
+  chunks = []
+  schema.message(SAMPLE).encode_sink { |c| chunks << c; true }
+  assert_equal [], chunks, 'an empty builder feeds no chunk'
+  empty_view = schema.message(SAMPLE).decode('')
+  chunks = []
+  empty_view.encode_sink { |c| chunks << c; true }
+  assert_equal [''], chunks, 'an empty wire view feeds one empty chunk'
+end
+
+check 'encode_object refuses a cyclic or over-deep model graph' do
+  rtest = Pbwire::Schema.from_file(File.expand_path('data/recursive.desc', __dir__))
+  type = rtest.type('pbwire.ruby.test.Node')
+  cyclic = Object.new
+  cyclic.instance_variable_set(:@name, 'x')
+  cyclic.instance_variable_set(:@kids, [])
+  cyclic.instance_variable_set(:@next, cyclic)
+  error = raised(Pbwire::Error) { type.encode_object(cyclic) }
+  assert error && error.message.include?('nesting'), "cyclic model: #{error&.message}"
+  deep = nil
+  150.times do
+    node = Object.new
+    node.instance_variable_set(:@name, 'x')
+    node.instance_variable_set(:@kids, [])
+    node.instance_variable_set(:@next, deep)
+    deep = node
+  end
+  assert raised(Pbwire::Error) { type.encode_object(deep) }, 'an over-deep model'
+  shallow = Object.new
+  shallow.instance_variable_set(:@name, 'x')
+  shallow.instance_variable_set(:@kids, [])
+  shallow.instance_variable_set(:@next, nil)
+  assert_equal "\x0a\x01x".b, type.encode_object(shallow), 'a shallow model still encodes'
+end
+
+check 'integer fields reject out-of-width values instead of wrapping' do
+  msg = schema.message(SAMPLE)
+  assert raised(RangeError) { msg['u32'] = -1 }, 'u32 -1'
+  assert raised(RangeError) { msg['u32'] = 2**32 }, 'u32 2^32'
+  assert raised(RangeError) { msg['i32'] = 2**31 }, 'i32 2^31'
+  assert raised(RangeError) { msg['u64'] = -1 }, 'u64 -1'
+  msg['i32'] = -2**31
+  msg['u32'] = 2**32 - 1
+  msg['u64'] = 2**64 - 1
+  assert_equal(-2**31, msg['i32'], 'i32 min fits')
+  assert_equal 2**32 - 1, msg['u32'], 'u32 max fits'
+  assert_equal 2**64 - 1, msg['u64'], 'u64 max fits'
+  msg['nums'] = [7]
+  assert raised(RangeError) { msg['nums'] = [1, 2**31] }, 'a repeated i32 out of range'
+  assert_equal [7], msg['nums'], 'a refused repeated assignment keeps the old value'
+  obj = Pbwire::Gen::Structtest_Scalars3.new(i32: 2**31)
+  assert raised(RangeError) { scalars3_type.encode_object(obj) }, 'encode_object range'
+  obj = Pbwire::Gen::Structtest_Scalars3.new(i32: 1.9)
+  assert raised(TypeError) { scalars3_type.encode_object(obj) }, 'encode_object rejects a Float for an integer field'
+end
+
+check 'encode_object refuses reentry through a numeric conversion' do
+  evil = Class.new do
+    define_method(:to_f) do
+      scalars3_type.encode_object(Pbwire::Gen::Structtest_Scalars3.new(f64: 9.0))
+    end
+  end
+  obj = Pbwire::Gen::Structtest_Scalars3.new(f64: evil.new, str: 'x')
+  error = raised(Pbwire::Error) { scalars3_type.encode_object(obj) }
+  assert error && error.message.include?('reentrant'), "reentry: #{error&.message}"
+  back = scalars3_type.decode_object(
+    scalars3_type.encode_object(Pbwire::Gen::Structtest_Scalars3.new(str: 'y')),
+    M3_CLASSES)
+  assert_equal 'y', back.str, 'the guard clears after a refused reentry'
+end
+
+check 'an over-deep builder tree refuses to encode with Pbwire::Error' do
+  rtest = Pbwire::Schema.from_file(File.expand_path('data/recursive.desc', __dir__))
+  node = rtest.message('pbwire.ruby.test.Node')
+  150.times do
+    parent = rtest.message('pbwire.ruby.test.Node')
+    parent['next'] = node
+    node = parent
+  end
+  error = raised(Pbwire::Error) { node.encode }
+  assert error && error.message.include?('limit'), "over-deep encode: #{error&.message}"
+  assert raised(Pbwire::Error) { node.encoded_size }, 'over-deep encoded_size'
+end
+
 failures = 0
 CHECKS.each do |name, block|
   begin

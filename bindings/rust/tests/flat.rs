@@ -22,7 +22,7 @@ mod oracle3 {
 use std::ffi::{c_char, CStr, CString};
 
 use matrix3::{Inner3Flat, Scalars3Flat};
-use pbwire::{FlatImage, Schema};
+use pbwire::{FieldPlan, FlatImage, Kind, Schema};
 
 const DESC: &str = "../c/tests/data/matrix3.desc";
 const ORACLE: &[u8] = include_bytes!("../../c/tests/data/matrix3.bin");
@@ -202,4 +202,110 @@ fn flat_image_decodes_every_field() {
     assert_eq!(cstring(v.opt_str), "opt");
     /* The decoded image re-encodes to the same bytes (round trip). */
     assert_eq!(plan.encode_in_place(&image.value).expect("re-encode"), ORACLE);
+}
+
+/// A proto2 enum `[default = SHADE_NEG]` (= -2): descriptor sets spell the
+/// default by value name, and the seeded default must be that number, not 0.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ShadeFlat {
+    shade: i32,
+    has_shade: i32,
+}
+
+unsafe impl pbwire::FlatMessage for ShadeFlat {
+    const FULL_NAME: &'static str = "m.M";
+    fn fields() -> &'static [FieldPlan] {
+        &[FieldPlan("shade", 0, Kind::Enum, 0, 4, 0, 0, None)]
+    }
+}
+
+fn vint(fnum: u32, v: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut x = fnum as u64 * 8;
+    loop {
+        if x > 0x7f {
+            out.push((x & 0x7f) as u8 | 0x80);
+            x >>= 7;
+        } else {
+            out.push(x as u8);
+            break;
+        }
+    }
+    let mut y = v;
+    loop {
+        if y > 0x7f {
+            out.push((y & 0x7f) as u8 | 0x80);
+            y >>= 7;
+        } else {
+            out.push(y as u8);
+            break;
+        }
+    }
+    out
+}
+
+fn ld(fnum: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut x = fnum as u64 * 8 + 2;
+    loop {
+        if x > 0x7f {
+            out.push((x & 0x7f) as u8 | 0x80);
+            x >>= 7;
+        } else {
+            out.push(x as u8);
+            break;
+        }
+    }
+    let mut y = payload.len() as u64;
+    loop {
+        if y > 0x7f {
+            out.push((y & 0x7f) as u8 | 0x80);
+            y >>= 7;
+        } else {
+            out.push(y as u8);
+            break;
+        }
+    }
+    out.extend_from_slice(payload);
+    out
+}
+
+#[test]
+fn enum_default_seeds_by_value_name() {
+    let value = |name: &[u8], number: i32| {
+        let mut e = ld(1, name);
+        e.extend(vint(2, number as i64 as u64));
+        e
+    };
+    let mut shade_enum = ld(1, b"Shade");
+    shade_enum.extend(ld(2, &value(b"SHADE_ZERO", 0)));
+    shade_enum.extend(ld(2, &value(b"SHADE_ONE", 1)));
+    shade_enum.extend(ld(2, &value(b"SHADE_NEG", -2)));
+    let mut fld = ld(1, b"shade");
+    fld.extend(vint(3, 1));
+    fld.extend(vint(4, 1));
+    fld.extend(vint(5, 14));
+    fld.extend(ld(6, b".m.Shade"));
+    fld.extend(ld(7, b"SHADE_NEG"));
+    let mut msg = ld(1, b"M");
+    msg.extend(ld(2, &fld));
+    let mut file = ld(1, b"m.proto");
+    file.extend(ld(2, b"m"));
+    file.extend(ld(4, &msg));
+    file.extend(ld(5, &shade_enum));
+    file.extend(ld(12, b"proto2"));
+    let schema = Schema::from_bytes(&ld(1, &file)).expect("load synthetic set");
+
+    let mut plan = schema.in_place::<ShadeFlat>().expect("flat plan");
+    let mut image = FlatImage::<ShadeFlat>::new();
+    plan.decode_in_place(&[], &mut image).expect("decode empty");
+    assert_eq!(image.value.shade, -2, "absent enum reads its named default");
+    assert_eq!(image.value.has_shade, 0);
+    assert_eq!(plan.encode_in_place(&image.value).expect("re-encode"), b"");
+
+    plan.decode_in_place(&[8, 1], &mut image).expect("decode present");
+    assert_eq!(image.value.shade, 1);
+    assert_eq!(image.value.has_shade, 1);
+    assert_eq!(plan.encode_in_place(&image.value).expect("re-encode"), [8, 1]);
 }

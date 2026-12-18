@@ -40,6 +40,7 @@ pub const Spectest_MapValue = struct {
 
     pub fn load(allocator: std.mem.Allocator, _ : *const pbwire.Schema, msg: *const pbwire.Message, ty: pbwire.MessageType) !Spectest_MapValue {
         var out: Spectest_MapValue = .{};
+        errdefer out.deinit(allocator);
         {
             const f = try ty.field("name");
             out.name = (if (msg.getStr(f)) |s| try allocator.dupe(u8, s) else "");
@@ -49,6 +50,10 @@ pub const Spectest_MapValue = struct {
             out.value = @as(i32, @truncate(msg.getI64(f)));
         }
         return out;
+    }
+
+    pub fn deinit(self: *const Spectest_MapValue, allocator: std.mem.Allocator) void {
+        if (self.name.len > 0) allocator.free(self.name);
     }
 };
 
@@ -107,6 +112,7 @@ pub const Spectest_MapTest_ByIntEntry = struct {
 
     pub fn load(allocator: std.mem.Allocator, _ : *const pbwire.Schema, msg: *const pbwire.Message, ty: pbwire.MessageType) !Spectest_MapTest_ByIntEntry {
         var out: Spectest_MapTest_ByIntEntry = .{};
+        errdefer out.deinit(allocator);
         {
             const f = try ty.field("key");
             out.key = @as(i32, @truncate(msg.getI64(f)));
@@ -116,6 +122,10 @@ pub const Spectest_MapTest_ByIntEntry = struct {
             out.value = (if (msg.getStr(f)) |s| try allocator.dupe(u8, s) else "");
         }
         return out;
+    }
+
+    pub fn deinit(self: *const Spectest_MapTest_ByIntEntry, allocator: std.mem.Allocator) void {
+        if (self.value.len > 0) allocator.free(self.value);
     }
 };
 
@@ -174,6 +184,7 @@ pub const Spectest_MapTest_ByStrEntry = struct {
 
     pub fn load(allocator: std.mem.Allocator, _ : *const pbwire.Schema, msg: *const pbwire.Message, ty: pbwire.MessageType) !Spectest_MapTest_ByStrEntry {
         var out: Spectest_MapTest_ByStrEntry = .{};
+        errdefer out.deinit(allocator);
         {
             const f = try ty.field("key");
             out.key = (if (msg.getStr(f)) |s| try allocator.dupe(u8, s) else "");
@@ -183,6 +194,10 @@ pub const Spectest_MapTest_ByStrEntry = struct {
             out.value = @as(i32, @truncate(msg.getI64(f)));
         }
         return out;
+    }
+
+    pub fn deinit(self: *const Spectest_MapTest_ByStrEntry, allocator: std.mem.Allocator) void {
+        if (self.key.len > 0) allocator.free(self.key);
     }
 };
 
@@ -243,6 +258,7 @@ pub const Spectest_MapTest_ByMsgEntry = struct {
 
     pub fn load(allocator: std.mem.Allocator, schema: *const pbwire.Schema, msg: *const pbwire.Message, ty: pbwire.MessageType) !Spectest_MapTest_ByMsgEntry {
         var out: Spectest_MapTest_ByMsgEntry = .{};
+        errdefer out.deinit(allocator);
         {
             const f = try ty.field("key");
             out.key = (if (msg.getStr(f)) |s| try allocator.dupe(u8, s) else "");
@@ -255,6 +271,11 @@ pub const Spectest_MapTest_ByMsgEntry = struct {
             }
         }
         return out;
+    }
+
+    pub fn deinit(self: *const Spectest_MapTest_ByMsgEntry, allocator: std.mem.Allocator) void {
+        if (self.key.len > 0) allocator.free(self.key);
+        if (self.value) |v| v.deinit(allocator);
     }
 };
 
@@ -324,11 +345,14 @@ pub const Spectest_MapTest = struct {
 
     pub fn load(allocator: std.mem.Allocator, schema: *const pbwire.Schema, msg: *const pbwire.Message, ty: pbwire.MessageType) !Spectest_MapTest {
         var out: Spectest_MapTest = .{};
+        errdefer out.deinit(allocator);
         {
             const f = try ty.field("by_int");
             if (msg.value(f)) |v| {
                 const sty = try schema.messageType("spectest.MapTest.ByIntEntry");
                 var xs = try allocator.alloc(Spectest_MapTest_ByIntEntry, v.len());
+                @memset(xs, std.mem.zeroes(Spectest_MapTest_ByIntEntry));
+                out.by_int = xs;
                 for (0..v.len()) |i| {
                     if (v.at(i)) |item| {
                         if (item.asMessage()) |sub| {
@@ -336,7 +360,6 @@ pub const Spectest_MapTest = struct {
                         }
                     }
                 }
-                out.by_int = xs;
             }
         }
         {
@@ -344,6 +367,8 @@ pub const Spectest_MapTest = struct {
             if (msg.value(f)) |v| {
                 const sty = try schema.messageType("spectest.MapTest.ByStrEntry");
                 var xs = try allocator.alloc(Spectest_MapTest_ByStrEntry, v.len());
+                @memset(xs, std.mem.zeroes(Spectest_MapTest_ByStrEntry));
+                out.by_str = xs;
                 for (0..v.len()) |i| {
                     if (v.at(i)) |item| {
                         if (item.asMessage()) |sub| {
@@ -351,7 +376,6 @@ pub const Spectest_MapTest = struct {
                         }
                     }
                 }
-                out.by_str = xs;
             }
         }
         {
@@ -359,6 +383,8 @@ pub const Spectest_MapTest = struct {
             if (msg.value(f)) |v| {
                 const sty = try schema.messageType("spectest.MapTest.ByMsgEntry");
                 var xs = try allocator.alloc(Spectest_MapTest_ByMsgEntry, v.len());
+                @memset(xs, std.mem.zeroes(Spectest_MapTest_ByMsgEntry));
+                out.by_msg = xs;
                 for (0..v.len()) |i| {
                     if (v.at(i)) |item| {
                         if (item.asMessage()) |sub| {
@@ -366,10 +392,18 @@ pub const Spectest_MapTest = struct {
                         }
                     }
                 }
-                out.by_msg = xs;
             }
         }
         return out;
+    }
+
+    pub fn deinit(self: *const Spectest_MapTest, allocator: std.mem.Allocator) void {
+        for (self.by_int) |el| el.deinit(allocator);
+        if (self.by_int.len > 0) allocator.free(self.by_int);
+        for (self.by_str) |el| el.deinit(allocator);
+        if (self.by_str.len > 0) allocator.free(self.by_str);
+        for (self.by_msg) |el| el.deinit(allocator);
+        if (self.by_msg.len > 0) allocator.free(self.by_msg);
     }
 };
 

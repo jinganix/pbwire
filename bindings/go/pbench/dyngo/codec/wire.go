@@ -40,6 +40,8 @@ var (
 	ErrWire = errors.New("codec: malformed wire data")
 	// ErrDepth reports nesting past MaxDepth.
 	ErrDepth = errors.New("codec: nesting exceeds max depth")
+	// ErrNilTable reports a nil table, so the call fails, never panics.
+	ErrNilTable = errors.New("codec: nil table")
 )
 
 // CheckDepth rejects depths past MaxDepth. Generated nested decode calls it

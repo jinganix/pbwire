@@ -52,11 +52,17 @@ fun main(args: Array<String>) {
     }
 }
 
-private fun readRequest(input: java.io.InputStream): ByteArray? {
+// A claimed frame above this is truncated/corrupt input, not a request:
+// the runner's largest cases are a few MiB, and readNBytes would otherwise
+// buffer whatever the peer actually sends up to the claimed size.
+private const val MaxRequestSize = 67108864 // 64 MiB, as in the Clojure testee
+
+internal fun readRequest(input: java.io.InputStream): ByteArray? {
     val header = input.readNBytes(4)
     if (header.size < 4) return null // clean end of input (or a truncated header)
     val size = (header[0].toInt() and 0xff) or ((header[1].toInt() and 0xff) shl 8) or
         ((header[2].toInt() and 0xff) shl 16) or ((header[3].toInt() and 0xff) shl 24)
+    if (size < 0 || size > MaxRequestSize) return null // as in the Java testee's size<0 guard
     val body = input.readNBytes(size)
     if (body.size < size) return null
     return body
@@ -96,18 +102,35 @@ class Testee(private val schema: Schema) {
             return finish(response.set(RuntimeError,
                 "cannot parse ConformanceRequest: " + e.message))
         }
-        val wanted = request.getLong(3)
-        val category = request.getLong(5)
-        val name: String? = request.getString(4)
-        val payload: ByteArray? = request.getBytes(1)
-        val json: String? = request.getString(2)
-        val text: String? = request.getString(8)
-        val printUnknown = request.getBool(9)
+        // The envelope getters can still refuse a field carrying the wrong
+        // wire type; that verdict belongs in a response, not a dead testee.
+        val wanted: Long
+        val category: Long
+        val name: String?
+        val payload: ByteArray?
+        val json: String?
+        val text: String?
+        val printUnknown: Boolean
+        try {
+            wanted = request.getLong(3)
+            category = request.getLong(5)
+            name = request.getString(4)
+            payload = request.getBytes(1)
+            json = request.getString(2)
+            text = request.getString(8)
+            printUnknown = request.getBool(9)
+        } catch (e: RuntimeException) {
+            return finish(response.set(RuntimeError,
+                "cannot parse ConformanceRequest fields: " + (e.message ?: "null")))
+        }
         if (wanted != Protobuf.toLong() && wanted != Json.toLong() && wanted != Text.toLong()) {
             return finish(response.set(Skipped, "output format $wanted is not supported"))
         }
+        if (name == null) {
+            return finish(response.set(RuntimeError, "unknown message type 'null'"))
+        }
         val ty = try {
-            messageOf(name!!)
+            messageOf(name)
         } catch (e: RuntimeException) {
             return finish(response.set(RuntimeError, "unknown message type '$name'"))
         }
@@ -122,7 +145,7 @@ class Testee(private val schema: Schema) {
                 return finish(response.set(Skipped, "unsupported payload"))
             }
         } catch (e: RuntimeException) { // refused input: verdict, not a bug
-            return finish(response.set(ParseError, e.message))
+            return finish(response.set(ParseError, e.message ?: "null"))
         }
         return try {
             if (wanted == Json.toLong()) {
@@ -133,7 +156,7 @@ class Testee(private val schema: Schema) {
                 finish(response.set(ProtobufPayload, parsed.encode()))
             }
         } catch (e: RuntimeException) {
-            finish(response.set(SerializeError, e.message))
+            finish(response.set(SerializeError, e.message ?: "null"))
         }
     }
 

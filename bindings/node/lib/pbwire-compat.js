@@ -80,23 +80,23 @@ function _checkInt64(v) {
 }
 
 // _verifyField returns null when v is valid, else a reason string.
-function _verifyField(fd, v, path, enums, classes) {
+function _verifyField(fd, v, path, enums, classes, depth) {
   if (fd.rep) {
     if (!Array.isArray(v)) {
       return path + ': array expected';
     }
     for (let i = 0; i < v.length; i++) {
-      const bad = _verifyOne(fd, v[i], path + '[' + i + ']', enums, classes);
+      const bad = _verifyOne(fd, v[i], path + '[' + i + ']', enums, classes, depth);
       if (bad !== null) {
         return bad;
       }
     }
     return null;
   }
-  return _verifyOne(fd, v, path, enums, classes);
+  return _verifyOne(fd, v, path, enums, classes, depth);
 }
 
-function _verifyOne(fd, v, path, enums, classes) {
+function _verifyOne(fd, v, path, enums, classes, depth) {
   switch (fd.k) {
   // Reason strings mirror protobufjs verify() verbatim so mixed code reads
   // the same errors from either library. Like protobufjs, 32-bit checks are
@@ -144,13 +144,13 @@ function _verifyOne(fd, v, path, enums, classes) {
     if (typeof v !== 'object' || v === null || Array.isArray(v)) {
       return path + ': object expected';
     }
-    return classes[fd.msg].verify(v);
+    return classes[fd.msg].verify(v, depth + 1);
   default:
     return null;
   }
 }
 
-function _fromOne(fd, v, path, enums, classes) {
+function _fromOne(fd, v, path, enums, classes, depth) {
   switch (fd.k) {
   case 'i64':
   case 's64':
@@ -182,7 +182,7 @@ function _fromOne(fd, v, path, enums, classes) {
   }
   case 'msg':
     if (v !== null && typeof v === 'object' && !(v instanceof classes[fd.msg])) {
-      return classes[fd.msg].fromObject(v);
+      return classes[fd.msg].fromObject(v, depth + 1);
     }
     return v;
   default:
@@ -190,7 +190,7 @@ function _fromOne(fd, v, path, enums, classes) {
   }
 }
 
-function _fromValue(fd, v, path, enums, classes) {
+function _fromValue(fd, v, path, enums, classes, depth) {
   if (v === null || v === undefined) {
     return fd.rep ? [] : null;
   }
@@ -198,9 +198,9 @@ function _fromValue(fd, v, path, enums, classes) {
     if (!Array.isArray(v)) {
       throw new TypeError('pbwire: ' + path + ' is not an array');
     }
-    return v.map((item, i) => _fromOne(fd, item, path + '[' + i + ']', enums, classes));
+    return v.map((item, i) => _fromOne(fd, item, path + '[' + i + ']', enums, classes, depth));
   }
-  return _fromOne(fd, v, path, enums, classes);
+  return _fromOne(fd, v, path, enums, classes, depth);
 }
 
 function _toInt64(v, mode) {
@@ -216,7 +216,7 @@ function _toInt64(v, mode) {
   return big;
 }
 
-function _toOne(fd, v, opts, enums, revEnums) {
+function _toOne(fd, v, opts, enums, revEnums, depth) {
   switch (fd.k) {
   case 'i64':
   case 's64':
@@ -235,7 +235,7 @@ function _toOne(fd, v, opts, enums, revEnums) {
   case 'bytes':
     return (opts.bytes || 'Buffer') === 'base64' ? Buffer.from(v).toString('base64') : v;
   case 'msg':
-    return v.toObject(opts);
+    return v.toObject(opts, depth + 1);
   default:
     return v;
   }
@@ -243,7 +243,12 @@ function _toOne(fd, v, opts, enums, revEnums) {
 
 // Output keys are camelCase like protobufjs toObject; keepCase:true keeps
 // the proto names (the dynamic API's convention).
-function _toPlain(cls, msg, opts, enums, revEnums) {
+function _toPlain(cls, msg, opts, enums, revEnums, depth) {
+  // Instance trees built by hand can be cyclic; refuse at the core's nesting
+  // cap instead of recursing until the JS stack gives out.
+  if (depth > 100) {
+    throw new TypeError('pbwire: nesting exceeds 100');
+  }
   const out = {};
   const keyOf = (fd) => (opts.keepCase ? fd.n : fd.js);
   const marked = msg._present instanceof Set ? msg._present : null;
@@ -263,8 +268,8 @@ function _toPlain(cls, msg, opts, enums, revEnums) {
       continue;
     }
     out[keyOf(fd)] = fd.rep
-      ? v.map((item) => _toOne(fd, item, opts, enums, revEnums))
-      : _toOne(fd, v, opts, enums, revEnums);
+      ? v.map((item) => _toOne(fd, item, opts, enums, revEnums, depth))
+      : _toOne(fd, v, opts, enums, revEnums, depth);
   }
   if (opts.defaults) {
     for (const fd of cls._FIELDS) {
@@ -276,7 +281,7 @@ function _toPlain(cls, msg, opts, enums, revEnums) {
       } else if (fd.k === 'msg') {
         out[keyOf(fd)] = null;
       } else {
-        out[keyOf(fd)] = _toOne(fd, _defaultFor(fd), opts, enums, revEnums);
+        out[keyOf(fd)] = _toOne(fd, _defaultFor(fd), opts, enums, revEnums, depth);
       }
     }
   }
@@ -378,7 +383,10 @@ function _decodeVarint(buf, pos) {
 // already checked every value against the schema, so nested plains only
 // need wrapping and every present field only needs marking. The encode
 // boundary (addon tree build) remains the loudness net for bad data.
-function _fromWire(cls, plain) {
+function _fromWire(cls, plain, depth = 0) {
+  if (depth > 100) {
+    throw new Error('pbwire: nesting exceeds 100');
+  }
   // new keeps V8's hidden-class shape (measured faster than Object.create
   // + defineProperty here); the constructor's defaults stand for absent
   // fields, present ones are converted and marked below.
@@ -391,9 +399,9 @@ function _fromWire(cls, plain) {
     }
     if (fd.k === 'msg') {
       if (fd.rep) {
-        inst[fd.js] = v.map((item) => _fromWire(classes[fd.msg], item));
+        inst[fd.js] = v.map((item) => _fromWire(classes[fd.msg], item, depth + 1));
       } else {
-        inst[fd.js] = _fromWire(classes[fd.msg], v);
+        inst[fd.js] = _fromWire(classes[fd.msg], v, depth + 1);
       }
     } else if (fd.rep) {
       inst[fd.js] = v.slice();
@@ -434,7 +442,7 @@ function _makeClass(full, schemaOrDesc, fields) {
     static encode(message) {
       const inst = (message instanceof this) ? message : this.fromObject(message);
       // The dynamic encoder takes proto names; toObject() shows camelCase.
-      const plain = _toPlain(this, inst, { keepCase: true }, this._ENUMS, this._REVENUMS);
+      const plain = _toPlain(this, inst, { keepCase: true }, this._ENUMS, this._REVENUMS, 0);
       const wire = typeOf().encode(plain);
       return { finish: () => wire };
     }
@@ -458,9 +466,18 @@ function _makeClass(full, schemaOrDesc, fields) {
     static decodeDelimited(bytes) {
       const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
       const pair = _decodeVarint(buf, 0);
+      // subarray clamps an over-long length to the buffer end, which would
+      // silently decode a truncated frame whose cut lands on a field
+      // boundary; a frame that runs past the input is truncated input.
+      if (pair[1] + pair[0] > buf.length) {
+        throw new Error('pbwire: truncated delimited message');
+      }
       return this.decode(buf.subarray(pair[1], pair[1] + pair[0]));
     }
-    static verify(obj) {
+    static verify(obj, depth = 0) {
+      if (depth > 100) {
+        return 'nesting exceeds 100';
+      }
       if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) {
         return 'object expected';
       }
@@ -476,7 +493,7 @@ function _makeClass(full, schemaOrDesc, fields) {
           }
           continue;
         }
-        const bad = _verifyField(fd, v, fd.n, this._ENUMS, this._CLASSES);
+        const bad = _verifyField(fd, v, fd.n, this._ENUMS, this._CLASSES, depth);
         if (bad !== null) {
           return bad;
         }
@@ -489,7 +506,10 @@ function _makeClass(full, schemaOrDesc, fields) {
       }
       return null;
     }
-    static fromObject(obj) {
+    static fromObject(obj, depth = 0) {
+      if (depth > 100) {
+        throw new TypeError('pbwire: nesting exceeds 100');
+      }
       if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) {
         throw new TypeError('pbwire: fromObject expects an object');
       }
@@ -505,8 +525,8 @@ function _makeClass(full, schemaOrDesc, fields) {
         }
         // One validation logic for verify() and fromObject(): normalize,
         // then reject with the same reason verify() would give.
-        const nv = _fromValue(fd, v, fd.n, this._ENUMS, this._CLASSES);
-        const bad = _verifyField(fd, nv, fd.n, this._ENUMS, this._CLASSES);
+        const nv = _fromValue(fd, v, fd.n, this._ENUMS, this._CLASSES, depth);
+        const bad = _verifyField(fd, nv, fd.n, this._ENUMS, this._CLASSES, depth);
         if (bad !== null) {
           throw new TypeError('pbwire: ' + bad);
         }
@@ -515,12 +535,12 @@ function _makeClass(full, schemaOrDesc, fields) {
       }
       return inst;
     }
-    static toObject(message, opts) {
+    static toObject(message, opts, depth = 0) {
       const inst = (message instanceof this) ? message : this.fromObject(message);
-      return _toPlain(this, inst, opts || {}, this._ENUMS, this._REVENUMS);
+      return _toPlain(this, inst, opts || {}, this._ENUMS, this._REVENUMS, depth);
     }
-    toObject(opts) {
-      return this.constructor.toObject(this, opts);
+    toObject(opts, depth = 0) {
+      return this.constructor.toObject(this, opts, depth);
     }
     toJSON() {
       return this.constructor.toObject(this, { enums: 'String', longs: 'String', bytes: 'base64' });

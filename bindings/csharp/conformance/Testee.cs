@@ -107,6 +107,10 @@ static byte[]? ReadRequest(Stream stdin)
         return null; // clean end of input (or a truncated header)
     }
     var size = header[0] | (header[1] << 8) | (header[2] << 16) | (header[3] << 24);
+    if (size < 0)
+    {
+        return null; // a negative length prefix is not a frame: end cleanly instead of throwing on allocation
+    }
     var body = new byte[size];
     if (!ReadExactly(stdin, body, size))
     {

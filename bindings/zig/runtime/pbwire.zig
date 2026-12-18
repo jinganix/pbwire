@@ -105,6 +105,28 @@ fn nulPtr(buf: *[512]u8) [*c]const u8 {
     return @ptrCast(buf);
 }
 
+/// `pbw_value_new_string` reads a NUL-terminated C string, but a Zig slice
+/// is not: handing it `text.ptr` directly would read (and encode) whatever
+/// follows the slice in the caller's buffer. Copy into a terminated
+/// temporary instead (stack for the common short case, heap past it); the
+/// C side copies again into the value, so the temporary dies here.
+fn newStringValue(text: []const u8) Error!*c.pbw_value {
+    if (std.mem.indexOfScalar(u8, text, 0) != null) return Error.InvalidArgument;
+    if (text.len < 512) {
+        var buf: [513]u8 = undefined;
+        @memcpy(buf[0..text.len], text);
+        buf[text.len] = 0;
+        const p = c.pbw_value_new_string(@ptrCast(&buf));
+        return p orelse return Error.OutOfMemory;
+    }
+    const z = std.heap.smp_allocator.alloc(u8, text.len + 1) catch return Error.OutOfMemory;
+    defer std.heap.smp_allocator.free(z);
+    @memcpy(z[0..text.len], text);
+    z[text.len] = 0;
+    const p = c.pbw_value_new_string(@ptrCast(z.ptr));
+    return p orelse return Error.OutOfMemory;
+}
+
 /// Reads a whole file (descriptor sets, fixtures). Zig 0.15+ routes all
 /// blocking I/O through an explicit `Io`; one short-lived threaded loop per
 /// call is plenty for load-once inputs like these.
@@ -164,6 +186,7 @@ pub const Schema = struct {
         try toNul(name, &nbuf);
         const desc = c.pbw_schema_find(self.ptr, nulPtr(&nbuf));
         if (desc == null) return Error.NotFound;
+        if (c.pbw_descriptor_is_enum(desc) != 0) return Error.WrongType;
         return .{ .ptr = @ptrCast(desc) };
     }
 
@@ -441,8 +464,7 @@ pub const Message = struct {
     /// to C); use `setBytes` for binary payloads, including on a `string`
     /// field.
     pub fn setStr(self: *Message, f: Field, v: []const u8) Error!void {
-        if (std.mem.indexOfScalar(u8, v, 0) != null) return Error.InvalidArgument;
-        try self.store(f, c.pbw_value_new_string(@ptrCast(dataPtr(v))));
+        try self.store(f, try newStringValue(v));
     }
 
     pub fn setBytes(self: *Message, f: Field, v: []const u8) Error!void {
@@ -714,10 +736,7 @@ pub const Value = struct {
     }
 
     pub fn newString(text: []const u8) Error!Value {
-        if (std.mem.indexOfScalar(u8, text, 0) != null) return Error.InvalidArgument;
-        const p = c.pbw_value_new_string(@ptrCast(dataPtr(text)));
-        if (p == null) return Error.OutOfMemory;
-        return .{ .ptr = @ptrCast(p), .owned = true };
+        return .{ .ptr = try newStringValue(text), .owned = true };
     }
 
     pub fn newBytes(bytes: []const u8) Error!Value {
@@ -985,10 +1004,13 @@ pub const Pool = struct {
         return .{ .ptr = @ptrCast(p) };
     }
 
-    pub fn release(self: *Pool, ctx: *Context) void {
+    pub fn release(self: *Pool, ctx: *Context) Error!void {
         if (ctx.released) @panic("pbwire: context released twice");
-        c.pbw_pool_release(self.ptr, ctx.live());
+        const st = c.pbw_pool_release(self.ptr, ctx.live());
+        // Ownership has transferred whatever the status: on NOMEM the core
+        // already freed the context, so it must never be released again.
         ctx.released = true;
+        try check(st);
     }
 
     /// Idle contexts held now (for sizing/debugging).

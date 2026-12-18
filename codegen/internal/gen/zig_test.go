@@ -87,6 +87,52 @@ func TestZigFilesNoRegistry(t *testing.T) {
 	}
 }
 
+// Enum loads must not use @enumFromInt: it traps on a wire value the
+// schema does not declare (forward-compatible enums carry those). Both
+// the singular and the repeated-item load fall back to the first
+// enumerator via std.enums.fromInt.
+func TestZigEnumLoadFallback(t *testing.T) {
+	f := &model.File{
+		Path:    "matrix3.proto",
+		Package: "structtest",
+		Prefix:  "Structtest",
+		Enums: []model.Enum{
+			{Name: "Color3", Full: "structtest.Color3", Values: []model.EnumValue{
+				{Name: "COLOR3_UNSPECIFIED", Number: 0},
+				{Name: "COLOR3_GREEN", Number: 2},
+			}},
+		},
+		Messages: []model.Message{
+			{
+				Name: "Scalars3",
+				Full: "structtest.Scalars3",
+				Fields: []model.Field{
+					{Name: "color", Lower: "color", Pascal: "Color", Number: 15, Kind: protoreflect.EnumKind, Enum: "Color3"},
+					{Name: "colors", Lower: "colors", Pascal: "Colors", Number: 16, Kind: protoreflect.EnumKind, Enum: "Color3", Repeated: true},
+				},
+			},
+		},
+	}
+	files := zigFiles(f, Options{Lang: "zig", Model: true, Registry: false})
+	var models string
+	for _, file := range files {
+		if file.Name == "matrix3.zig" {
+			models = file.Content
+		}
+	}
+	if strings.Contains(models, "@enumFromInt") {
+		t.Errorf("enum load must not use @enumFromInt\n%s", models)
+	}
+	for _, want := range []string{
+		"std.enums.fromInt(Structtest_Color3, @as(i32, @truncate(msg.getI64(f)))) orelse .COLOR3_UNSPECIFIED",
+		"std.enums.fromInt(Structtest_Color3, @as(i32, @truncate(item.asI64()))) orelse .COLOR3_UNSPECIFIED",
+	} {
+		if !strings.Contains(models, want) {
+			t.Errorf("zig enum load misses %q\n%s", want, models)
+		}
+	}
+}
+
 // Zig has no raw identifiers, so a keyword (or one of the two runtime
 // aliases) gets a suffix and non-identifier bytes become underscores.
 func TestZigIdent(t *testing.T) {

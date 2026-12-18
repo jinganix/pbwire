@@ -43,6 +43,7 @@ from .wire import (
     WT_FIXED32,
     WT_LEN,
     WT_START_GROUP,
+    WT_VARINT,
     r_fixed32,
     r_fixed64,
     r_len32,
@@ -51,6 +52,7 @@ from .wire import (
     r_var64,
     r_var_bool,
     skip_unknown,
+    tag_bytes,
     unzig32,
     unzig64,
     utf8_valid,
@@ -164,13 +166,17 @@ def read_known(m, r, f, slot, wt, field_start, depth):
             m.v[slot] = arr
         if is_packable(kind):
             if wt == WT_LEN:
-                read_packed(r, f, arr)
+                read_packed(r, f, arr, m)
                 if not arr:
                     # An empty packed run adds nothing: presence follows
                     # length, so drop the holder again.
                     m.v[slot] = None
                 return
-            arr.append(read_num_single(r, kind))
+            v = read_num_single(r, kind)
+            if _closed_unknown(f, v):
+                _add_unknown(m, bytes(r.b[field_start:r.pos]))
+                return
+            arr.append(v)
             return
         if kind == K_MESSAGE:
             length = r_len32(r)
@@ -193,6 +199,9 @@ def read_known(m, r, f, slot, wt, field_start, depth):
         return
     if is_packable(kind):
         v = read_num_single(r, kind)
+        if _closed_unknown(f, v):
+            _add_unknown(m, bytes(r.b[field_start:r.pos]))
+            return
         # Implicit presence is decided on the *field's* zero, not the raw wire
         # bits: an int32/uint32 varint wider than 32 bits truncates and the
         # reference then drops the field as an implicit zero.
@@ -245,7 +254,19 @@ def merge_target(m, f, slot):
     return v if isinstance(v, Message) else None
 
 
-def read_packed(r, f, arr):
+def _closed_unknown(f, v):
+    """True for a declared number of a closed enum's field."""
+    return (f.kind == K_ENUM and f.enum_closed
+            and v not in f.enum_type.by_number)
+
+
+def _add_unknown(m, data):
+    if m.unknown is None:
+        m.unknown = []
+    m.unknown.append(data)
+
+
+def read_packed(r, f, arr, m):
     """One packed run of numeric elements into ``arr``."""
     length = r_len32(r)
     end = r.pos + length
@@ -264,8 +285,17 @@ def read_packed(r, f, arr):
             v = r_fixed64(r)
             arr.append(_signed64(v) if kind == K_SFIXED64 else v)
     else:
+        closed = f.kind == K_ENUM and f.enum_closed
+        utag = tag_bytes(f.number, WT_VARINT) if closed else b""
         while r.pos < end:
-            arr.append(read_packed_var(r, kind))
+            start = r.pos
+            v = read_packed_var(r, kind)
+            if closed and v not in f.enum_type.by_number:
+                # A closed enum's unknown value travels as an unpacked
+                # unknown field, like the reference.
+                _add_unknown(m, utag + bytes(r.b[start:r.pos]))
+                continue
+            arr.append(v)
     if r.pos != end:
         raise CoreError("packed overrun", 1)
 

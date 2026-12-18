@@ -12,7 +12,7 @@
   <packaging>jar</packaging>
 
   <name>pbwire-kotlin</name>
-  <description>Dynamic protobuf over the pbwire C ABI: Kotlin DSL over the pbwire-java FFM layer</description>
+  <description>Dynamic protobuf: Kotlin DSL over the pbwire-java pure-Java codec</description>
   <url>https://github.com/jinganix/pbwire</url>
   <licenses>
     <license>
@@ -39,7 +39,7 @@
        the release it names. -->
   <properties>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-    <kotlin.version>2.4.21</kotlin.version>
+    <kotlin.version>2.5.0</kotlin.version>
   </properties>
 
   <dependencies>
@@ -73,12 +73,12 @@
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-jar-plugin</artifactId>
-        <version>3.3.0</version>
+        <version>3.5.1</version>
       </plugin>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-source-plugin</artifactId>
-        <version>3.3.0</version>
+        <version>3.4.0</version>
         <executions>
           <execution>
             <id>attach-sources</id>
@@ -91,7 +91,7 @@
              description in javadoc/ instead of the .kt sources. -->
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-javadoc-plugin</artifactId>
-        <version>3.5.0</version>
+        <version>3.12.0</version>
         <executions>
           <execution>
             <id>attach-javadocs</id>

@@ -51,11 +51,17 @@ object Testee {
     } finally testee.close()
   }
 
+  // A claimed frame above this is truncated/corrupt input, not a request:
+  // the runner's largest cases are a few MiB, and readNBytes would otherwise
+  // buffer whatever the peer actually sends up to the claimed size.
+  private final val MaxRequestSize = 67108864 // 64 MiB, as in the Kotlin testee
+
   private def readRequest(in: InputStream): Option[Array[Byte]] = {
     val header = in.readNBytes(4)
     if (header.length < 4) return None // clean end of input (or a truncated header)
     val size = (header(0) & 0xff) | ((header(1) & 0xff) << 8) |
       ((header(2) & 0xff) << 16) | ((header(3) & 0xff) << 24)
+    if (size < 0 || size > MaxRequestSize) return None // wrapped/oversized prefix is not a frame
     val body = in.readNBytes(size)
     if (body.length < size) None else Some(body)
   }
@@ -98,13 +104,18 @@ class Testee(schema: Schema) {
           val r = response.set(RuntimeError, "cannot parse ConformanceRequest: " + e.getMessage)
           return finish(r)
       }
-    val wanted = request.getLong(3)
-    val category = request.getLong(5)
-    val name = request.getString(4)
-    val payload = request.getBytes(1)
-    val json = request.getString(2)
-    val text = request.getString(8)
-    val printUnknown = request.getBool(9)
+    // The envelope getters can still refuse a field carrying the wrong
+    // wire type; that verdict belongs in a response, not a dead testee.
+    val (wanted, category, name, payload, json, text, printUnknown) =
+      try {
+        (request.getLong(3), request.getLong(5), request.getString(4),
+          request.getBytes(1), request.getString(2), request.getString(8),
+          request.getBool(9))
+      } catch {
+        case e: RuntimeException =>
+          return finish(response.set(RuntimeError,
+            "cannot parse ConformanceRequest fields: " + String.valueOf(e.getMessage)))
+      }
     if (wanted != Protobuf && wanted != Json && wanted != Text) {
       return finish(response.set(Skipped, "output format " + wanted + " is not supported"))
     }

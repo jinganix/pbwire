@@ -18,6 +18,8 @@
 
 #include "pbwire.h"
 
+@class PBWPool;
+
 NS_ASSUME_NONNULL_BEGIN
 
 @interface PBWContext : NSObject
@@ -47,6 +49,12 @@ NS_ASSUME_NONNULL_BEGIN
 
 /* Internal: wrap an existing workspace (PBWPool's acquire path). */
 - (nullable instancetype)initWithCtx:(pbw_ctx *)ctx owned:(BOOL)owned;
+
+/* Internal: the pool that acquired this wrapper, if any (PBWPool stamps it
+ * on acquire). A pool only accepts releases of its own wrappers; releasing
+ * a foreign or standalone context to it is a no-op. */
+- (void)setPool:(PBWPool *)pool;
+- (BOOL)isFromPool:(PBWPool *)pool;
 
 @end
 

@@ -20,13 +20,25 @@
 #include "gen/addressbook.h"
 #include "pbwire.h"
 
+/* Null-safe string equality: a decoded-absent string is nullptr, and
+ * comparing either side must yield inequality, never a crash. */
+static bool
+str_equal(const char *a, const char *b)
+{
+    if (a == nullptr || b == nullptr) {
+        return a == b;
+    }
+    return std::strcmp(a, b) == 0;
+}
+
 /* Field-by-field equality: decode must recover exactly what was encoded. */
 static bool
 person_equal(const tutorial_person_t *a, const tutorial_person_t *b)
 {
     size_t i;
 
-    if (std::strcmp(a->name, b->name) != 0 || a->id != b->id) {
+    if (!str_equal(a->name, b->name) || a->id != b->id ||
+        a->has_id != b->has_id) {
         return false;
     }
     if ((a->email == nullptr) != (b->email == nullptr)) {
@@ -38,8 +50,11 @@ person_equal(const tutorial_person_t *a, const tutorial_person_t *b)
     if (a->n_phones != b->n_phones) {
         return false;
     }
+    if (a->n_phones > 0 && (a->phones == nullptr || b->phones == nullptr)) {
+        return false;
+    }
     for (i = 0; i < a->n_phones; i++) {
-        if (std::strcmp(a->phones[i].number, b->phones[i].number) != 0 ||
+        if (!str_equal(a->phones[i].number, b->phones[i].number) ||
             a->phones[i].type != b->phones[i].type ||
             a->phones[i].has_type != b->phones[i].has_type) {
             return false;
@@ -54,6 +69,9 @@ book_equal(const tutorial_address_book_t *a, const tutorial_address_book_t *b)
     size_t i;
 
     if (a->n_people != b->n_people) {
+        return false;
+    }
+    if (a->n_people > 0 && (a->people == nullptr || b->people == nullptr)) {
         return false;
     }
     for (i = 0; i < a->n_people; i++) {
@@ -74,9 +92,11 @@ main()
     tutorial_person_phone_number_t bob_phones[] = {
         {"555-0200", TUTORIAL_PERSON_PHONE_TYPE_HOME, 1},
     };
+    /* Person layout carries has_id between id and email (required
+     * scalar presence); the aggregates must name every slot in order. */
     tutorial_person_t people[] = {
-        {"Alice", 1, nullptr, alice_phones, 1}, /* absent stays absent */
-        {"Bob", 2, "bob@example.com", bob_phones, 1},
+        {"Alice", 1, 1, nullptr, alice_phones, 1}, /* absent stays absent */
+        {"Bob", 2, 1, "bob@example.com", bob_phones, 1},
     };
     tutorial_address_book_t book = {people, 2};
     tutorial_address_book_t got;

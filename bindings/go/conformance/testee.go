@@ -12,7 +12,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -33,11 +35,21 @@ func readFrame(r io.Reader) ([]byte, error) {
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return nil, err
 	}
-	body := make([]byte, binary.LittleEndian.Uint32(hdr[:]))
-	if _, err := io.ReadFull(r, body); err != nil {
+	// Grow only as bytes actually arrive: a header claiming 4 GiB must
+	// fail at EOF, not allocate on the claim alone.
+	n := binary.LittleEndian.Uint32(hdr[:])
+	var buf bytes.Buffer
+	if n > 0 {
+		grow := n
+		if grow > 1<<20 {
+			grow = 1 << 20
+		}
+		buf.Grow(int(grow))
+	}
+	if _, err := io.CopyN(&buf, r, int64(n)); err != nil {
 		return nil, fmt.Errorf("short request body: %w", err)
 	}
-	return body, nil
+	return buf.Bytes(), nil
 }
 
 func writeFrame(w io.Writer, payload []byte) error {
@@ -118,7 +130,7 @@ func main() {
 	for {
 		body, err := readFrame(stdin)
 		if err != nil {
-			if err == io.EOF || err == io.ErrUnexpectedEOF {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				return
 			}
 			respond(stdout, restype, "runtime_error", "cannot parse ConformanceRequest: "+err.Error(), nil)

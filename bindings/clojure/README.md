@@ -29,7 +29,11 @@ work); decoded maps use keywords. Singular integers are longs (`uint64` above
 doubles are doubles, bytes fields are byte arrays, nested messages are maps,
 and repeated fields are sequentials. Absent fields are absent from decoded
 maps; encoding skips nil values, writes fields in schema order, and throws on
-an unknown key or a wrong value kind. A field the schema does not declare has
+an unknown key, a wrong value kind, or an integer outside its kind's raw
+range (32-bit kinds accept -2^31..2^32-1 raw patterns, so `{:u32 -1}` works
+but `{:u32 4294967296}` is refused instead of wrapping to 0). Only
+unqualified keyword and string keys are accepted; a symbol or namespaced
+keyword key is refused rather than silently dropped. A field the schema does not declare has
 no name, so it decodes to nothing -- use the Java API directly if you need
 the raw unknown bytes.
 
@@ -75,12 +79,19 @@ never warms, which once inflated this row past 9x. The persistent-map fns
 stay for convenience and are gated for parity, but hot loops use the
 mutable path. The generated model also emits a Builder-mirror shape
 (`new-` / `set-!` / `add-!` / `encode-!`, one hinted interop call per field,
-no maps, same calling convention as `protobuf-java` Builders from Clojure);
-the bench `builder` arm times it, byte-gated like every other arm.
-Formal run `../../results/bench-clojure-20261130T142029Z.json` (same machine
-and toolchain as the table above): builder encode 0.45x / 0.57x / 0.64x / 0.61x
-and decode 0.91x / 0.76x / 0.58x / 0.62x across small / medium / large / xlarge
-(best encode 0.64x at large, best decode 0.91x at small).
+no maps, same calling convention as `protobuf-java` Builders from Clojure),
+plus three spellings that skip the per-element map or closure: `fill-!` takes
+the fields positionally in schema order when the message has 2-19 of them
+(the map arity stays and delegates to it), `add-all-<msg>-<field>!` takes a
+whole seq of a repeated scalar, and `add-<msg>-<field>-of!` /
+`set-<msg>-<field>-of!` fill a nested message positionally when that child
+lives in the same generated file and has the positional `fill-!` arity. The
+bench `builder` arm times it, byte-gated like every other arm.
+Formal run `../../results/bench-clojure-20261205T135105Z.json` (same machine
+and toolchain as the table above): builder encode 0.32x / 0.42x / 0.82x / 0.63x
+and decode 1.04x / 0.60x / 0.57x / 0.71x across small / medium / large / xlarge
+(best encode 0.82x at large, best decode 1.04x at small). The mutable `core`
+path in the same run reads 0.26x/0.63x at xlarge and stays a reference row.
 
 The small tiers are where a persistent map per message would lose: 3000
 submaps and 12000 boxed ints on the xlarge tier plus a per-field interop
@@ -90,24 +101,24 @@ call cannot race a generated straight-line writer, and map materialization on de
 
 ![Clojure (Java runtime + interop) vs protobuf-java — MB/s by tier](../../docs/charts/bench-clojure-java-runtime-interop-vs-protobuf-java.svg)
 
-| payload | op | pbwire-clj-core (MB/s, x protobuf-java) | protobuf-java (MB/s) |
+| payload | op | pbwire-clj-builder (MB/s, x protobuf-java) | protobuf-java (MB/s) |
 |---|---|---|---|
-| 136 B | encode | 70.7 (0.05x ❌) | 1470.3 |
-| 136 B | decode | 404.8 (0.91x ❌) | 446.7 |
-| 174 B | encode | 74.4 (0.08x ❌) | 911.5 |
-| 174 B | decode | 301.2 (0.78x ❌) | 384.1 |
-| 2469 B | encode | 104.3 (0.24x ❌) | 439.0 |
-| 2469 B | decode | 261.5 (0.58x ❌) | 454.1 |
-| 74913 B | encode | 119.8 (0.25x ❌) | 474.3 |
-| 74913 B | decode | 285.3 (0.62x ❌) | 460.4 |
+| 136 B | encode | 416.8 (0.32x ❌) | 1296.6 |
+| 136 B | decode | 358.3 (1.04x ✅) | 344.5 |
+| 174 B | encode | 341.7 (0.42x ❌) | 808.9 |
+| 174 B | decode | 210.8 (0.60x ❌) | 352.2 |
+| 2469 B | encode | 269.9 (0.82x ❌) | 329.9 |
+| 2469 B | decode | 230.6 (0.57x ❌) | 401.2 |
+| 74913 B | encode | 266.6 (0.63x ❌) | 423.3 |
+| 74913 B | decode | 269.0 (0.71x ❌) | 377.1 |
 
-`core` is the mutable-message fast path and the published comparison: a fresh `Message` per iteration (build + fill + encode + close; decode plus a deep read-back of every gate-checked field), the generated
+`builder` is the published headline: the generated Builder-mirror model, byte-gated and fresh per iteration. The mutable `core` reference in the same run reads 109.1 encode / 236.8 decode at 74 KB; it is a fresh `Message` per iteration (build + fill + encode + close; decode plus a deep read-back of every gate-checked field), the generated
 model's native object with no map walk. The persistent-map API stays for
 convenience and is gated for parity, but hot loops use the mutable path — the
 same split the README documents (maps for convenience, the mutable path for
 hot loops) and Lua documents (table vs builder). The per-field `tree` map-API
 arm is compared in `pbench/` (see its README), not here.
-Two fixes moved the row from 0.02x / 0.54x: the binding's field-table
+Two fixes moved the `core` reference from 0.02x / 0.54x: the binding's field-table
 cache (`type-info`) now resolves through a hinted interface instead of a
 reflective call per message (~3 us a probe before, paid on every nested
 message of every iteration), the core decode arm is fully hinted with an
@@ -118,7 +129,7 @@ structural: the only encode path is generic per-field `set` (~30 ns a
 value plus boxing) against generated straight-line stores, and decode
 pays the runtime's defensive repeated-field copies.
 Formal run
-`../../results/bench-clojure-20261126T004626Z.json`.
+`../../results/bench-clojure-20261205T135105Z.json`.
 
 The timed path builds a fresh mutable message per iteration (fill + encode + close, with the same deep read-back as the tree arm on decode and no map materialization), like the Java row, and the
 baseline builds a fresh message per iteration for its direct `toByteArray` call: the measured type carries a hint so

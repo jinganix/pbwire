@@ -23,8 +23,10 @@
                          (bit-shift-left (bit-and (aget header 1) 0xFF) 8)
                          (bit-shift-left (bit-and (aget header 2) 0xFF) 16)
                          (bit-shift-left (bit-and (aget header 3) 0xFF) 24))
-            body (.readNBytes in size)]
-        (when (= size (count body)) body)))))
+            ;; A negative or absurd length is a broken runner, not a
+            ;; message: end the stream instead of allocating on it.
+            body (when (<= 0 size 67108864) (.readNBytes in size))]
+        (when (and body (= size (count body))) body)))))
 
 (defn- write-response [^OutputStream out ^bytes payload]
   (let [len (count payload)]

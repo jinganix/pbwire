@@ -1,0 +1,18 @@
+edition = "2023";
+package ed2;
+
+option features.field_presence = IMPLICIT;
+option features.enum_type = CLOSED;
+option features.repeated_field_encoding = EXPANDED;
+option features.utf8_validation = NONE;
+
+enum FE {
+  FE_ZERO = 0;
+}
+
+message F {
+  int32 a = 1;
+  string s = 2;
+  repeated int32 nums = 3;
+  FE e = 4 [features.field_presence = EXPLICIT];
+}

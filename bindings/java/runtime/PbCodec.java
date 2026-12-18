@@ -247,7 +247,10 @@ public final class PbCodec {
                 }
                 case Kind.FLOAT: {
                     float v = ((Function<O, Float>) f.get).apply(msg);
-                    if (v == 0f && !present) {
+                    /* Raw bits, not ==: -0.0f compares equal to 0f but its
+                     * sign bit is non-zero, so it is not the implicit default
+                     * (the dynamic codec and the C core both emit it). */
+                    if (Float.floatToRawIntBits(v) == 0 && !present) {
                         break;
                     }
                     Wire.wTagFixed32(b, f.tag, Float.floatToRawIntBits(v));
@@ -264,7 +267,7 @@ public final class PbCodec {
                 }
                 case Kind.DOUBLE: {
                     double v = ((ToDoubleFunction<O>) f.get).applyAsDouble(msg);
-                    if (v == 0.0 && !present) {
+                    if (Double.doubleToRawLongBits(v) == 0L && !present) {
                         break;
                     }
                     Wire.wTagFixed64(b, f.tag, Double.doubleToRawLongBits(v));
@@ -1032,6 +1035,14 @@ public final class PbCodec {
                         break;
                     }
                     int n = Wire.rLen32(r);
+                    /* Generated tables carry no syntax, so every string
+                     * field validates, like the dynamic codec's fromMetas
+                     * path and the reference generated parsers: malformed
+                     * UTF-8 fails here instead of surfacing as U+FFFD. */
+                    if (!Wire.utf8Valid(r.b, r.pos, n)) {
+                        throw new IllegalArgumentException(
+                                "invalid UTF-8 in a string field");
+                    }
                     String str = new String(r.b, r.pos, n, StandardCharsets.UTF_8);
                     r.pos += n;
                     ((BiConsumer<B, String>) f.set).accept(b, str);

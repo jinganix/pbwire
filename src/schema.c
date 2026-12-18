@@ -129,6 +129,7 @@ pbw_descriptor_free(pbw_descriptor *desc)
         free(desc->fields[i].full_name);
         free(desc->fields[i].type_name);
         free(desc->fields[i].default_value);
+        free(desc->fields[i].json_name);
     }
     free(desc->fields);
     for (i = 0; i < desc->enum_count; i++) {

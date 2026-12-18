@@ -220,10 +220,56 @@ pbwr_bytes_copy(pbw_ctx *ctx, const void *data, size_t len)
     return pbw_value_new_bytes(data, len);
 }
 
+/* Saturating double -> size_t for caps: a plain cast of an out-of-range
+ * double is undefined behavior, and R numerics are untrusted here. */
+static size_t
+pbwr_double_to_size(double d)
+{
+    return d > (double)SIZE_MAX ? SIZE_MAX : (size_t)d;
+}
+
+/* A scalar numeric argument (cap, millis, message number, pool bound):
+ * Rf_asReal silently takes element 0 of a length>1 vector, and a factor
+ * reads as its integer codes, so require one plain number. String numbers
+ * stay coercible, as in R. */
+static double
+pbwr_as_real_single(SEXP v, const char *what)
+{
+    if ((TYPEOF(v) != INTSXP && TYPEOF(v) != REALSXP &&
+         TYPEOF(v) != LGLSXP && TYPEOF(v) != STRSXP) ||
+        Rf_xlength(v) != 1 || (TYPEOF(v) == INTSXP && Rf_isFactor(v))) {
+        Rf_error("pbwire: %s must be a single number", what);
+    }
+    return Rf_asReal(v);
+}
+
+/* A scalar logical flag argument: element 0 of a length>1 vector, or a
+ * non-logical value silently read as the default, hid caller mistakes. */
+static int
+pbwr_flag_single(SEXP v, const char *what)
+{
+    if (TYPEOF(v) != LGLSXP || Rf_xlength(v) != 1) {
+        Rf_error("pbwire: %s must be TRUE or FALSE", what);
+    }
+    return LOGICAL(v)[0] == TRUE;
+}
+
 /* Plain number from an integer/numeric/logical vector element. */
 static double
 pbwr_as_double(SEXP v, R_xlen_t i, const char *fname)
 {
+    /* Singular fields and repeated list items reach here at i = 0 with
+     * whatever R vector the caller supplied: integer(0) has no element 0,
+     * and reading it segfaulted the host process. */
+    if (i < 0 || i >= Rf_xlength(v)) {
+        Rf_error("pbwire: field %s expects a number", fname);
+    }
+    /* A factor's storage is its level codes (factor(7) reads as 1), never
+     * the label the caller meant; string fields already reject factors by
+     * type, so reject them here too instead of encoding the codes. */
+    if (TYPEOF(v) == INTSXP && Rf_isFactor(v)) {
+        Rf_error("pbwire: field %s expects a number", fname);
+    }
     switch (TYPEOF(v)) {
     case REALSXP:
         if (ISNAN(REAL(v)[i])) {
@@ -283,14 +329,21 @@ pbwr_to_i64(double d)
 }
 
 /* One scalar value: v holds a single value at index i, except RAWSXP which
- * is always the whole bytes value. ctx != NULL (list API): arena, no
- * per-value malloc; ctx == NULL (builder): plain malloc values owned by
- * the tree. */
+ * is always the whole bytes value. whole != 0 means v IS the value (a
+ * singular field or one repeated list item), so a non-raw vector must have
+ * length 1: silently taking element 0 of c("a", "b") dropped data.
+ * ctx != NULL (list API): arena, no per-value malloc; ctx == NULL
+ * (builder): plain malloc values owned by the tree. */
 static pbw_value *
-pbwr_scalar_value(SEXP v, R_xlen_t i, const pbw_field *field, pbw_ctx *ctx)
+pbwr_scalar_value(SEXP v, R_xlen_t i, const pbw_field *field, pbw_ctx *ctx,
+                  int whole)
 {
     pbw_type type = pbw_field_type(field);
     const char *fname = pbw_field_name(field);
+
+    if (whole && TYPEOF(v) != RAWSXP && Rf_xlength(v) != 1) {
+        Rf_error("pbwire: field %s expects a single value", fname);
+    }
 
     switch (type) {
     case PBW_TYPE_STRING: {
@@ -314,8 +367,10 @@ pbwr_scalar_value(SEXP v, R_xlen_t i, const pbw_field *field, pbw_ctx *ctx)
         if (TYPEOF(v) == RAWSXP) {
             return pbwr_bytes_copy(ctx, RAW(v), (size_t)Rf_xlength(v));
         }
-        if (TYPEOF(v) == STRSXP && Rf_xlength(v) > 0) {
-            SEXP s = STRING_ELT(v, 0);
+        if (TYPEOF(v) == STRSXP && i < Rf_xlength(v)) {
+            /* Element i, not 0: a repeated bytes field given as a
+             * character vector encodes v[k] per element. */
+            SEXP s = STRING_ELT(v, i);
 
             if (s == NA_STRING) {
                 Rf_error("pbwire: field %s: NA is not valid bytes", fname);
@@ -352,11 +407,12 @@ pbwr_scalar_value(SEXP v, R_xlen_t i, const pbw_field *field, pbw_ctx *ctx)
         return pbwr_uint_bits(ctx, b ? 1u : 0u);
     }
     case PBW_TYPE_ENUM:
-        if (TYPEOF(v) == STRSXP && Rf_xlength(v) > 0) {
+        if (TYPEOF(v) == STRSXP && i < Rf_xlength(v)) {
             /* Numbers round-trip as numbers; names ("COLOR_RED") resolve
-             * through the enum. */
+             * through the enum. Element i: a repeated enum given as a
+             * character vector resolves v[k] per element, not v[0]. */
             const pbw_descriptor *ed = pbw_field_message_type(field);
-            SEXP s = STRING_ELT(v, 0);
+            SEXP s = STRING_ELT(v, i);
             int32_t number = 0;
 
             if (s == NA_STRING || ed == NULL ||
@@ -410,11 +466,11 @@ pbwr_charsxp(const char *text, size_t len)
 static void pbwr_fill(SEXP list, pbw_ctx *ctx, const pbw_descriptor *desc,
                       pbw_message *msg, unsigned depth);
 
-/* Repeated items share one setter: list elements arrive whole (i = 0),
- * atomic vector elements arrive by index. */
+/* Repeated items share one setter: list elements arrive whole (i = 0,
+ * whole = 1), atomic vector elements arrive by index (whole = 0). */
 static void
 pbwr_append(pbw_message *msg, const pbw_field *field, SEXP v, R_xlen_t i,
-            pbw_ctx *ctx, unsigned depth)
+            pbw_ctx *ctx, unsigned depth, int whole)
 {
     if (pbw_field_type(field) == PBW_TYPE_MESSAGE ||
         pbw_field_type(field) == PBW_TYPE_GROUP) {
@@ -438,7 +494,7 @@ pbwr_append(pbw_message *msg, const pbw_field *field, SEXP v, R_xlen_t i,
     }
     {
         /* Ownership transfers only on success. */
-        pbw_value *value = pbwr_scalar_value(v, i, field, ctx);
+        pbw_value *value = pbwr_scalar_value(v, i, field, ctx, whole);
         pbw_status status;
 
         if (value == NULL) {
@@ -471,7 +527,11 @@ pbwr_fill(SEXP list, pbw_ctx *ctx, const pbw_descriptor *desc,
     }
     names = getAttrib(list, R_NamesSymbol);
     n = Rf_xlength(list);
-    if (n > 0 && (names == R_NilValue || Rf_xlength(names) != n)) {
+    /* TYPEOF guard: STRING_ELT below assumes a character vector; R coerces
+     * names on assignment, but a names attribute built by other C code
+     * need not be character. */
+    if (n > 0 && (names == R_NilValue || TYPEOF(names) != STRSXP ||
+                  Rf_xlength(names) != n)) {
         Rf_error("pbwire: message lists need names for every field");
     }
     for (i = 0; i < n; i++) {
@@ -490,6 +550,21 @@ pbwr_fill(SEXP list, pbw_ctx *ctx, const pbw_descriptor *desc,
         v = VECTOR_ELT(list, i);
         if (v == R_NilValue) {
             continue; /* NULL = absent, like an unset optional. */
+        }
+        /* R lists can carry a name twice (list(name = "a", name = "b")):
+         * the second set silently replaced the first, dropping data.
+         * Reject a repeat of an earlier non-NULL element instead. The scan
+         * is over present fields only, bounded by the descriptor. */
+        {
+            R_xlen_t j;
+
+            for (j = 0; j < i; j++) {
+                if (VECTOR_ELT(list, j) != R_NilValue &&
+                    strcmp(CHAR(STRING_ELT(names, j)), CHAR(key)) == 0) {
+                    Rf_error("pbwire: %s has duplicate field '%s'",
+                             pbw_descriptor_name(desc), CHAR(key));
+                }
+            }
         }
         if (pbw_field_label(field) != PBW_LABEL_REPEATED) {
             if (pbw_field_type(field) == PBW_TYPE_MESSAGE ||
@@ -518,7 +593,7 @@ pbwr_fill(SEXP list, pbw_ctx *ctx, const pbw_descriptor *desc,
                 pbwr_fill(v, ctx, sub, child, depth + 1);
                 continue;
             }
-            pbwr_append(msg, field, v, 0, ctx, depth);
+            pbwr_append(msg, field, v, 0, ctx, depth, 1);
             continue;
         }
         /* Assigning a repeated field replaces its contents (a no-op
@@ -535,7 +610,7 @@ pbwr_fill(SEXP list, pbw_ctx *ctx, const pbw_descriptor *desc,
                     Rf_error("pbwire: field %s: NULL is not a value",
                              pbw_field_name(field));
                 }
-                pbwr_append(msg, field, item, 0, ctx, depth);
+                pbwr_append(msg, field, item, 0, ctx, depth, 1);
             }
         } else if (TYPEOF(v) == INTSXP || TYPEOF(v) == REALSXP ||
                    TYPEOF(v) == LGLSXP || TYPEOF(v) == STRSXP) {
@@ -543,7 +618,7 @@ pbwr_fill(SEXP list, pbw_ctx *ctx, const pbw_descriptor *desc,
             R_xlen_t k;
 
             for (k = 0; k < m; k++) {
-                pbwr_append(msg, field, v, k, ctx, depth);
+                pbwr_append(msg, field, v, k, ctx, depth, 0);
             }
         } else {
             Rf_error("pbwire: field %s expects a vector or list",
@@ -947,7 +1022,10 @@ pbwr_load(SEXP data, SEXP limits_sexp)
     SEXP s;
 
     if (TYPEOF(raw) == STRSXP) {
-        if (Rf_xlength(raw) < 1 || STRING_ELT(raw, 0) == NA_STRING) {
+        if (Rf_xlength(raw) != 1) {
+            Rf_error("pbwire: descriptor set must be a single string");
+        }
+        if (STRING_ELT(raw, 0) == NA_STRING) {
             Rf_error("pbwire: descriptor set is empty");
         }
         bytes = CHAR(STRING_ELT(raw, 0));
@@ -996,7 +1074,7 @@ pbwr_type_name(SEXP type)
 {
     SEXP s;
 
-    if (TYPEOF(type) != STRSXP || Rf_xlength(type) < 1 ||
+    if (TYPEOF(type) != STRSXP || Rf_xlength(type) != 1 ||
         (s = STRING_ELT(type, 0)) == NA_STRING) {
         Rf_error("pbwire: message type must be a string");
     }
@@ -1010,7 +1088,7 @@ pbwr_wire_in(SEXP wire, const void **bytes, size_t *len)
     if (TYPEOF(wire) == RAWSXP) {
         *bytes = RAW(wire);
         *len = (size_t)Rf_xlength(wire);
-    } else if (TYPEOF(wire) == STRSXP && Rf_xlength(wire) > 0 &&
+    } else if (TYPEOF(wire) == STRSXP && Rf_xlength(wire) == 1 &&
                STRING_ELT(wire, 0) != NA_STRING) {
         *bytes = CHAR(STRING_ELT(wire, 0));
         *len = (size_t)LENGTH(STRING_ELT(wire, 0));
@@ -1130,7 +1208,7 @@ pbwr_type_number(SEXP schema_sexp, SEXP type)
 static const pbw_descriptor *
 pbwr_type_by_number(pbwr_schema *s, SEXP number)
 {
-    double n = Rf_asReal(number);
+    double n = pbwr_as_real_single(number, "message number");
 
     /* Check the bounds before the integrality cast: ntypes fits an int, so the
      * cast below cannot overflow. */
@@ -1206,8 +1284,8 @@ pbwr_text_in(SEXP v, size_t *len, const char *what)
     SEXP s;
     const char *utf8;
 
-    if (TYPEOF(v) != STRSXP || Rf_xlength(v) < 1) {
-        Rf_error("pbwire: %s expects a string", what);
+    if (TYPEOF(v) != STRSXP || Rf_xlength(v) != 1) {
+        Rf_error("pbwire: %s expects a single string", what);
     }
     s = STRING_ELT(v, 0);
     if (s == NA_STRING) {
@@ -1277,9 +1355,7 @@ pbwr_from_json(SEXP schema_sexp, SEXP type, SEXP text, SEXP ignore,
     const pbw_limits *limits = pbwr_limits_opt(limits_sexp, &storage);
     SEXP ans;
 
-    opts.ignore_unknown_fields =
-        (TYPEOF(ignore) == LGLSXP && Rf_xlength(ignore) > 0 &&
-         LOGICAL(ignore)[0] == TRUE);
+    opts.ignore_unknown_fields = pbwr_flag_single(ignore, "ignore");
     status = pbw_json_parse_limits(desc, data, len, limits, &opts, &msg);
     if (status != PBW_OK) {
         pbwr_fail(status, "from_json", name);
@@ -1537,9 +1613,7 @@ pbwr_parse_json(SEXP schema_sexp, SEXP type, SEXP text, SEXP ignore,
     pbw_limits storage;
     const pbw_limits *limits = pbwr_limits_opt(limits_sexp, &storage);
 
-    opts.ignore_unknown_fields =
-        (TYPEOF(ignore) == LGLSXP && Rf_xlength(ignore) > 0 &&
-         LOGICAL(ignore)[0] == TRUE);
+    opts.ignore_unknown_fields = pbwr_flag_single(ignore, "ignore");
     status = pbw_json_parse_limits(desc, data, len, limits, &opts, &msg);
     if (status != PBW_OK) {
         pbwr_fail(status, "parse_json", name);
@@ -1613,9 +1687,7 @@ static SEXP
 pbwr_msg_to_text(SEXP msg_sexp, SEXP print_unknown)
 {
     pbwr_message *m = pbwr_check_message(msg_sexp);
-    int print = TYPEOF(print_unknown) != LGLSXP ||
-                Rf_xlength(print_unknown) < 1 ||
-                LOGICAL(print_unknown)[0] != FALSE;
+    int print = pbwr_flag_single(print_unknown, "print_unknown_fields");
     char *text = NULL;
     size_t len = 0;
     pbw_status status;
@@ -1670,6 +1742,7 @@ pbwr_limits_opt(SEXP v, pbw_limits *storage)
 {
     SEXP names;
     R_xlen_t i;
+    int seen_bytes = 0, seen_depth = 0;
 
     if (v == R_NilValue) {
         return NULL;
@@ -1681,11 +1754,15 @@ pbwr_limits_opt(SEXP v, pbw_limits *storage)
     storage->max_depth = 0;
     names = getAttrib(v, R_NamesSymbol);
     for (i = 0; i < Rf_xlength(v); i++) {
+        /* Names must cover every element: a short names vector would read
+         * past its allocation (R pads on assignment, but an attribute set
+         * through other paths need not). */
         const char *k = (names != R_NilValue && TYPEOF(names) == STRSXP &&
+                         Rf_xlength(names) == Rf_xlength(v) &&
                          STRING_ELT(names, i) != NA_STRING)
                             ? CHAR(STRING_ELT(names, i))
                             : "";
-        double d = Rf_asReal(VECTOR_ELT(v, i));
+        double d = pbwr_as_real_single(VECTOR_ELT(v, i), "limits");
 
         /* NaN compares false against 0, and casting it is undefined; reject it
          * (and the infinities) rather than letting a bad cap become a huge one. */
@@ -1696,8 +1773,17 @@ pbwr_limits_opt(SEXP v, pbw_limits *storage)
             Rf_error("pbwire: limits must not be negative");
         }
         if (strcmp(k, "max_bytes") == 0) {
+            /* A repeated key silently took the last value. */
+            if (seen_bytes) {
+                Rf_error("pbwire: duplicate limits field 'max_bytes'");
+            }
+            seen_bytes = 1;
             storage->max_bytes = d > (double)SIZE_MAX ? SIZE_MAX : (size_t)d;
         } else if (strcmp(k, "max_depth") == 0) {
+            if (seen_depth) {
+                Rf_error("pbwire: duplicate limits field 'max_depth'");
+            }
+            seen_depth = 1;
             /* A width wrap would silently turn 5e9 into a tiny cap; the core
              * clamps anything above PBW_MAX_DEPTH, so saturate there. */
             storage->max_depth = d > (double)UINT32_MAX ? UINT32_MAX
@@ -1852,7 +1938,7 @@ pbwr_encode_cap(SEXP schema_sexp, SEXP type, SEXP list, SEXP cap_sexp,
     pbwr_schema *s = pbwr_check_schema(schema_sexp);
     const char *name = pbwr_type_name(type);
     const pbw_descriptor *desc = pbwr_find(s->schema, name);
-    double capd = Rf_asReal(cap_sexp);
+    double capd = pbwr_as_real_single(cap_sexp, what);
     size_t cap;
     pbw_message *msg;
     uint8_t *out;
@@ -1863,7 +1949,7 @@ pbwr_encode_cap(SEXP schema_sexp, SEXP type, SEXP list, SEXP cap_sexp,
     if (!R_FINITE(capd) || capd < 0) {
         Rf_error("pbwire: %s: cap must be non-negative", what);
     }
-    cap = (size_t)capd;
+    cap = pbwr_double_to_size(capd);
     pbw_ctx_reset(s->ctx);
     msg = pbw_message_new_ctx(s->ctx, desc);
     if (msg == NULL) {
@@ -2025,7 +2111,18 @@ pbwr_time_from_millis(SEXP schema_sexp, SEXP type, SEXP ms_sexp, int duration,
     pbwr_schema *s = pbwr_check_schema(schema_sexp);
     const char *name = pbwr_type_name(type);
     const pbw_descriptor *desc = pbwr_find(s->schema, name);
-    int64_t ms = (int64_t)Rf_asReal(ms_sexp);
+    double msd = pbwr_as_real_single(ms_sexp, what);
+    int64_t ms;
+
+    /* Casting NaN/Inf/an out-of-range double to int64_t is undefined
+     * behavior (NA silently became a millis-0 timestamp): reject
+     * non-finite input like every other numeric entry point, and clamp
+     * the rest through the same saturating conversion the fields use, so
+     * the core's own range check reports the overflow. */
+    if (!R_FINITE(msd)) {
+        Rf_error("pbwire: %s: millis must be a finite number", what);
+    }
+    ms = pbwr_to_i64(msd);
     pbw_message *msg = NULL;
     pbw_status status = duration ? pbw_duration_from_millis(desc, ms, &msg)
                                  : pbw_timestamp_from_millis(desc, ms, &msg);
@@ -2245,8 +2342,9 @@ pbwr_check_context(SEXP s)
 static SEXP
 pbwr_new_pool(SEXP max_idle_sexp, SEXP retain_cap_sexp)
 {
-    double max_idle = Rf_asReal(max_idle_sexp);
-    double retain_cap = Rf_asReal(retain_cap_sexp);
+    double max_idle = pbwr_as_real_single(max_idle_sexp, "pool bounds");
+    double retain_cap =
+        pbwr_as_real_single(retain_cap_sexp, "pool bounds");
     pbwr_pool *p = (pbwr_pool *)calloc(1, sizeof(*p));
     SEXP ans;
 
@@ -2258,7 +2356,8 @@ pbwr_new_pool(SEXP max_idle_sexp, SEXP retain_cap_sexp)
     if (p == NULL) {
         Rf_error("pbwire: out of memory");
     }
-    p->pool = pbw_pool_new((size_t)max_idle, (size_t)retain_cap);
+    p->pool = pbw_pool_new(pbwr_double_to_size(max_idle),
+                           pbwr_double_to_size(retain_cap));
     if (p->pool == NULL) {
         free(p);
         Rf_error("pbwire: out of memory");
@@ -2374,12 +2473,12 @@ pbwr_context_retain_cap(SEXP ctx_sexp, SEXP cap_sexp)
     pbwr_context *c = pbwr_check_context(ctx_sexp);
 
     if (cap_sexp != R_NilValue) {
-        double cap = Rf_asReal(cap_sexp);
+        double cap = pbwr_as_real_single(cap_sexp, "retain cap");
 
         if (!R_FINITE(cap) || cap < 0) {
             Rf_error("pbwire: retain cap must be non-negative");
         }
-        c->retain_cap = (size_t)cap;
+        c->retain_cap = pbwr_double_to_size(cap);
         pbw_ctx_set_retain_cap(c->ctx, c->retain_cap);
         return R_NilValue;
     }
@@ -2403,10 +2502,13 @@ pbwr_context_decode(SEXP ctx_sexp, SEXP schema_sexp, SEXP type, SEXP wire,
     const pbw_limits *limits = pbwr_limits_opt(limits_sexp, &storage);
     pbw_message *msg = NULL;
     pbw_status status;
-    pbwr_message *m = (pbwr_message *)calloc(1, sizeof(*m));
+    pbwr_message *m;
     SEXP ans;
 
+    /* Validate the wire argument before allocating: pbwr_wire_in raises
+     * through longjmp, which would leak m on every bad call. */
     pbwr_wire_in(wire, &bytes, &len);
+    m = (pbwr_message *)calloc(1, sizeof(*m));
     if (m == NULL) {
         Rf_error("pbwire: out of memory");
     }

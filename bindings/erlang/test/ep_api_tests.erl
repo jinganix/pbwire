@@ -68,6 +68,18 @@ set_opts_test() ->
     ok = pbwire:set_opts([{string_as_list, false}]),
     {m1, <<"abc">>} = pbwire:decode(Bin, m1).
 
+%% Non-UTF8 string_as_list decode must yield byte values 0..255 on every
+%% platform (char is signed on x86_64); 233 used to come back as -23 there.
+decode_latin1_high_byte_as_list_test() ->
+    Defs = [{{msg, m1}, [
+        #field{name = a, fnum = 1, rnum = 2, type = string, occurrence = required, opts = []}
+    ]}],
+    ok = pbwire:set_opts([{string_as_list, true}, {with_utf8, false}]),
+    ok = pbwire:load_cache(Defs),
+    ?assertEqual({m1, [233]}, pbwire:decode(<<10, 1, 233>>, m1)),
+    ?assertEqual(<<10, 1, 233>>, pbwire:encode({m1, [233]})),
+    ok = pbwire:set_opts([{string_as_list, true}, {with_utf8, true}]).
+
 set_opts_retain_cap_test() ->
     Defs = ep_test_helpers:person_defs(),
     Name = binary:copy(<<"x">>, 4096),

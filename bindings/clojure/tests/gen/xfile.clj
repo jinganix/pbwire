@@ -28,23 +28,24 @@
   [] (pb/new-message xfile-usesdep-type))
 
 (defn set-xfile-usesdep-single!
-  [^Message m v] (cond (nil? v) (.clear m (int 1)) (map? v) (pb/fill-message! (.newMessage m (int 1)) v) (fn? v) (v (.newMessage m (int 1))) :else (throw (ex-info "not a map or child-fn for single" {:field "single"}))) m)
+  [^Message m* v] (cond (nil? v) (.clear m* (int 1)) (map? v) (pb/fill-message! (.newMessage m* (int 1)) v) (fn? v) (v (.newMessage m* (int 1))) :else (throw (ex-info "not a map or child-fn for single" {:field "single"}))) m*)
 
 (defn add-xfile-usesdep-many!
-  [^Message m v] (cond (map? v) (pb/fill-message! (.newMessage m (int 2)) v) (fn? v) (v (.newMessage m (int 2))) :else (throw (ex-info "not a map or child-fn for many" {:field "many"}))) m)
+  [^Message m* v] (cond (map? v) (pb/fill-message! (.newMessage m* (int 2)) v) (fn? v) (v (.newMessage m* (int 2))) :else (throw (ex-info "not a map or child-fn for many" {:field "many"}))) m*)
 
 (defn set-xfile-usesdep-note!
-  [^Message m ^String v] (if (nil? v) (.clear m (int 3)) (.set m (int 3) v)) m)
+  [^Message m* ^String v] (if (nil? v) (.clear m* (int 3)) (.set m* (int 3) v)) m*)
 
 (defn fill-xfile-usesdep!
-  "Fills a mutable xfile.UsesDep from a map, schema order; nil clears."
-  [^Message m {:keys [single many note ]}]
-  (set-xfile-usesdep-single! m single)
-  (doseq [x many] (add-xfile-usesdep-many! m x))
-  (set-xfile-usesdep-note! m note)
-  m)
+  "Fills a mutable xfile.UsesDep from a map, or positionally in schema order; nil clears."
+  ([^Message m* {:keys [single many note]}] (fill-xfile-usesdep! m* single many note))
+  ([^Message m* single many note]
+   (set-xfile-usesdep-single! m* single)
+   (doseq [x many] (add-xfile-usesdep-many! m* x))
+   (set-xfile-usesdep-note! m* note)
+   m*))
 
 (defn encode-xfile-usesdep!
   "Encodes a filled mutable xfile.UsesDep and closes it."
-  [^Message m] (try (pb/encode-message m) (finally (pb/close! m))))
+  [^Message m*] (try (pb/encode-message m*) (finally (pb/close! m*))))
 

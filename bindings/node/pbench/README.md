@@ -145,3 +145,48 @@ alternative is not the addon but nothing.
 Why not proxy as the headline: it times data already in pbwire, not what an
 application pays. It is published (the transcoder task is real) and never
 quoted against a native row.
+
+## Stage-A re-measurement (2026-12-01)
+
+Kept from stage A is Task 2 only (hoisted per-field dispatch,
+length-first packed writes); the fused string writer and the packed
+reader table were reverted after back-to-back A/B showed +24% and noise.
+Formal run `results/bench-node-20261201T140011Z.json`, core absolutes
+old (2026-11-26) → new:
+
+| tier | core encode | core decode |
+|---|---|---|
+| small 136 B | 65.5 → 64.0 | 95.0 → 93.6 |
+| medium 174 B | 69.2 → 68.4 | 73.7 → 77.4 |
+| large 2469 B | 141.0 → 149.8 (+6%) | 81.3 → 77.2 |
+| xlarge 74913 B | 165.1 → 164.7 | 86.4 → 87.2 |
+
+The xlarge baselines in this run look throttled (protobufjs encode
+303.7→144.2, decode 414.1→95.3; google-protobuf decode 83.0→52.0) while
+every pbwire row reproduces, so no same-day ratios are quoted. Decode
+stays ~0.2x protobufjs on clean days: the stage-B trigger (direct
+object↔wire codec, no intermediate tree) stands.
+
+## Stage-B fused direct paths (2026-12-01)
+
+`encodeObjectDirect` / `decodeObjectDirect` (`lib/core`): the fused
+build+encode / decode+materialize passes with no intermediate `Msg`/`Raw`
+tree. Same bytes and values as the tree paths (gate + 563-payload mutation
+corpus + protoc fixtures green), unknown fields skipped on decode (the
+`decodeObject` policy: values only, never re-encoded). Formal run
+`results/bench-node-20261201T145025Z.json` (clean baselines), MB/s:
+
+| tier | direct enc (x core / x protobufjs) | direct dec (x core / x protobufjs) |
+|---|---|---|
+| small 136 B | 68.0 (1.03x / 0.95x) | 101.9 (1.07x / 0.26x) |
+| medium 174 B | 74.3 (1.06x / 0.84x) | 82.4 (1.08x / 0.21x) |
+| large 2469 B | 181.5 (1.28x / 0.71x) | 90.6 (1.09x / 0.21x) |
+| xlarge 74913 B | 218.1 (1.29x / 0.72x) | 96.9 (1.09x / 0.23x) |
+
+Also vs jspb on the same run, xlarge direct is 4.27x encode / 1.16x decode.
+Kept alongside: TextEncoder long-string path (>=64 chars, neutral on
+matrix3, ~100x on 20 KB strings). Reverted after back-to-back A/B showed no
+gain: type-load-bound writers (megamorphic call sites, xlarge -8%),
+packed-reader table (+0.5% noise), fused single-pass strings (+24% on tiny
+strings), packed preallocation (-0.2% noise). Details in
+[the attempts ledger](../../docs/perf-attempts.md).

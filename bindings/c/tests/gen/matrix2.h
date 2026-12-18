@@ -56,12 +56,38 @@ struct structtest_scalars2 {
     size_t n_inners;
 };
 
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#pragma warning(push)
+#pragma warning(disable: 4132)
+#endif
+#ifdef __cplusplus
+extern inline const pbw_struct_field_t structtest_inner2_fields[2];
+#else
+static const pbw_struct_field_t structtest_inner2_fields[2];
+#endif
+#ifdef __cplusplus
+extern inline const pbw_struct_field_t structtest_scalars2_fields[12];
+#else
+static const pbw_struct_field_t structtest_scalars2_fields[12];
+#endif
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#pragma warning(pop)
+#endif
+
+#ifdef __cplusplus
+inline const pbw_struct_field_t structtest_inner2_fields[] = {
+#else
 static const pbw_struct_field_t structtest_inner2_fields[] = {
+#endif
     {1, PBW_SF_STRING, 0, offsetof(structtest_inner2_t, name), 0, 0, 0, 0, NULL, 0, PBW_TYPE_STRING, 2, 0, 1, 0, 0},
     {2, PBW_SF_INT32, 0, offsetof(structtest_inner2_t, value), offsetof(structtest_inner2_t, has_value), 0, 0, 0, NULL, 0, PBW_TYPE_INT32, 0, 0, 0, 0, 0},
 };
 
+#ifdef __cplusplus
+inline const pbw_struct_field_t structtest_scalars2_fields[] = {
+#else
 static const pbw_struct_field_t structtest_scalars2_fields[] = {
+#endif
     {1, PBW_SF_INT32, 0, offsetof(structtest_scalars2_t, id), offsetof(structtest_scalars2_t, has_id), 0, 0, 0, NULL, 0, PBW_TYPE_INT32, 0, 0, 1, 0, 0},
     {2, PBW_SF_INT32, 0, offsetof(structtest_scalars2_t, i32), offsetof(structtest_scalars2_t, has_i32), 0, 0, 0, NULL, 0, PBW_TYPE_INT32, 0, 0, 0, 0, 0},
     {3, PBW_SF_INT64, 0, offsetof(structtest_scalars2_t, s64), offsetof(structtest_scalars2_t, has_s64), 0, 0, 0, NULL, 0, PBW_TYPE_SINT64, 0, 0, 0, 0, 0},

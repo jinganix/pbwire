@@ -79,6 +79,10 @@ type Schema struct {
 	mu      sync.Mutex
 	refs    int
 	version uint64
+	// loaderDone guards the loader's own reference: Close (and the
+	// finalizer) release it exactly once between them, so a second Close
+	// cannot steal a message's reference and free the C schema early.
+	loaderDone bool
 }
 
 // Load parses descSet (protoc --descriptor_set_out bytes) into a new Schema.
@@ -99,7 +103,7 @@ func Load(descSet []byte) (*Schema, error) {
 		return nil, statusErr("dynamic: load", st)
 	}
 	s := &Schema{c: out, refs: 1}
-	runtime.SetFinalizer(s, func(s *Schema) { s.release() })
+	runtime.SetFinalizer(s, func(s *Schema) { s.releaseLoaderRef() })
 	return s, nil
 }
 
@@ -126,9 +130,22 @@ func (s *Schema) release() {
 	}
 }
 
+// releaseLoaderRef drops the loader's reference exactly once; Close and
+// the finalizer share it.
+func (s *Schema) releaseLoaderRef() {
+	s.mu.Lock()
+	if s.loaderDone {
+		s.mu.Unlock()
+		return
+	}
+	s.loaderDone = true
+	s.mu.Unlock()
+	s.release()
+}
+
 // Close drops the loader's reference. In-flight messages keep the C schema
-// alive until they close.
-func (s *Schema) Close() { s.release() }
+// alive until they close. Idempotent, like Message.Close.
+func (s *Schema) Close() { s.releaseLoaderRef() }
 
 // MessageType is a message descriptor bound to its schema.
 type MessageType struct {
@@ -137,6 +154,7 @@ type MessageType struct {
 	mu     sync.RWMutex
 	fields map[string]*C.pbw_field
 	own    bool // false for nested subtypes tied to a root message
+	closed bool // own types only: Close releases the schema ref once
 }
 
 // Message returns the named message type ("pkg.Outer.Inner", no leading dot).
@@ -159,10 +177,20 @@ func (s *Schema) Message(name string) (*MessageType, error) {
 
 // Close releases the type's schema reference; a no-op for subtypes owned
 // by a root message (their schema reference dies with the root).
+// Idempotent: a second Close must not steal another owner's reference
+// and free the C schema while messages are still alive.
 func (t *MessageType) Close() {
-	if t.own {
-		t.s.release()
+	if !t.own {
+		return
 	}
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return
+	}
+	t.closed = true
+	t.mu.Unlock()
+	t.s.release()
 }
 
 // subtype resolves a MESSAGE field's element type. It shares the root's
@@ -244,6 +272,9 @@ func (m *Message) store(f *C.pbw_field, v *C.pbw_value) error {
 // SetInt stores any integer/enum field as raw 64-bit bits (sign-extended,
 // like the other bindings); repeated fields append.
 func (m *Message) SetInt(name string, v int64) error {
+	if err := m.check(); err != nil {
+		return err
+	}
 	f, err := m.typ.field(name)
 	if err != nil {
 		return err
@@ -258,6 +289,9 @@ func (m *Message) SetUint(name string, v uint64) error {
 
 // SetBool stores a bool field; repeated fields append.
 func (m *Message) SetBool(name string, v bool) error {
+	if err := m.check(); err != nil {
+		return err
+	}
 	f, err := m.typ.field(name)
 	if err != nil {
 		return err
@@ -271,6 +305,9 @@ func (m *Message) SetBool(name string, v bool) error {
 
 // SetFloat stores a float field.
 func (m *Message) SetFloat(name string, v float32) error {
+	if err := m.check(); err != nil {
+		return err
+	}
 	f, err := m.typ.field(name)
 	if err != nil {
 		return err
@@ -280,6 +317,9 @@ func (m *Message) SetFloat(name string, v float32) error {
 
 // SetDouble stores a double field.
 func (m *Message) SetDouble(name string, v float64) error {
+	if err := m.check(); err != nil {
+		return err
+	}
 	f, err := m.typ.field(name)
 	if err != nil {
 		return err
@@ -294,6 +334,9 @@ func (m *Message) SetString(name string, v string) error {
 
 // SetBytes stores a string/bytes payload; C copies it.
 func (m *Message) SetBytes(name string, v []byte) error {
+	if err := m.check(); err != nil {
+		return err
+	}
 	f, err := m.typ.field(name)
 	if err != nil {
 		return err
@@ -314,6 +357,9 @@ func (m *Message) SetBytes(name string, v []byte) error {
 // to bytes through its own package, then lands here without either package
 // calling the other's unexported fill methods.
 func (m *Message) SetMessageBytes(name string, wire []byte) error {
+	if err := m.check(); err != nil {
+		return err
+	}
 	f, err := m.typ.field(name)
 	if err != nil {
 		return err

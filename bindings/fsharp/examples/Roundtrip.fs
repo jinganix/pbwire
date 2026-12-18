@@ -32,11 +32,10 @@ let main argv =
 
     let book = build ()
     let wire = Addressbook.Tutorial_AddressBook.encode book
-    if File.Exists bin then
-        let reference = File.ReadAllBytes bin
-        if wire <> reference then
-            eprintfn $"encode does not match %s{bin}"
-            exit 1
+    let reference = File.ReadAllBytes bin
+    if wire <> reference then
+        eprintfn $"encode does not match %s{bin}"
+        exit 1
 
     let back = Addressbook.Tutorial_AddressBook.decode wire
     printfn $"addressbook: %d{wire.Length} bytes, %d{back.people.Length} people"

@@ -444,9 +444,12 @@ main(int argc, char **argv)
             [PBWGen_Scalars3 parseFromData:colorWire
                                      error:&error];
         CHECK(preBack != nil && preBack.color == 99);
-        PBWSchema *extSchema =
-            [PBWSchema schemaFromFile:@"tests/data/probe.desc"
-                                error:&error];
+        /* __FILE__-relative (like test_objc.m): build.sh generated must
+         * work from any working directory, not only bindings/objc. */
+        NSString *probePath = [[@(__FILE__) stringByDeletingLastPathComponent]
+            stringByAppendingPathComponent:@"data/probe.desc"];
+        PBWSchema *extSchema = [PBWSchema schemaFromFile:probePath
+                                                   error:&error];
         CHECK(extSchema != nil);
         PBWGenMatrix3FileSchemaUse(extSchema);
         CHECK(PBWGenMatrix3FileSchema() == extSchema);

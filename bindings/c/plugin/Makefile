@@ -64,6 +64,14 @@ regen: build
 	$(PROTOC) -I$(ROOT) --include_imports \
 		--descriptor_set_out=$(ROOT)/bindings/c/tests/data/extensiontest.desc \
 		bindings/c/tests/data/extensiontest.proto
+	# Editions FeatureSet fixtures (the Python pure-core editions test reads
+	# these; the pin for the C test lives in tests/test_descriptor.c).
+	$(PROTOC) -I$(ROOT)/bindings/c/tests/data --include_imports \
+		--descriptor_set_out=$(ROOT)/bindings/c/tests/data/editions2.desc \
+		bindings/c/tests/data/editions2.proto
+	$(PROTOC) -I$(ROOT)/tests/data --include_imports \
+		--descriptor_set_out=$(ROOT)/bindings/c/tests/data/editions_feat.desc \
+		tests/data/editions_feat.proto
 	@echo "regenerated headers and descriptor sets; run (cd ../../.. && make test)"
 
 # Re-capture the CodeGeneratorRequest dumps golden tests replay.

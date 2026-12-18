@@ -26,6 +26,15 @@ end
 function decode_slice(def::MsgDef, data::AbstractVector{UInt8}, off::Int,
         len::Int; limits::Union{Nothing,Limits} = nothing)
     bytes = _owned(data)
+    # The slice is caller-supplied and the readers below index with @inbounds:
+    # an off/len past the buffer (or a negative length, which would silently
+    # decode as empty) must fail here, not read out of bounds. Comparing
+    # against length-off+1 (off >= 1 already checked) cannot overflow the
+    # way off+len-1 would for off near typemax(Int).
+    if len < 0 || off < 1 || len > length(bytes) - off + 1
+        throw(CoreError("decode_slice bounds: off=$off len=$len " *
+                        "over $(length(bytes)) bytes"))
+    end
     check_bytes(limits, len, "message")
     r = Reader(bytes, off, off + len - 1)
     r.cap = effective_depth(limits)

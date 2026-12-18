@@ -175,7 +175,8 @@ pbw_swift_type_new(pbw_swift_schema *schema, const char *message,
         return PBW_ERR_NOMEM;
     }
     type->name = (char *)malloc(strlen(message) + 1);
-    type->rows = (pbw_struct_field_t *)calloc(nrows, sizeof(*type->rows));
+    type->rows = (pbw_struct_field_t *)calloc(nrows ? nrows : 1,
+                                              sizeof(*type->rows));
     if (type->name == NULL || type->rows == NULL) {
         free(type->name);
         free(type->rows);

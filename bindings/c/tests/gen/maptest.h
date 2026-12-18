@@ -53,27 +53,80 @@ struct structtest_maps {
     size_t n_by_msg;
 };
 
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#pragma warning(push)
+#pragma warning(disable: 4132)
+#endif
+#ifdef __cplusplus
+extern inline const pbw_struct_field_t structtest_map_value_fields[2];
+#else
+static const pbw_struct_field_t structtest_map_value_fields[2];
+#endif
+#ifdef __cplusplus
+extern inline const pbw_struct_field_t structtest_maps_by_int_entry_fields[2];
+#else
+static const pbw_struct_field_t structtest_maps_by_int_entry_fields[2];
+#endif
+#ifdef __cplusplus
+extern inline const pbw_struct_field_t structtest_maps_by_str_entry_fields[2];
+#else
+static const pbw_struct_field_t structtest_maps_by_str_entry_fields[2];
+#endif
+#ifdef __cplusplus
+extern inline const pbw_struct_field_t structtest_maps_by_msg_entry_fields[2];
+#else
+static const pbw_struct_field_t structtest_maps_by_msg_entry_fields[2];
+#endif
+#ifdef __cplusplus
+extern inline const pbw_struct_field_t structtest_maps_fields[3];
+#else
+static const pbw_struct_field_t structtest_maps_fields[3];
+#endif
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#pragma warning(pop)
+#endif
+
+#ifdef __cplusplus
+inline const pbw_struct_field_t structtest_map_value_fields[] = {
+#else
 static const pbw_struct_field_t structtest_map_value_fields[] = {
+#endif
     {1, PBW_SF_STRING, 0, offsetof(structtest_map_value_t, name), 0, 0, 0, 0, NULL, 0, PBW_TYPE_STRING, 2, 0, 0, 0, 0},
     {2, PBW_SF_INT32, 0, offsetof(structtest_map_value_t, value), 0, 0, 0, 0, NULL, 0, PBW_TYPE_INT32, 0, 0, 0, 0, 0},
 };
 
+#ifdef __cplusplus
+inline const pbw_struct_field_t structtest_maps_by_int_entry_fields[] = {
+#else
 static const pbw_struct_field_t structtest_maps_by_int_entry_fields[] = {
+#endif
     {1, PBW_SF_INT32, 0, offsetof(structtest_maps_by_int_entry_t, key), 0, 0, 0, 0, NULL, 0, PBW_TYPE_INT32, 0, 0, 0, 0, 0},
     {2, PBW_SF_STRING, 0, offsetof(structtest_maps_by_int_entry_t, value), 0, 0, 0, 0, NULL, 0, PBW_TYPE_STRING, 2, 0, 0, 0, 0},
 };
 
+#ifdef __cplusplus
+inline const pbw_struct_field_t structtest_maps_by_str_entry_fields[] = {
+#else
 static const pbw_struct_field_t structtest_maps_by_str_entry_fields[] = {
+#endif
     {1, PBW_SF_STRING, 0, offsetof(structtest_maps_by_str_entry_t, key), 0, 0, 0, 0, NULL, 0, PBW_TYPE_STRING, 2, 0, 0, 0, 0},
     {2, PBW_SF_INT32, 0, offsetof(structtest_maps_by_str_entry_t, value), 0, 0, 0, 0, NULL, 0, PBW_TYPE_INT32, 0, 0, 0, 0, 0},
 };
 
+#ifdef __cplusplus
+inline const pbw_struct_field_t structtest_maps_by_msg_entry_fields[] = {
+#else
 static const pbw_struct_field_t structtest_maps_by_msg_entry_fields[] = {
+#endif
     {1, PBW_SF_STRING, 0, offsetof(structtest_maps_by_msg_entry_t, key), 0, 0, 0, 0, NULL, 0, PBW_TYPE_STRING, 2, 0, 0, 0, 0},
     {2, PBW_SF_MESSAGE, 0, offsetof(structtest_maps_by_msg_entry_t, value), 0, 0, sizeof(structtest_map_value_t), 0, structtest_map_value_fields, 2, PBW_TYPE_MESSAGE, 2, 0, 0, 0, 0},
 };
 
+#ifdef __cplusplus
+inline const pbw_struct_field_t structtest_maps_fields[] = {
+#else
 static const pbw_struct_field_t structtest_maps_fields[] = {
+#endif
     {1, PBW_SF_MESSAGE, 1, offsetof(structtest_maps_t, by_int), 0, offsetof(structtest_maps_t, n_by_int), sizeof(structtest_maps_by_int_entry_t), 0, structtest_maps_by_int_entry_fields, 2, PBW_TYPE_MESSAGE, 2, 0, 0, 0, 0},
     {2, PBW_SF_MESSAGE, 1, offsetof(structtest_maps_t, by_str), 0, offsetof(structtest_maps_t, n_by_str), sizeof(structtest_maps_by_str_entry_t), 0, structtest_maps_by_str_entry_fields, 2, PBW_TYPE_MESSAGE, 2, 0, 0, 0, 0},
     {3, PBW_SF_MESSAGE, 1, offsetof(structtest_maps_t, by_msg), 0, offsetof(structtest_maps_t, n_by_msg), sizeof(structtest_maps_by_msg_entry_t), 0, structtest_maps_by_msg_entry_fields, 2, PBW_TYPE_MESSAGE, 2, 0, 0, 0, 0},

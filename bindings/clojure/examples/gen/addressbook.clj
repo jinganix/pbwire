@@ -32,21 +32,22 @@
   [] (pb/new-message tutorial-person-phonenumber-type))
 
 (defn set-tutorial-person-phonenumber-number!
-  [^Message m ^String v] (if (nil? v) (.clear m (int 1)) (.set m (int 1) v)) m)
+  [^Message m* ^String v] (if (nil? v) (.clear m* (int 1)) (.set m* (int 1) v)) m*)
 
 (defn set-tutorial-person-phonenumber-type!
-  [^Message m v] (if (nil? v) (.clear m (int 2)) (.set m (int 2) (long v))) m)
+  [^Message m* v] (if (nil? v) (.clear m* (int 2)) (.set m* (int 2) (long v))) m*)
 
 (defn fill-tutorial-person-phonenumber!
-  "Fills a mutable tutorial.Person.PhoneNumber from a map, schema order; nil clears."
-  [^Message m {:keys [number type ]}]
-  (set-tutorial-person-phonenumber-number! m number)
-  (set-tutorial-person-phonenumber-type! m type)
-  m)
+  "Fills a mutable tutorial.Person.PhoneNumber from a map, or positionally in schema order; nil clears."
+  ([^Message m* {:keys [number type]}] (fill-tutorial-person-phonenumber! m* number type))
+  ([^Message m* number type]
+   (set-tutorial-person-phonenumber-number! m* number)
+   (set-tutorial-person-phonenumber-type! m* type)
+   m*))
 
 (defn encode-tutorial-person-phonenumber!
   "Encodes a filled mutable tutorial.Person.PhoneNumber and closes it."
-  [^Message m] (try (pb/encode-message m) (finally (pb/close! m))))
+  [^Message m*] (try (pb/encode-message m*) (finally (pb/close! m*))))
 
 ;; tutorial.Person
 (def tutorial-person-type (pb/message-type meta/schema "tutorial.Person"))
@@ -70,29 +71,33 @@
   [] (pb/new-message tutorial-person-type))
 
 (defn set-tutorial-person-name!
-  [^Message m ^String v] (if (nil? v) (.clear m (int 1)) (.set m (int 1) v)) m)
+  [^Message m* ^String v] (if (nil? v) (.clear m* (int 1)) (.set m* (int 1) v)) m*)
 
 (defn set-tutorial-person-id!
-  [^Message m v] (if (nil? v) (.clear m (int 2)) (.set m (int 2) (long v))) m)
+  [^Message m* v] (if (nil? v) (.clear m* (int 2)) (.set m* (int 2) (long v))) m*)
 
 (defn set-tutorial-person-email!
-  [^Message m ^String v] (if (nil? v) (.clear m (int 3)) (.set m (int 3) v)) m)
+  [^Message m* ^String v] (if (nil? v) (.clear m* (int 3)) (.set m* (int 3) v)) m*)
 
 (defn add-tutorial-person-phones!
-  [^Message m v] (cond (map? v) (fill-tutorial-person-phonenumber! (.newMessage m (int 4)) v) (fn? v) (v (.newMessage m (int 4))) :else (throw (ex-info "not a map or child-fn for phones" {:field "phones"}))) m)
+  [^Message m* v] (cond (map? v) (fill-tutorial-person-phonenumber! (.newMessage m* (int 4)) v) (fn? v) (v (.newMessage m* (int 4))) :else (throw (ex-info "not a map or child-fn for phones" {:field "phones"}))) m*)
+
+(defn add-tutorial-person-phones-of!
+  [^Message m* number type] (fill-tutorial-person-phonenumber! (.newMessage m* (int 4)) number type) m*)
 
 (defn fill-tutorial-person!
-  "Fills a mutable tutorial.Person from a map, schema order; nil clears."
-  [^Message m {:keys [name id email phones ]}]
-  (set-tutorial-person-name! m name)
-  (set-tutorial-person-id! m id)
-  (set-tutorial-person-email! m email)
-  (doseq [x phones] (add-tutorial-person-phones! m x))
-  m)
+  "Fills a mutable tutorial.Person from a map, or positionally in schema order; nil clears."
+  ([^Message m* {:keys [name id email phones]}] (fill-tutorial-person! m* name id email phones))
+  ([^Message m* name id email phones]
+   (set-tutorial-person-name! m* name)
+   (set-tutorial-person-id! m* id)
+   (set-tutorial-person-email! m* email)
+   (doseq [x phones] (add-tutorial-person-phones! m* x))
+   m*))
 
 (defn encode-tutorial-person!
   "Encodes a filled mutable tutorial.Person and closes it."
-  [^Message m] (try (pb/encode-message m) (finally (pb/close! m))))
+  [^Message m*] (try (pb/encode-message m*) (finally (pb/close! m*))))
 
 ;; tutorial.AddressBook
 (def tutorial-addressbook-type (pb/message-type meta/schema "tutorial.AddressBook"))
@@ -113,15 +118,18 @@
   [] (pb/new-message tutorial-addressbook-type))
 
 (defn add-tutorial-addressbook-people!
-  [^Message m v] (cond (map? v) (fill-tutorial-person! (.newMessage m (int 1)) v) (fn? v) (v (.newMessage m (int 1))) :else (throw (ex-info "not a map or child-fn for people" {:field "people"}))) m)
+  [^Message m* v] (cond (map? v) (fill-tutorial-person! (.newMessage m* (int 1)) v) (fn? v) (v (.newMessage m* (int 1))) :else (throw (ex-info "not a map or child-fn for people" {:field "people"}))) m*)
+
+(defn add-tutorial-addressbook-people-of!
+  [^Message m* name id email phones] (fill-tutorial-person! (.newMessage m* (int 1)) name id email phones) m*)
 
 (defn fill-tutorial-addressbook!
   "Fills a mutable tutorial.AddressBook from a map, schema order; nil clears."
-  [^Message m {:keys [people ]}]
-  (doseq [x people] (add-tutorial-addressbook-people! m x))
-  m)
+  [^Message m* {:keys [people]}]
+  (doseq [x people] (add-tutorial-addressbook-people! m* x))
+  m*)
 
 (defn encode-tutorial-addressbook!
   "Encodes a filled mutable tutorial.AddressBook and closes it."
-  [^Message m] (try (pb/encode-message m) (finally (pb/close! m))))
+  [^Message m*] (try (pb/encode-message m*) (finally (pb/close! m*))))
 

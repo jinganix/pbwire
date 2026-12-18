@@ -80,6 +80,34 @@ test "generated model encodes to the protoc reference bytes and back" {
     try std.testing.expectEqualSlices(bool, &[_]bool{ true, false, true }, back.flags);
 }
 
+test "unknown enum value decodes to the default variant, not a panic" {
+    const alloc = std.testing.allocator;
+    var schema = try m3meta.loadSchema();
+    defer schema.deinit();
+    // field 15 (color, open proto3 enum) = 99: not a declared variant.
+    // Forward-compatible decoders must not crash on it (and Debug builds
+    // must not panic in @enumFromInt).
+    const wire = [_]u8{ 0x78, 99 };
+    const back = try m3.Structtest_Scalars3.decode(alloc, &schema, &wire);
+    try std.testing.expectEqual(m3.Structtest_Color3.COLOR3_UNSPECIFIED, back.color);
+}
+
+fn decodeAndFree(alloc: std.mem.Allocator, schema: *const pbwire.Schema, wire: []const u8) !void {
+    const back = try m3.Structtest_Scalars3.decode(alloc, schema, wire);
+    back.deinit(alloc);
+}
+
+test "generated load frees partial allocations at every failure point" {
+    const alloc = std.testing.allocator;
+    var schema = try m3meta.loadSchema();
+    defer schema.deinit();
+    const ref = try pbwire.readFile(alloc, BIN_PATH);
+    defer alloc.free(ref);
+    // Every allocation-failure point in decode/load must return
+    // OutOfMemory with nothing left allocated (leaks fail the sweep).
+    try std.testing.checkAllAllocationFailures(alloc, decodeAndFree, .{ &schema, ref });
+}
+
 test "empty generated message encodes to nothing" {
     const alloc = std.testing.allocator;
     var schema = try m3meta.loadSchema();

@@ -31,19 +31,32 @@
 - (nullable PBWContext *)acquire
 {
     pbw_ctx *ctx = pbw_pool_acquire(_pool);
+    PBWContext *wrapper;
 
     if (ctx == NULL) {
         return nil;
     }
-    return [[PBWContext alloc] initWithCtx:ctx owned:NO];
+    wrapper = [[PBWContext alloc] initWithCtx:ctx owned:NO];
+    [wrapper setPool:self];
+    return wrapper;
 }
 
 - (void)releaseContext:(PBWContext *)context
 {
+    pbw_ctx *raw;
+
+    /* Only contexts this pool handed out may come back: releasing a
+     * standalone context (or another pool's) would put a workspace the
+     * pool does not own into its freelist -- the standalone wrapper would
+     * later free it under the pool's feet. Leave foreign wrappers
+     * untouched (still live, still releasable to their real owner). */
+    if (![context isFromPool:self]) {
+        return;
+    }
     /* The claim hands back the workspace: reading `ctx` after it would raise
      * (the pool may have given it to another owner), reading it before it
      * would defeat the double-release guard below. */
-    pbw_ctx *raw = [context markReleased];
+    raw = [context markReleased];
 
     if (raw == NULL) {
         return; /* second release of one wrapper: nothing to do */

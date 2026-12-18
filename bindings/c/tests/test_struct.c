@@ -656,6 +656,23 @@ test_absent_and_empty(void)
         CHECK(got2.inner->has_value == 0 && got2.inner->value == 0);
     }
     structtest_scalars2_free(&got2);
+
+    /* The layout row leaves dflt 0, but the schema default is the enum value
+     * name "SHADE_NEG"; it must still seed -2. */
+    {
+        pbw_struct_field_t rows[12];
+        static const uint8_t id_wire[] = {0x08, 0x01};
+
+        memcpy(rows, structtest_scalars2_fields, sizeof(rows));
+        rows[7].dflt = 0;
+        memset(&got2, 0, sizeof(got2));
+        CHECK_OK(pbw_struct_decode(schema2, "structtest.Scalars2", rows, 12,
+                                   id_wire, sizeof(id_wire), &got2));
+        CHECK(got2.id == 1);
+        CHECK(got2.has_shade == 0 &&
+              got2.shade == STRUCTTEST_SHADE_SHADE_NEG);
+        structtest_scalars2_free(&got2);
+    }
 done:
     pbw_free(wire);
     pbw_schema_free(schema3);
@@ -1177,6 +1194,30 @@ test_layout_mismatch(void)
                                    &s, &wire, &wire_len));
     CHECK(wire == NULL);
 
+    /* A row claiming oneof membership the schema does not declare: the
+     * case word offset would be trusted blindly (here cs == 0), so the
+     * plan rejects it like any other schema disagreement. */
+    memcpy(fields, structtest_scalars3_fields, sizeof(fields));
+    fields[0].oneof = 1;
+    CHECK_STATUS(PBW_ERR_INVALID,
+                 pbw_struct_encode(schema, "structtest.Scalars3", fields, 22,
+                                   &s, &wire, &wire_len));
+    CHECK(wire == NULL);
+
+    /* Same claim from a legacy-style row (type left 0, facts derived from
+     * the schema): the claim must be rejected too, not trusted -- with
+     * cs == 0 the encoder would silently drop field 1 instead. */
+    memcpy(fields, structtest_scalars3_fields, sizeof(fields));
+    fields[0].type = 0;
+    fields[0].wire = 0;
+    fields[0].packed = 0;
+    fields[0].required = 0;
+    fields[0].oneof = 1;
+    CHECK_STATUS(PBW_ERR_INVALID,
+                 pbw_struct_encode(schema, "structtest.Scalars3", fields, 22,
+                                   &s, &wire, &wire_len));
+    CHECK(wire == NULL);
+
     /* Two rows for one field: the count still matches, but field 1 lost its
      * row, so the plan must reject it instead of encoding field 2 twice. */
     memcpy(fields, structtest_scalars3_fields, sizeof(fields));
@@ -1254,6 +1295,19 @@ test_schema_load_errors(void)
     CHECK(schema == NULL);
     CHECK_STATUS(PBW_ERR_INVALID,
                  pbw_struct_schema_load(MATRIX3_DESC_PATH, NULL));
+    /* A zero-byte file is a valid empty FileDescriptorSet: it loads as an
+     * empty schema (the core accepts len == 0), it is not a file error. */
+    f = fopen("empty_test.desc", "wb");
+    CHECK(f != NULL);
+    if (f != NULL) {
+        fclose(f);
+        schema = NULL;
+        CHECK_OK(pbw_struct_schema_load("empty_test.desc", &schema));
+        CHECK(schema != NULL);
+        pbw_schema_free(schema);
+        schema = NULL;
+        remove("empty_test.desc");
+    }
     f = fopen(CORRUPT_DESC_PATH, "wb");
     CHECK(f != NULL);
     if (f != NULL) {
@@ -1757,11 +1811,150 @@ test_bytes(void)
                                      &via_codec));
     CHECK(via_codec.payload.len == sizeof(raw) &&
           memcmp(via_codec.payload.data, raw, sizeof(raw)) == 0);
+    /* A bytes length near SIZE_MAX must fail loudly instead of wrapping
+     * the reserve computation and copying past the output buffer. */
+    memset(&s, 0, sizeof(s));
+    s.payload.data = (uint8_t *)raw;
+    s.payload.len = SIZE_MAX;
+    pbw_free(wire);
+    wire = NULL;
+    wire_len = 0;
+    CHECK_STATUS(PBW_ERR_LIMIT,
+                 pbw_struct_encode(schema, "t.Bytes", bytes_msg_fields, 2, &s,
+                                   &wire, &wire_len));
+    CHECK(wire == NULL && wire_len == 0);
     pbw_struct_codec_free(codec);
     pbw_struct_arena_free(arena);
     pbw_struct_buf_free(&buf);
     pbw_free(wire);
     pbw_schema_free(schema);
+}
+
+/* Closed (proto2) enums: an undeclared number is an unknown field to the
+ * reference parsers, so the struct keeps its seeded default with the
+ * has-flag (or oneof case, or repeated slot) untouched. Open (proto3)
+ * enums keep every number (test_t6_wire_errors). */
+typedef struct {
+    int32_t *es;
+    size_t n_es;
+} closed_rep_t;
+
+static const pbw_struct_field_t closed_rep_fields[] = {
+    {1, PBW_SF_ENUM, 1, offsetof(closed_rep_t, es), 0,
+     offsetof(closed_rep_t, n_es), 0, 0, NULL, 0, PBW_TYPE_ENUM, 0, 0, 0, 0, 0},
+};
+
+typedef union {
+    int32_t en;
+    const char *s;
+} closed_oneof_u_t;
+
+typedef struct {
+    closed_oneof_u_t u;
+    uint32_t kind_case;
+} closed_oneof_t;
+
+static const pbw_struct_field_t closed_oneof_fields[] = {
+    {1, PBW_SF_ENUM, 0,
+     offsetof(closed_oneof_t, u) + offsetof(closed_oneof_u_t, en), 0, 0, 0, 0,
+     NULL, 0, PBW_TYPE_ENUM, 0, 0, 0, 1, offsetof(closed_oneof_t, kind_case)},
+    {2, PBW_SF_STRING, 0,
+     offsetof(closed_oneof_t, u) + offsetof(closed_oneof_u_t, s), 0, 0, 0, 0,
+     NULL, 0, PBW_TYPE_STRING, 2, 0, 0, 1, offsetof(closed_oneof_t, kind_case)},
+};
+
+static void
+test_closed_enum(void)
+{
+    /* Singular, via the pinned proto2 fixture: shade (field 8) = 99 is not
+     * declared, so the seeded default (-2) and has-flag stand, while a
+     * declared 1 lands normally. */
+    {
+        static const uint8_t unknown[] = {0x08, 0x01, 0x40, 0x63};
+        static const uint8_t known[] = {0x08, 0x01, 0x40, 0x01};
+        structtest_scalars2_t s;
+        pbw_schema *schema = NULL;
+
+        CHECK_OK(pbw_struct_schema_load(MATRIX2_DESC_PATH, &schema));
+        if (schema == NULL) {
+            return;
+        }
+        memset(&s, 0, sizeof(s));
+        CHECK_OK(structtest_scalars2_decode(schema, unknown, sizeof(unknown),
+                                            &s));
+        CHECK(s.id == 1 && s.has_shade == 0 &&
+              s.shade == STRUCTTEST_SHADE_SHADE_NEG);
+        structtest_scalars2_free(&s);
+        memset(&s, 0, sizeof(s));
+        CHECK_OK(structtest_scalars2_decode(schema, known, sizeof(known),
+                                            &s));
+        CHECK(s.has_shade == 1 && s.shade == STRUCTTEST_SHADE_SHADE_ONE);
+        structtest_scalars2_free(&s);
+        pbw_schema_free(schema);
+    }
+    /* Repeated (packed and unpacked) and oneof, hand-built proto2 schema:
+     * the 99 entries drop out, declared values stay. */
+    {
+        static const uint8_t packed[] = {0x0a, 0x03, 0x01, 0x63, 0x01};
+        static const uint8_t unpacked[] = {0x08, 0x63, 0x08, 0x01};
+        /* s = "x" selects the oneof, then en = 99 must not reselect it. */
+        static const uint8_t oneof_wire[] = {0x12, 0x01, 0x78, 0x08, 0x63};
+        pbw_schema *schema = pbw_schema_new();
+        pbw_descriptor *e;
+        pbw_descriptor *rep;
+        pbw_descriptor *one;
+        pbw_field *f;
+        closed_rep_t r;
+        closed_oneof_t o;
+
+        CHECK(schema != NULL);
+        if (schema == NULL) {
+            return;
+        }
+        pbw_schema_set_proto3(schema, 0); /* before any descriptor is added */
+        e = pbw_schema_add_enum(schema, "E");
+        rep = pbw_schema_add_message(schema, "R");
+        one = pbw_schema_add_message(schema, "O");
+        CHECK(e != NULL && rep != NULL && one != NULL);
+        if (e == NULL || rep == NULL || one == NULL) {
+            pbw_schema_free(schema);
+            return;
+        }
+        pbw_enum_add_value(e, "ZERO", 0);
+        pbw_enum_add_value(e, "ONE", 1);
+        f = pbw_message_add_field(rep, "es", 1, PBW_TYPE_ENUM,
+                                  PBW_LABEL_REPEATED);
+        CHECK(f != NULL);
+        pbw_field_set_type_name(f, "E");
+        f = pbw_message_add_field(one, "en", 1, PBW_TYPE_ENUM,
+                                  PBW_LABEL_OPTIONAL);
+        CHECK(f != NULL);
+        pbw_field_set_type_name(f, "E");
+        CHECK_OK(pbw_field_set_oneof(f, 1));
+        f = pbw_message_add_field(one, "s", 2, PBW_TYPE_STRING,
+                                  PBW_LABEL_OPTIONAL);
+        CHECK(f != NULL);
+        CHECK_OK(pbw_field_set_oneof(f, 1));
+        CHECK_OK(pbw_schema_link(schema));
+
+        memset(&r, 0, sizeof(r));
+        CHECK_OK(pbw_struct_decode(schema, "R", closed_rep_fields, 1, packed,
+                                   sizeof(packed), &r));
+        CHECK(r.n_es == 2 && r.es[0] == 1 && r.es[1] == 1);
+        pbw_struct_free(closed_rep_fields, 1, &r);
+        memset(&r, 0, sizeof(r));
+        CHECK_OK(pbw_struct_decode(schema, "R", closed_rep_fields, 1,
+                                   unpacked, sizeof(unpacked), &r));
+        CHECK(r.n_es == 1 && r.es[0] == 1);
+        pbw_struct_free(closed_rep_fields, 1, &r);
+
+        memset(&o, 0, sizeof(o));
+        CHECK_OK(pbw_struct_decode(schema, "O", closed_oneof_fields, 2,
+                                   oneof_wire, sizeof(oneof_wire), &o));
+        CHECK(o.kind_case == 2 && o.u.s != NULL && strcmp(o.u.s, "x") == 0);
+        pbw_struct_free(closed_oneof_fields, 2, &o);
+        pbw_schema_free(schema);
+    }
 }
 
 /* Caller-memory decode arena (pbw_struct_arena_new_mem): the whole decode
@@ -2398,6 +2591,7 @@ main(void)
     test_t5_entry_point_parity();
     test_t6_wire_errors();
     test_bytes();
+    test_closed_enum();
     test_arena_mem();
     test_maptest_reference();
     test_grouptest_reference();

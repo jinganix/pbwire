@@ -764,6 +764,113 @@ test_oneof(pbw_schema *schema)
  * unknown-field accumulator, and a nested decoded root (which owns an arena)
  * stored inside another message. */
 
+/* Subnormal and near-DBL_MIN results must round exactly once, like strtod:
+ * the /10 descent renormalizes its (hi, lo) pair by powers of two, and the
+ * final scaling back must not round the low half to the subnormal grid
+ * first. Each vector sat on the wrong side of a halfway point before. */
+static void
+test_strtod_subnormal(pbw_schema *schema)
+{
+    static const char *const texts[] = {
+        "2.5e-324", "7.4e-324", "7.05102e-308", "4.1502e-309",
+        "2.4703282292062328e-324", "-2.5e-324"};
+    static const double wants[] = {2.5e-324, 7.4e-324, 7.05102e-308,
+                                   4.1502e-309, 2.4703282292062328e-324,
+                                   -2.5e-324};
+    const pbw_descriptor *type = desc(schema, "Scalar");
+    pbw_message *parsed = NULL;
+    size_t k;
+
+    for (k = 0; k < sizeof(texts) / sizeof(texts[0]); k++) {
+        CHECK(pbw_strtod_c(texts[k], NULL) == wants[k]);
+    }
+    CHECK_OK(pbw_json_parse(type, "{\"db\":2.5e-324}",
+                            strlen("{\"db\":2.5e-324}"), &parsed));
+    /* i386 keeps a literal this small in 80-bit registers (FLT_EVAL_METHOD
+     * 2), so "== 2.5e-324" fails there even for the right double. Compare
+     * the bits of the smallest subnormal instead, like the gap vectors. */
+    {
+        double parsed_db =
+            parsed != NULL ? pbw_value_get_double(pbw_message_get(parsed, 12))
+                           : 0.0;
+        uint64_t bits = 0;
+
+        memcpy(&bits, &parsed_db, sizeof(bits));
+        CHECK(bits == 1ull);
+    }
+    pbw_message_free(parsed);
+    /* The /10 descent can leave its correction term over 63 bits below the
+     * main one. Those cases used to fall back to plain scaling, which
+     * rounded the main term onto the subnormal grid first and lost the
+     * correction at an exact halfway. Compare bits, not doubles: the
+     * expected value is one subnormal ulp either way. */
+    {
+        static const struct {
+            const char *text;
+            uint64_t bits;
+        } gapvecs[] = {
+            {"7473361789.2e-318", 0x00055fb983a733d3ull},
+            {"1.04762e-308", 0x0007887f9b62207full},
+            {"067.4209821e-310", 0x0004d91c642b7231ull},
+            {"1226891637.880229140e-317", 0x0008d2822ae1cfc9ull}};
+
+        for (k = 0; k < sizeof(gapvecs) / sizeof(gapvecs[0]); k++) {
+            double got = pbw_strtod_c(gapvecs[k].text, NULL);
+            uint64_t bits;
+
+            memcpy(&bits, &got, sizeof(bits));
+            CHECK(bits == gapvecs[k].bits);
+        }
+    }
+    /* Hex floats: digits past the 64-bit window must not move the scale
+     * (fraction side) and must still round the result (sticky side). */
+    {
+        static const struct {
+            const char *text;
+            uint64_t bits;
+        } hexvecs[] = {
+            {"0x123456789abcdef0.1234p0", 0x43b23456789abcdfull},
+            {"0xb8450ae2a1c5ed5.71342p371", 0x5ad708a15c5438beull},
+            {"0xc7285cbf885.7540d48927f025afp-1070", 0x0000c7285cbf8857ull},
+            {"0x1be554.30b5b42c80012ac0bd3p-67", 0x3d0be55430b5b42dull}};
+
+        for (k = 0; k < sizeof(hexvecs) / sizeof(hexvecs[0]); k++) {
+            double got = pbw_strtod_c(hexvecs[k].text, NULL);
+            uint64_t bits;
+
+            memcpy(&bits, &got, sizeof(bits));
+            CHECK(bits == hexvecs[k].bits);
+        }
+    }
+}
+
+/* Exact halfway decimals must round to even, like strtod. The /10 descent
+ * used to drop the residual of its correction terms (~1e-17), which moved
+ * these values just below the tie and picked the odd neighbour. */
+static void
+test_strtod_ties(void)
+{
+    static const struct {
+        const char *text;
+        uint64_t bits;
+    } vecs[] = {
+        {"8252433003886725.5", 0x433d518b49bab886ull},
+        {"4262915775326034.75", 0x432e4a32d8fdcea6ull},
+        {"7498569480482837.5", 0x433aa3e8c2353016ull},
+        {"8596227606032437.5", 0x433e8a3934ddb036ull},
+        {"00008271347085923277.5", 0x433d62bf10ded3ceull},
+        {"-3512252771841157.25", 0xc328f4c025a7690aull}};
+    size_t k;
+
+    for (k = 0; k < sizeof(vecs) / sizeof(vecs[0]); k++) {
+        double got = pbw_strtod_c(vecs[k].text, NULL);
+        uint64_t bits;
+
+        memcpy(&bits, &got, sizeof(bits));
+        CHECK(bits == vecs[k].bits);
+    }
+}
+
 /* JSON and text format are defined with '.' as the decimal separator; the host
  * process's LC_NUMERIC must not change what is written or accepted. */
 static void
@@ -1131,6 +1238,21 @@ test_hostile_arguments(pbw_schema *schema)
             CHECK(enc == NULL && size == 0);
         }
         list->as.list.items = saved;
+        pbw_message_free(m);
+    }
+
+    /* A cached field pointer from another descriptor is a failed lookup, not
+     * a write into an unrelated slot. The range test must work on addresses
+     * as integers: relational comparison of unrelated pointers is undefined. */
+    {
+        const pbw_field *foreign = pbw_descriptor_field_at(desc(schema, "Scalar"), 0);
+        pbw_message *m = pbw_message_new(parent);
+        pbw_value *v = pbw_value_new_int(7);
+
+        CHECK(foreign != NULL && m != NULL && v != NULL);
+        CHECK(pbw_message_get_field(m, foreign) == NULL);
+        CHECK_STATUS(PBW_ERR_INVALID, pbw_message_set_field(m, foreign, v));
+        pbw_value_free(v); /* rejected: still owned by the caller */
         pbw_message_free(m);
     }
 
@@ -8090,6 +8212,42 @@ test_json_format(void)
         pbw_message_free(decoded);
         decoded = NULL;
     }
+    /* A Struct decoded from wire may repeat a key many times. The printer
+     * must keep the last entry without scanning every later entry per item
+     * (the >32 path uses the map printer's sorted winner pass). */
+    {
+        const pbw_descriptor *st_desc = desc(schema, "google.protobuf.Struct");
+        uint8_t wire[64 * 16];
+        pbw_message *strukt = NULL;
+        size_t at = 0;
+        int i;
+
+        for (i = 0; i < 64; i++) {
+            double v = (double)i;
+            uint64_t bits;
+            int b;
+
+            memcpy(&bits, &v, sizeof(bits));
+            wire[at++] = 0x0a; /* Struct.fields */
+            wire[at++] = 14;
+            wire[at++] = 0x0a; /* key */
+            wire[at++] = 1;
+            wire[at++] = 'k';
+            wire[at++] = 0x12; /* value */
+            wire[at++] = 9;
+            wire[at++] = 0x11; /* Value.number_value */
+            for (b = 0; b < 8; b++) {
+                wire[at++] = (uint8_t)(bits >> (8 * b));
+            }
+        }
+        CHECK(at == sizeof(wire));
+        CHECK_OK(pbw_decode(st_desc, wire, at, &strukt));
+        CHECK_OK(pbw_json_print(strukt, &out, &len));
+        CHECK(len == 8 && memcmp(out, "{\"k\":63}", 8) == 0);
+        pbw_free(out);
+        out = NULL;
+        pbw_message_free(strukt);
+    }
     /* Message-, enum- and int-keyed maps round-trip. */
     {
         static const char *in[] = {
@@ -11493,6 +11651,8 @@ main(void)
     test_unknown_fields(schema);
     test_hostile_arguments(schema);
     test_locale_independence(schema);
+    test_strtod_subnormal(schema);
+    test_strtod_ties();
     test_parse_limits(schema);
     test_deep_map_any_limits();
     test_size_packed_invariant(schema);

@@ -409,7 +409,7 @@ unpack_string(ErlNifEnv *env, ep_dec_t *dec, ERL_NIF_TERM *term)
     *term = enif_make_list(env, 0);
     if (!(state->opts.with_utf8)) {
         while (dec->p < end) {
-            *term = enif_make_list_cell(env, enif_make_int(env, *(dec->p)++), *term);
+            *term = enif_make_list_cell(env, enif_make_int(env, (uint8_t)*(dec->p)++), *term);
         }
 
         enif_make_reverse_list(env, *term, term);
@@ -515,71 +515,84 @@ unpack_element_packed(ErlNifEnv *env, ep_dec_t *dec, ERL_NIF_TERM *term, ep_fiel
     }
 
     end_sentinel = dec->p + len;
-    while (dec->p < end_sentinel) {
+    /* Bound element reads by the packed payload, not the enclosing
+     * message: a truncated final element must not consume the next
+     * field's bytes (mirrors unpack_string's saved-end handling). */
+    {
+        char *saved_end = dec->end;
 
-        switch (field->type) {
+        dec->end = end_sentinel;
+        while (dec->p < end_sentinel) {
 
-        case field_sint32:
-            check_ret(ret, unpack_sint32(env, dec, &head));
-            break;
+            switch (field->type) {
 
-        case field_enum:
-            check_ret(ret, unpack_enum(env, dec, &head, field->sub_node));
-            break;
+            case field_sint32:
+                check_ret(ret, unpack_sint32(env, dec, &head));
+                break;
 
-        case field_int32:
-            check_ret(ret, unpack_int32(env, dec, &head));
-            break;
+            case field_enum:
+                check_ret(ret, unpack_enum(env, dec, &head, field->sub_node));
+                break;
 
-        case field_uint32:
-            check_ret(ret, unpack_uint32(env, dec, &head));
-            break;
+            case field_int32:
+                check_ret(ret, unpack_int32(env, dec, &head));
+                break;
 
-        case field_sint64:
-            check_ret(ret, unpack_sint64(env, dec, &head));
-            break;
+            case field_uint32:
+                check_ret(ret, unpack_uint32(env, dec, &head));
+                break;
 
-        case field_int64:
-            check_ret(ret, unpack_int64(env, dec, &head));
-            break;
+            case field_sint64:
+                check_ret(ret, unpack_sint64(env, dec, &head));
+                break;
 
-        case field_uint64:
-            check_ret(ret, unpack_uint64(env, dec, &head));
-            break;
+            case field_int64:
+                check_ret(ret, unpack_int64(env, dec, &head));
+                break;
 
-        case field_fixed32:
-            check_ret(ret, unpack_fixed32(env, dec, &head));
-            break;
+            case field_uint64:
+                check_ret(ret, unpack_uint64(env, dec, &head));
+                break;
 
-        case field_sfixed32:
-            check_ret(ret, unpack_sfixed32(env, dec, &head));
-            break;
+            case field_fixed32:
+                check_ret(ret, unpack_fixed32(env, dec, &head));
+                break;
 
-        case field_float:
-            check_ret(ret, unpack_float(env, dec, &head));
-            break;
+            case field_sfixed32:
+                check_ret(ret, unpack_sfixed32(env, dec, &head));
+                break;
 
-        case field_fixed64:
-            check_ret(ret, unpack_fixed64(env, dec, &head));
-            break;
+            case field_float:
+                check_ret(ret, unpack_float(env, dec, &head));
+                break;
 
-        case field_sfixed64:
-            check_ret(ret, unpack_sfixed64(env, dec, &head));
-            break;
+            case field_fixed64:
+                check_ret(ret, unpack_fixed64(env, dec, &head));
+                break;
 
-        case field_double:
-            check_ret(ret, unpack_double(env, dec, &head));
-            break;
+            case field_sfixed64:
+                check_ret(ret, unpack_sfixed64(env, dec, &head));
+                break;
 
-        case field_bool:
-            check_ret(ret, unpack_boolean(env, dec, &head));
-            break;
+            case field_double:
+                check_ret(ret, unpack_double(env, dec, &head));
+                break;
 
-        default:
+            case field_bool:
+                check_ret(ret, unpack_boolean(env, dec, &head));
+                break;
+
+            default:
+                raise_exception(env, dec->term);
+            }
+
+            *term = enif_make_list_cell(env, head, *term);
+        }
+        if (dec->p != end_sentinel) {
+            dec->end = saved_end;
             raise_exception(env, dec->term);
         }
-
-        *term = enif_make_list_cell(env, head, *term);
+        dec->end = saved_end;
     }
 
     return RET_OK;
@@ -1224,13 +1237,22 @@ fill_default(ErlNifEnv *env, ep_spot_t *spot)
             }
 
             case field_enum: {
-                ep_enum_field_t *efield = field->sub_node->v_fields;
-                int32_t target = 0;
-                ep_enum_field_t *zfield = bsearch(&target, efield, field->sub_node->v_size, sizeof(ep_enum_field_t), get_enum_compare_value);
-                if (zfield)
-                    *t++ = zfield->name;
-                else
-                    *t++ = ((ep_enum_field_t *)field->sub_node->fields)->name;
+                /* Loaded schemas always link a non-empty enum (load
+                 * rejects valueless ones); stay defensive for nodes
+                 * built by hand in C tests. */
+                if (field->sub_node == NULL || field->sub_node->fields == NULL) {
+                    *t++ = state->atom_undefined;
+                    break;
+                }
+                {
+                    ep_enum_field_t *efield = field->sub_node->v_fields;
+                    int32_t target = 0;
+                    ep_enum_field_t *zfield = bsearch(&target, efield, field->sub_node->v_size, sizeof(ep_enum_field_t), get_enum_compare_value);
+                    if (zfield)
+                        *t++ = zfield->name;
+                    else
+                        *t++ = ((ep_enum_field_t *)field->sub_node->fields)->name;
+                }
                 break;
             }
 
@@ -1263,6 +1285,12 @@ decode(ErlNifEnv *env, ep_tdata_t *tdata, ep_node_t *node)
 
     dec = &(tdata->dec);
     stack = &(tdata->stack);
+
+    /* Only msg/group nodes carry ep_field_t fields; decoding an enum
+     * node would walk its ep_enum_field_t array with the wrong stride. */
+    if (node == NULL || (node->n_type != node_msg && node->n_type != node_group)) {
+        raise_exception(env, node != NULL ? node->name : dec->term);
+    }
 
     for (i = 0; i < stack->size; i++) {
         stack->spots[i].field = NULL;
@@ -1444,8 +1472,18 @@ decode(ErlNifEnv *env, ep_tdata_t *tdata, ep_node_t *node)
                                 raise_exception(env, dec->term);
                             }
 
+                            /* Same hard frame cap as the singular path:
+                             * without it a hostile repeated/map nesting
+                             * grows the retained per-scheduler spot stack
+                             * without bound (each level costs two frames). */
+                            if ((size_t)(spot - stack->spots) + 1 >= EP_MAX_DECODE_DEPTH) {
+                                raise_exception(env, dec->term);
+                            }
                             spot->pos = field->rnum;
                             if (spot->field && spot->field->is_oneof) {
+                                if ((size_t)(spot - stack->spots) + 2 >= EP_MAX_DECODE_DEPTH) {
+                                    raise_exception(env, dec->term);
+                                }
                                 spot++;
                                 check_ret(ret, stack_ensure(env, stack, &spot));
                                 check_ret(ret, check_decode_depth(env, stack, spot));

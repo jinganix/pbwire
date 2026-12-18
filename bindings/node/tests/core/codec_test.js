@@ -322,6 +322,48 @@ test('limits: byte cap and nesting cap', () => {
     );
 });
 
+test('plain-object walks hit the nesting cap instead of the stack', () => {
+    // deep.Node is self-nesting (`kid`): 100 nested levels encode on both
+    // the direct and the tree path; the 101st is refused, as on the wire.
+    const nest = (levels) => {
+        let value = {};
+        for (let i = 0; i < levels; i++) value = { kid: value };
+        return value;
+    };
+    const deep = deepType();
+    assert.doesNotThrow(() => deep.encodeObjectDirect(nest(100)));
+    assert.doesNotThrow(() => deep.encodeObject(nest(100)));
+    assert.throws(() => deep.encodeObjectDirect(nest(101)), /nesting exceeds/);
+    assert.throws(() => deep.encodeObject(nest(101)), /nesting exceeds/);
+    // A cycle through the recursive type ends at the same cap.
+    const cyclic = {};
+    cyclic.kid = cyclic;
+    assert.throws(() => deep.encodeObject(cyclic), /nesting exceeds/);
+    assert.throws(() => deep.encodeObjectDirect(cyclic), /nesting exceeds/);
+    // A hand-built cyclic Msg tree is refused by toObject, not a RangeError.
+    const m = deep.newMessage();
+    m.v[0] = m;
+    assert.throws(() => toObject(m), /nesting exceeds/);
+});
+
+test('a getter reentering the shared workspace cannot corrupt the outer encode', () => {
+    const type = typeOf('matrix3.desc', 'structtest.Scalars3');
+    const plain = { i32: 1 };
+    let innerError = null;
+    Object.defineProperty(plain, 'str', { enumerable: true,
+        get() {
+            try { type.encodeObjectDirect({ str: 'inner' }); }
+            catch (e) { innerError = e; }
+            return 'outer';
+        } });
+    const wire = type.encodeObjectDirect(plain);
+    assert.match(innerError.message, /reentrant encode/);
+    // The inner call reset `pos` under the outer walk: without the guard the
+    // already-written i32 bytes were silently replaced by the inner ones.
+    assert.deepStrictEqual(type.decodeObjectDirect(wire),
+                           { i32: 1, str: 'outer' });
+});
+
 test('maptest and extensiontest fixtures round trip', () => {
     const maps = typeOf('maptest.desc', 'structtest.Maps');
     const mapBin = fixture('maptest.bin');
@@ -366,6 +408,188 @@ function vint(fnum, v) {
     return [fnum * 8, ...varint(v)];
 }
 
+test('stage A: per-kind packed writer table pins varint sizes and bytes', () => {
+    const { writerForKind } = require('../../lib/core/encode.js');
+    const { W } = require('../../lib/core/wire.js');
+    const { K } = require('../../lib/core/descriptor.js');
+    const cases = [
+        [K.INT32, 1],
+        [K.INT32, -2147483648],
+        [K.UINT32, 4294967295],
+        [K.SINT32, -2147483648],
+        [K.INT64, 9223372036854775807n],
+        [K.UINT64, 18446744073709551615n],
+        [K.SINT64, -9223372036854775808n],
+    ];
+    for (const [kind, v] of cases) {
+        const t = writerForKind(kind);
+        const w = new W();
+        t.write(w, v);
+        assert.equal(w.pos, t.size(v), `size matches bytes for ${v}`);
+    }
+});
+
+test('stage A: x100-scale packed payload round-trips through the hoisted loops', () => {
+    const type = typeOf('matrix3.desc', 'structtest.Scalars3');
+    const nums = [];
+    const tags = [];
+    const inners = [];
+    const flags = [];
+    for (let i = 0; i < 100; i++) {
+        nums.push(i - 3);
+        tags.push('tag');
+        inners.push({ name: 'grandkid', value: i + 1 });
+        flags.push(i % 2 === 0);
+    }
+    const obj = { ...matrix3, nums, tags, inners, flags };
+    assert.deepEqual(type.decodeObject(type.encodeObject(obj)), obj);
+});
+
+test('stage B: direct encode is byte-identical to tree encode', () => {
+    const type = typeOf('matrix3.desc', 'structtest.Scalars3');
+    const scaled = {
+        ...matrix3,
+        nums: Array.from({ length: 100 }, (_, i) => i - 3),
+        tags: Array.from({ length: 100 }, () => 'tag'),
+        inners: Array.from({ length: 100 }, (_, i) => ({ name: 'grandkid', value: i + 1 })),
+        flags: Array.from({ length: 100 }, (_, i) => i % 2 === 0),
+    };
+    for (const obj of [matrix3, scaled]) {
+        assert.deepEqual(
+            Buffer.from(type.encodeObjectDirect(obj)),
+            Buffer.from(type.encodeObject(obj)),
+        );
+    }
+    assert.deepEqual(type.decodeObject(type.encodeObjectDirect(scaled)), scaled);
+    // Oneof: both members set, last in descriptor order wins, like setSlot.
+    const one = typeOf('oneoftest.desc', 'structtest.OneOfTest');
+    const both = { num: 3, text: 'hi' };
+    assert.deepEqual(
+        Buffer.from(one.encodeObjectDirect(both)),
+        Buffer.from(one.encodeObject(both)),
+    );
+    // Required: missing throws status 6 naming the field, like the tree path.
+    const two = typeOf('matrix2.desc', 'structtest.Scalars2');
+    assert.throws(
+        () => two.encodeObjectDirect({}),
+        (e) => e instanceof CoreError && e.status === 6,
+    );
+});
+
+test('both paths refuse wrong-typed plain values instead of reinterpreting them', () => {
+    const type = typeOf('matrix3.desc', 'structtest.Scalars3');
+    const one = typeOf('oneoftest.desc', 'structtest.OneOfTest');
+    // Each of these used to silently become a different value on both paths
+    // (3.7 -> 3, 2^31 wraps, "false" -> true, 42 -> empty bytes), and a
+    // non-object nested value encoded as {} on the direct path while the
+    // tree path threw. The addon refuses the same values; so does the core.
+    const bad = [
+        [type, { i32: 3.7 }], [type, { i32: 2147483648 }], [type, { i32: '5' }],
+        [type, { u32: -1 }], [type, { flag: 1 }], [type, { flag: 'false' }],
+        [type, { str: 42 }], [type, { str: {} }], [type, { f32: '1.5' }],
+        [type, { i64: 9223372036854775808n }], [type, { i64: true }],
+        [type, { inner: 42 }], [type, { inners: [null] }], [type, { inners: [42] }],
+        [one, { blob: 42 }], [one, { blob: 'ab' }], [one, { blob: [1, 300] }],
+    ];
+    for (const [t, obj] of bad) {
+        const label = JSON.stringify(obj, (k, v) => (typeof v === 'bigint' ? v.toString() : v));
+        assert.throws(() => t.encodeObject(obj), CoreError, label);
+        assert.throws(() => t.encodeObjectDirect(obj), CoreError, label);
+    }
+    // Values that were always legitimate keep working on both paths.
+    const okBelow = { str: 'x', flag: false };
+    assert.deepEqual(Buffer.from(type.encodeObjectDirect(okBelow)),
+                     Buffer.from(type.encodeObject(okBelow)));
+    assert.deepEqual(Buffer.from(one.encodeObjectDirect({ blob: [1, 2] })),
+                     Buffer.from(one.encodeObject({ blob: Uint8Array.from([1, 2]) })));
+    // A negative cap fails closed instead of silently uncapping.
+    const wire = type.encodeObject({ str: 'x' });
+    assert.throws(() => type.decode(wire, { maxBytes: -1, maxDepth: 0 }), /maxBytes/);
+    assert.throws(() => type.decode(wire, { maxBytes: 0, maxDepth: -2 }), /maxDepth/);
+});
+
+test('stage B: TextEncoder long-string path is byte-exact', () => {
+    const { stringThreshold } = require('../../lib/core/encode.js');
+    assert.ok(stringThreshold() >= 16, 'a sane char threshold');
+    const type = typeOf('matrix3.desc', 'structtest.Scalars3');
+    const longs = [
+        'x'.repeat(200),
+        'y'.repeat(20000),
+        'héllo世界\ud83d\ude00'.repeat(100),
+        '\ud800'.repeat(100),
+    ];
+    for (const str of longs) {
+        const obj = { ...matrix3, str, tags: [str] };
+        const treeBytes = Buffer.from(type.encodeObject(obj));
+        assert.deepEqual(Buffer.from(type.encodeObjectDirect(obj)), treeBytes);
+        // Lone surrogates are lossy on the wire (U+FFFD bytes), identically
+        // on both paths: compare decodes, not against the input.
+        assert.equal(
+            type.decodeObject(type.encodeObjectDirect(obj)).str,
+            type.decodeObject(treeBytes).str,
+        );
+    }
+});
+
+test('stage B: direct decode matches tree decode values', () => {
+    const { tagBytes } = require('../../lib/core/wire.js');
+    const type = typeOf('matrix3.desc', 'structtest.Scalars3');
+    const bin = fixture('matrix3.bin');
+    assert.deepEqual(type.decodeObjectDirect(bin), type.decodeObject(bin));
+    // Optional presence survives the direct path.
+    assert.equal(type.decodeObjectDirect(bin).opt_i32, -7);
+    assert.equal(type.decodeObjectDirect(bin).opt_str, 'opt');
+    // Oneof on the wire: last tag wins, like the tree decoder.
+    const one = typeOf('oneoftest.desc', 'structtest.OneOfTest');
+    const both = Uint8Array.from([0x08, 0x03, 0x12, 0x02, 0x68, 0x69]);
+    assert.deepEqual(one.decodeObjectDirect(both), one.decodeObject(both));
+    assert.equal(one.decodeObjectDirect(both).text, 'hi');
+    // Non-minimal lengths, unknown fields and wrong-wire-type occurrences
+    // vanish into values identically on both paths.
+    const inum = type.def.fields.find((f) => f.name === 'inner').number;
+    const itag = Array.from(tagBytes(inum, 2));
+    const merged = Uint8Array.from([
+        ...itag, 5, 0x0a, 0x01, 0x61, 0x10, 0x01, // inner {name:'a',value:1}
+        ...itag, 5, 0x0a, 0x01, 0x62, 0x10, 0x02, // inner {name:'b',value:2}
+        0x92, 0x01, 0x81, 0x00, 0x61, // tags[0]='a', non-minimal length
+        0x98, 0x06, 0x07, // unknown field 99, varint 7
+        0x7a, 0x01, 0x02, // color as LEN: wrong wire type, dropped
+    ]);
+    assert.deepEqual(type.decodeObjectDirect(merged), type.decodeObject(merged));
+    assert.deepEqual(type.decodeObjectDirect(merged).inner, { name: 'b', value: 2 });
+    // Groups decode through the direct path too.
+    const gtype = typeOf('grouptest.desc', 'structtest.GroupTest');
+    const gbin = fixture('grouptest.bin');
+    assert.deepEqual(gtype.decodeObjectDirect(gbin), gtype.decodeObject(gbin));
+    // A missing required field fails with status 6, like the tree path.
+    const two = typeOf('matrix2.desc', 'structtest.Scalars2');
+    assert.throws(
+        () => two.decodeObjectDirect(new Uint8Array(0)),
+        (e) => e instanceof CoreError && e.status === 6 && /missing required field/.test(e.message),
+    );
+});
+
+test('stage C: validated-string fast decode matches utf8Decode', () => {
+    const { validStringDecoder } = require('../../lib/core/decode.js');
+    const { utf8Decode } = require('../../lib/core/wire.js');
+    const strings = [
+        '',
+        'a',
+        'hello',
+        'héllo世界',
+        'astral \ud83d\ude00 pair',
+        'x'.repeat(200),
+        'y'.repeat(20000),
+    ];
+    for (const s of strings) {
+        const payload = Buffer.from(s, 'utf8');
+        const b = new Uint8Array(payload.buffer, payload.byteOffset, payload.length);
+        const dec = validStringDecoder(b);
+        assert.equal(dec(0, payload.length), utf8Decode(b, 0, payload.length));
+        assert.equal(dec(0, payload.length), s);
+    }
+});
+
 test('a synthetic descriptor set loads (self-nesting message)', () => {
     const field = [
         ...ld(1, [...Buffer.from('kid')]),
@@ -385,4 +609,27 @@ test('a synthetic descriptor set loads (self-nesting message)', () => {
     const node = schema.message('deep.Node');
     assert.equal(node.def.fields.length, 1);
     assert.equal(node.def.fields[0].msgType, node.def, 'the field points back at Node');
+});
+
+test('closed enum unknown numbers divert to unknown fields', () => {
+    const scalars = typeOf('matrix2.desc', 'structtest.Scalars2');
+    // id (required) = 1, then shade (closed proto2 enum) = 9 (undeclared).
+    const wire = u8(0x08, 0x01, 0x40, 0x09);
+    const msg = scalars.decode(wire);
+    assert.equal(getField(msg, 'shade'), undefined);
+    assert.deepEqual(Buffer.from(scalars.encode(msg)), Buffer.from(wire));
+    assert.equal(scalars.decodeObject(wire).shade, undefined);
+    assert.equal(scalars.decodeObjectDirect(wire).shade, undefined);
+    // A packed run keeps the declared values and diverts the rest, unpacked.
+    const legacy = Schema.fromFile(
+        path.join(__dirname, '..', 'data', 'legacy.desc'),
+    ).message('legacy.Legacy');
+    const packed = u8(0x12, 0x02, 0x09, 0x01); // colors: packed [9, 1]
+    const tree = legacy.decode(packed);
+    assert.deepEqual(toObject(tree).colors, [1]);
+    assert.deepEqual(
+        Buffer.from(legacy.encode(tree)),
+        Buffer.from(u8(0x10, 0x01, 0x10, 0x09)),
+    );
+    assert.deepEqual(legacy.decodeObjectDirect(packed).colors, [1]);
 });

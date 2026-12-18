@@ -39,16 +39,51 @@ struct structtest_group_test {
     int has_id;
 };
 
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#pragma warning(push)
+#pragma warning(disable: 4132)
+#endif
+#ifdef __cplusplus
+extern inline const pbw_struct_field_t structtest_group_test_inner_fields[2];
+#else
+static const pbw_struct_field_t structtest_group_test_inner_fields[2];
+#endif
+#ifdef __cplusplus
+extern inline const pbw_struct_field_t structtest_group_test_item_fields[1];
+#else
+static const pbw_struct_field_t structtest_group_test_item_fields[1];
+#endif
+#ifdef __cplusplus
+extern inline const pbw_struct_field_t structtest_group_test_fields[3];
+#else
+static const pbw_struct_field_t structtest_group_test_fields[3];
+#endif
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#pragma warning(pop)
+#endif
+
+#ifdef __cplusplus
+inline const pbw_struct_field_t structtest_group_test_inner_fields[] = {
+#else
 static const pbw_struct_field_t structtest_group_test_inner_fields[] = {
+#endif
     {2, PBW_SF_INT32, 0, offsetof(structtest_group_test_inner_t, x), offsetof(structtest_group_test_inner_t, has_x), 0, 0, 0, NULL, 0, PBW_TYPE_INT32, 0, 0, 0, 0, 0},
     {3, PBW_SF_STRING, 0, offsetof(structtest_group_test_inner_t, s), 0, 0, 0, 0, NULL, 0, PBW_TYPE_STRING, 2, 0, 0, 0, 0},
 };
 
+#ifdef __cplusplus
+inline const pbw_struct_field_t structtest_group_test_item_fields[] = {
+#else
 static const pbw_struct_field_t structtest_group_test_item_fields[] = {
+#endif
     {1, PBW_SF_INT32, 0, offsetof(structtest_group_test_item_t, v), offsetof(structtest_group_test_item_t, has_v), 0, 0, 0, NULL, 0, PBW_TYPE_INT32, 0, 0, 0, 0, 0},
 };
 
+#ifdef __cplusplus
+inline const pbw_struct_field_t structtest_group_test_fields[] = {
+#else
 static const pbw_struct_field_t structtest_group_test_fields[] = {
+#endif
     {1, PBW_SF_MESSAGE, 0, offsetof(structtest_group_test_t, inner), 0, 0, sizeof(structtest_group_test_inner_t), 0, structtest_group_test_inner_fields, 2, PBW_TYPE_GROUP, 3, 0, 0, 0, 0},
     {2, PBW_SF_MESSAGE, 1, offsetof(structtest_group_test_t, item), 0, offsetof(structtest_group_test_t, n_item), sizeof(structtest_group_test_item_t), 0, structtest_group_test_item_fields, 1, PBW_TYPE_GROUP, 3, 0, 0, 0, 0},
     {3, PBW_SF_INT32, 0, offsetof(structtest_group_test_t, id), offsetof(structtest_group_test_t, has_id), 0, 0, 0, NULL, 0, PBW_TYPE_INT32, 0, 0, 0, 0, 0},

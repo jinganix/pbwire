@@ -6,6 +6,7 @@
 const std = @import("std");
 const pbwire = @import("pbwire");
 const ab = @import("gen/addressbook.zig");
+const abmeta = @import("gen/addressbook_meta.zig");
 
 const BIN_PATH = "../../examples/addressbook.bin";
 
@@ -16,7 +17,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     _ = init;
 
-    var schema = try ab.loadSchema();
+    var schema = try abmeta.loadSchema();
     defer schema.deinit();
 
     var alice = ab.Tutorial_Person{ .name = "Alice", .id = 1 };

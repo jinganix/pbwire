@@ -139,6 +139,8 @@ struct pbw_field {
     char *type_name;
     /* proto2 default, as written in the .proto (unescaped); NULL when unset */
     char *default_value;
+    /* FieldDescriptorProto.json_name; NULL when absent (hand-built schemas) */
+    char *json_name;
     pbw_schema *schema;
     uint32_t number;
     uint32_t packed;

@@ -183,10 +183,38 @@ impl Message {
         self.v[slot] = Some(value);
     }
 
-    /// Stores a value, converting it to the field's storage form.
+    /// Rejects a value the encoder would silently drop: a singular field
+    /// given to `push`, or a ref-kind field given a value of the wrong
+    /// shape (a number for a message, a sub-message of the wrong type or
+    /// schema). Numeric kinds keep the loose conversion in `coerce` (an
+    /// `I64` for an `int32` field).
+    fn check_value(&self, f: &Field, value: &Value) -> Result<()> {
+        match f.kind {
+            Kind::String | Kind::Bytes => {
+                if !matches!(value, Value::Bytes(_)) {
+                    return fail(format!("field {} wants bytes, got {value:?}", f.name));
+                }
+            }
+            Kind::Message | Kind::Group => match value {
+                Value::Msg(m)
+                    if Rc::ptr_eq(&m.schema, &self.schema) && Some(m.def) == f.msg_type => {}
+                _ => return fail(format!("field {} wants a message value", f.name)),
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Stores a value, converting it to the field's storage form. On a
+    /// repeated field it appends one element, like the C-backed tree's
+    /// `set_*` (see `push` for the spelling that says so).
     pub fn set(&mut self, name: &str, value: Value) -> Result<()> {
         let slot = self.field_slot(name)?;
+        if self.def().fields[slot].repeated {
+            return self.push(name, value);
+        }
         let f = &self.def().fields[slot];
+        self.check_value(f, &value)?;
         let value = coerce(f, value);
         self.set_slot(slot, value);
         Ok(())
@@ -196,6 +224,10 @@ impl Message {
     pub fn push(&mut self, name: &str, value: Value) -> Result<()> {
         let slot = self.field_slot(name)?;
         let f = &self.def().fields[slot];
+        if !f.repeated {
+            return fail(format!("field {} is not repeated; use set", f.name));
+        }
+        self.check_value(f, &value)?;
         let value = coerce(f, value);
         match &mut self.v[slot] {
             Some(Value::List(items)) => items.push(value),
@@ -238,9 +270,17 @@ impl Message {
     /// Replaces (or creates) a sub-message field and returns it for filling.
     pub fn set_message(&mut self, name: &str) -> Result<&mut Message> {
         let slot = self.field_slot(name)?;
-        let msg_type = self.def().fields[slot]
-            .msg_type
-            .ok_or_else(|| CoreError::new(format!("{name} is not a message field")))?;
+        let (msg_type, repeated) = {
+            let f = &self.def().fields[slot];
+            (
+                f.msg_type
+                    .ok_or_else(|| CoreError::new(format!("{name} is not a message field")))?,
+                f.repeated,
+            )
+        };
+        if repeated {
+            return fail(format!("field {name} is repeated; use push_message"));
+        }
         let sub = Message::new(Rc::clone(&self.schema), msg_type);
         self.set_slot(slot, Value::Msg(Box::new(sub)));
         match &mut self.v[slot] {
@@ -252,9 +292,17 @@ impl Message {
     /// Creates a new element of a repeated message field and returns it.
     pub fn push_message(&mut self, name: &str) -> Result<&mut Message> {
         let slot = self.field_slot(name)?;
-        let msg_type = self.def().fields[slot]
-            .msg_type
-            .ok_or_else(|| CoreError::new(format!("{name} is not a message field")))?;
+        let (msg_type, repeated) = {
+            let f = &self.def().fields[slot];
+            (
+                f.msg_type
+                    .ok_or_else(|| CoreError::new(format!("{name} is not a message field")))?,
+                f.repeated,
+            )
+        };
+        if !repeated {
+            return fail(format!("field {name} is not repeated; use set_message"));
+        }
         let sub = Value::Msg(Box::new(Message::new(Rc::clone(&self.schema), msg_type)));
         match &mut self.v[slot] {
             Some(Value::List(items)) => items.push(sub),

@@ -390,6 +390,132 @@ test('free() is safe twice and use after free throws', () => {
   next.free();
 });
 
+test('deep JS objects hit the nesting cap instead of the stack', () => {
+  // Built iteratively: 100 nested `next` levels (101 messages) is exactly
+  // what the wire decoder accepts, the 101st level is refused.
+  const nest = (levels) => {
+    let value = { n: 1 };
+    for (let i = 0; i < levels; i++) value = { next: value, n: 1 };
+    return value;
+  };
+  assert.strictEqual(node.decodeObject(node.encodeObject(nest(100))).n, 1);
+  assert.throws(() => node.encodeObject(nest(101)), /nesting limit/);
+  const message = node.newMessage();
+  assert.throws(() => message.set('next', nest(101)), /nesting limit/);
+  message.free();
+  // A cycle through a recursive type ends at the same cap, not in a hang.
+  const cyclic = { n: 1 };
+  cyclic.next = cyclic;
+  assert.throws(() => node.encodeObject(cyclic), /nesting limit/);
+});
+
+test('JS getters and sink callbacks cannot free or rewrite a live walk', () => {
+  // A getter that frees the message being set to: the free is refused while
+  // the set walk owns the tree, and the message stays usable afterwards.
+  const message = person.newMessage();
+  const inner = {};
+  Object.defineProperty(inner, 'tag', { enumerable: true,
+    get() { message.free(); return 'x'; } });
+  assert.throws(() => message.set('inner', inner), /operation in progress/);
+  message.set('name', 'still alive');
+  assert.strictEqual(message.get('name'), 'still alive');
+  message.free();
+
+  // The sink callback runs inside the core encoder's traversal: freeing or
+  // mutating the message from it is refused the same way.
+  const streamed = person.newMessage();
+  streamed.set('name', 'alice');
+  assert.throws(() => streamed.encodeSink(() => { streamed.free();
+    return true; }), /operation in progress/);
+  assert.throws(() => streamed.encodeSink(() => { streamed.set('id', 1);
+    return true; }), /operation in progress/);
+  // A non-boolean sink return is refused loudly: it used to fail inside
+  // napi_get_value_bool with no pending exception, so the addon returned
+  // NULL and JS saw a silently truncated stream report success.
+  assert.throws(() => streamed.encodeSink(() => {}), /must return a boolean/);
+  assert.throws(() => streamed.encodeSink(() => 0), /must return a boolean/);
+  assert.strictEqual(streamed.get('name'), 'alice');
+  streamed.free();
+
+  // A getter reentering encodeObject on the same type would reset the arena
+  // holding the outer walk's tree: refused, and the outer encode is intact.
+  const plain = {};
+  let reentrant = null;
+  Object.defineProperty(plain, 'name', { enumerable: true,
+    get() {
+      try { person.encodeObject({ name: 'inner' }); }
+      catch (e) { reentrant = e; }
+      return 'alice';
+    } });
+  plain.id = 7;
+  assert.deepStrictEqual(person.decodeObject(person.encodeObject(plain)),
+                         { name: 'alice', id: 7 });
+  assert.match(reentrant.message, /reentrant encode/);
+});
+
+test('handles of the wrong kind and NUL-bearing names are refused', () => {
+  // Swapping the wrapped handles behind the JS objects must not reinterpret
+  // one handle's memory as another's.
+  const message = person.newMessage();
+  const saved = person._handle;
+  person._handle = message._handle;
+  try {
+    assert.throws(() => person.newMessage(), /descriptor handle/);
+  } finally {
+    person._handle = saved;
+  }
+  const savedMessage = message._handle;
+  message._handle = saved;
+  try {
+    assert.throws(() => message.get('name'), /message handle/);
+  } finally {
+    message._handle = savedMessage;
+  }
+  message.free();
+
+  // A NUL in a JS name stops at the NUL in C-string APIs: refuse it instead
+  // of silently acting on the prefix ('name\0evil' must not set 'name').
+  const fresh = person.newMessage();
+  assert.throws(() => fresh.set('name\0evil', 'bob'), /NUL/);
+  assert.strictEqual(fresh.get('name'), undefined);
+  assert.throws(() => fresh.get('name\0evil'), /NUL/);
+  assert.throws(() => schema.message('demo.Person\0x'), /NUL/);
+  fresh.free();
+});
+
+test('a detached Buffer is refused instead of read as empty', () => {
+  // napi_get_buffer_info reports a detached Buffer as len 0 with a NULL
+  // pointer: without the check, decodeObject(detached) returned {} and a
+  // detached bytes value encoded as empty.
+  const backing = new ArrayBuffer(3);
+  const detached = Buffer.from(backing);
+  backing.transfer();
+  assert.throws(() => person.decodeObject(detached), /Buffer/);
+  const message = person.newMessage();
+  assert.throws(() => message.set('blob', detached), /blob/);
+  message.free();
+  // A genuinely empty Buffer still decodes and encodes.
+  assert.deepStrictEqual(person.decodeObject(Buffer.alloc(0)), {});
+  assert.deepStrictEqual(person.decodeObject(Buffer.from(new ArrayBuffer(0))), {});
+  // A detached slice array (the wire view's index) reads as an empty
+  // message: get() must refuse it instead of reporting fields absent.
+  const decoded = person.decode(person.encodeObject({ name: 'alice' }));
+  decoded._slices.buffer.transfer();
+  assert.throws(() => decoded.get('name'), /slice array/);
+  assert.strictEqual(person.decode(Buffer.alloc(0)).get('name'), undefined);
+});
+
+test('32-bit integer fields refuse fractions and out-of-range values', () => {
+  // napi_get_value_int32 would truncate 3.7 to 3, wrap 2^31 to INT32_MIN and
+  // turn NaN into 0; the binding refuses them like the 64-bit path does.
+  for (const bad of [3.7, 2147483648, -2147483649, NaN, Infinity, 5n]) {
+    assert.throws(() => person.encodeObject({ id: bad }),
+                  /id: value does not match the field type/, String(bad));
+  }
+  assert.deepStrictEqual(person.decodeObject(person.encodeObject({ id: -3 })),
+                         { id: -3 });
+});
+
 test('oneof: the last member on the wire is the one that reads back', () => {
   const wire = one.encode(ONE_VALUES);
   const decoded = one.decode(wire);

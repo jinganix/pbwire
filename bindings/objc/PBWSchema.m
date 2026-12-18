@@ -13,7 +13,14 @@ NSString *const PBWErrorDomain = @"PBWErrorDomain";
 
 + (nullable instancetype)schemaFromFile:(NSString *)path error:(NSError **)error
 {
-    NSData *data = [NSData dataWithContentsOfFile:path options:0 error:error];
+    NSData *data;
+
+    /* dataWithContentsOfFile:nil raises instead of returning an error. */
+    if (path == nil) {
+        PBWSetError(error, PBW_ERR_INVALID, nil);
+        return nil;
+    }
+    data = [NSData dataWithContentsOfFile:path options:0 error:error];
 
     if (data == nil) {
         return nil; /* Foundation's file error is the useful one here. */
@@ -58,7 +65,9 @@ NSString *const PBWErrorDomain = @"PBWErrorDomain";
     const pbw_descriptor *descriptor;
     const char *utf8 = name.UTF8String;
 
-    if (utf8 == NULL) {
+    /* An interior NUL would truncate the lookup into a different name. */
+    if (utf8 == NULL || name == nil ||
+        [name rangeOfString:@"\0"].location != NSNotFound) {
         return nil;
     }
     descriptor = pbw_schema_find(_schema, utf8);
@@ -90,7 +99,11 @@ NSString *const PBWErrorDomain = @"PBWErrorDomain";
 {
     const char *utf8 = service.UTF8String;
 
-    return utf8 != NULL ? pbw_schema_service_find(_schema, utf8) : NULL;
+    if (utf8 == NULL || service == nil ||
+        [service rangeOfString:@"\0"].location != NSNotFound) {
+        return NULL;
+    }
+    return pbw_schema_service_find(_schema, utf8);
 }
 
 - (nullable NSArray<NSString *> *)methodNamesForService:(NSString *)service
@@ -122,7 +135,8 @@ NSString *const PBWErrorDomain = @"PBWErrorDomain";
     const pbw_service *svc = [self serviceForName:service];
     const char *utf8 = method.UTF8String;
 
-    if (svc == NULL || utf8 == NULL) {
+    if (svc == NULL || utf8 == NULL || method == nil ||
+        [method rangeOfString:@"\0"].location != NSNotFound) {
         return NULL;
     }
     return pbw_service_method_find(svc, utf8);

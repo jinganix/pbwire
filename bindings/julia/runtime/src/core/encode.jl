@@ -5,12 +5,15 @@
 # included), so a decode/encode round trip is byte-exact.
 
 # One workspace buffer per task: an encode pays no allocation but the result
-# copy. Not re-entrant; the core is one-thread-per-message by contract.
-const _WORKSPACE = Writer()
+# copy. Task-local (not a plain global, which concurrent encodes on several
+# threads would race on). Encode has no callbacks or yield points, so a
+# same-task re-entry cannot interleave with an in-flight encode either.
+const _writer_key = :pbwire_core_encode_writer
+_workspace() = get!(Writer, task_local_storage(), _writer_key)
 
 """Encodes a tree; a tree that came from `decode` re-emits byte-exactly."""
 function encode(m::Message)
-    w = _WORKSPACE
+    w = _workspace()
     reset!(w)
     encode_into(m, w, 0)
     return Vector{UInt8}(@view w.b[1:(w.pos - 1)])

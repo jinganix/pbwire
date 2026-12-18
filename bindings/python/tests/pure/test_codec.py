@@ -104,6 +104,16 @@ def test_unknown_retention_order():
     assert scalars.encode(msg) == i32 + unknown_a + unknown_b
 
 
+def test_closed_enum_unknown_is_unknown_field():
+    scalars = _load("matrix2.desc", "structtest.Scalars2")
+    # id (required) = 1, then shade (closed proto2 enum) = 9 (undeclared).
+    wire_bytes = b"\x08\x01\x40\x09"
+    msg = scalars.decode(wire_bytes)
+    assert scalars.get_field(msg, "shade") is None
+    assert msg.unknown == [b"\x40\x09"]
+    assert scalars.encode(msg) == wire_bytes
+
+
 def test_wrong_wire_type_is_unknown():
     scalars = _load("matrix3.desc", "structtest.Scalars3")
     # i32 is a varint field; a LEN occurrence must be retained, not parsed.
@@ -246,6 +256,34 @@ def test_required_and_limits():
         raise AssertionError("accepted 400 nested groups")
 
 
+def test_encode_is_thread_safe():
+    # Each encode writes into its own buffer: a shared workspace writer
+    # produced garbled bytes when threads encoded at the same time.
+    import threading
+
+    scalars = _load("matrix3.desc", "structtest.Scalars3")
+
+    def make(i):
+        return {"i32": i, "str": "x" * 5000, "nums": list(range(2000)),
+                "tags": ["t%d" % i] * 500}
+
+    expected = [scalars.encode_object(make(i)) for i in range(4)]
+    bad = []
+
+    def worker(i):
+        for _ in range(10):
+            if scalars.encode_object(make(i)) != expected[i]:
+                bad.append(i)
+                return
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not bad, "concurrent encodes corrupted each other's bytes: %r" % bad
+
+
 def test_descriptor_gate_still_passes():
     # The Stage 1 gate file is part of this suite: keep one call here so a
     # break in the descriptor reader fails the codec run too.
@@ -255,9 +293,11 @@ def test_descriptor_gate_still_passes():
 
 TESTS = [
     test_reference_bytes, test_matrix3_dict_bytes, test_unknown_retention_order,
+    test_closed_enum_unknown_is_unknown_field,
     test_wrong_wire_type_is_unknown, test_packed_and_unpacked,
     test_oneof_last_wins, test_presence, test_bounded_reads, test_groups,
-    test_utf8, test_required_and_limits, test_descriptor_gate_still_passes,
+    test_utf8, test_required_and_limits, test_encode_is_thread_safe,
+    test_descriptor_gate_still_passes,
 ]
 
 

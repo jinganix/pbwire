@@ -105,6 +105,16 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
+/// A C string borrowed for the caller's borrow: NULL (which the C getters
+/// return for a null handle) reads as empty instead of dereferencing it.
+fn cstr_ref<'a>(ptr: *const c_char) -> &'a str {
+    if ptr.is_null() {
+        ""
+    } else {
+        unsafe { CStr::from_ptr(ptr) }.to_str().unwrap_or("")
+    }
+}
+
 fn cstr(ptr: *const c_char) -> String {
     if ptr.is_null() {
         String::new()
@@ -172,9 +182,13 @@ impl Schema {
         })?;
         let desc = unsafe { ffi::pbw_schema_find(self.ptr.as_ptr(), name.as_ptr()) };
         match NonNull::new(desc) {
-            Some(desc) => Ok(Type {
+            Some(desc) if unsafe { ffi::pbw_descriptor_is_enum(desc.as_ptr()) } == 0 => Ok(Type {
                 desc,
                 _schema: PhantomData,
+            }),
+            Some(_) => Err(Error {
+                status: -1,
+                message: format!("{full_name} is an enum, not a message"),
             }),
             None => Err(Error {
                 status: -1,
@@ -290,9 +304,7 @@ pub struct Service<'s> {
 
 impl Service<'_> {
     pub fn name(&self) -> &str {
-        unsafe { CStr::from_ptr(ffi::pbw_service_name(self.ptr.as_ptr())) }
-            .to_str()
-            .unwrap_or("")
+        cstr_ref(unsafe { ffi::pbw_service_name(self.ptr.as_ptr()) })
     }
 
     pub fn method_count(&self) -> usize {
@@ -337,23 +349,17 @@ pub struct Method<'s> {
 
 impl Method<'_> {
     pub fn name(&self) -> &str {
-        unsafe { CStr::from_ptr(ffi::pbw_method_name(self.ptr.as_ptr())) }
-            .to_str()
-            .unwrap_or("")
+        cstr_ref(unsafe { ffi::pbw_method_name(self.ptr.as_ptr()) })
     }
 
     /// Fully qualified input message name, without the leading dot.
     pub fn input_type(&self) -> &str {
-        unsafe { CStr::from_ptr(ffi::pbw_method_input_type(self.ptr.as_ptr())) }
-            .to_str()
-            .unwrap_or("")
+        cstr_ref(unsafe { ffi::pbw_method_input_type(self.ptr.as_ptr()) })
     }
 
     /// Fully qualified output message name, without the leading dot.
     pub fn output_type(&self) -> &str {
-        unsafe { CStr::from_ptr(ffi::pbw_method_output_type(self.ptr.as_ptr())) }
-            .to_str()
-            .unwrap_or("")
+        cstr_ref(unsafe { ffi::pbw_method_output_type(self.ptr.as_ptr()) })
     }
 
     pub fn client_streaming(&self) -> bool {
@@ -373,9 +379,7 @@ pub struct Type<'s> {
 
 impl<'s> Type<'s> {
     pub fn name(&self) -> &str {
-        unsafe { CStr::from_ptr(ffi::pbw_descriptor_name(self.desc.as_ptr())) }
-            .to_str()
-            .unwrap_or("")
+        cstr_ref(unsafe { ffi::pbw_descriptor_name(self.desc.as_ptr()) })
     }
 
     /// Resolves a field once; reuse the handle in hot loops.
@@ -650,6 +654,9 @@ impl<'s> Type<'s> {
         where
             F: FnMut(VisitField<'_>) -> Result<()>,
         {
+            if value.is_null() || ud.is_null() {
+                return ffi::PBW_ERR_INVALID;
+            }
             let cb = unsafe { &mut *(ud as *mut F) };
             let field = NonNull::new(field as *mut ffi::pbw_field).map(|ptr| Field {
                 ptr,
@@ -718,9 +725,7 @@ impl Field<'_> {
     }
 
     pub fn name(&self) -> &str {
-        unsafe { CStr::from_ptr(ffi::pbw_field_name(self.as_const())) }
-            .to_str()
-            .unwrap_or("")
+        cstr_ref(unsafe { ffi::pbw_field_name(self.as_const()) })
     }
 
     /// `pbw_type`: `PBW_TYPE_INT32`, `PBW_TYPE_MESSAGE`, ...
@@ -761,17 +766,13 @@ impl Message<'_> {
         self.store(field, unsafe { ffi::pbw_value_new_double(value) })
     }
 
-    /// Sets a string field.
-    ///
-    /// # Panics
-    ///
-    /// Panics when `value` contains a NUL byte: the C ABI takes a
-    /// NUL-terminated `const char *` for strings. protobuf strings may legally
-    /// contain one, so use [`Message::set_bytes`] for those (a string field
-    /// accepts a bytes value).
+    /// Sets a string field. The bytes go through the length-delimited value
+    /// constructor, so a NUL byte inside the string is stored (and encoded)
+    /// like any other: protobuf strings may legally contain one.
     pub fn set_str(&mut self, field: Field<'_>, value: &str) -> &mut Self {
-        let text = CString::new(value).expect("set_str: string contains a NUL byte (use set_bytes)");
-        self.store(field, unsafe { ffi::pbw_value_new_string(text.as_ptr()) })
+        self.store(field, unsafe {
+            ffi::pbw_value_new_bytes(value.as_ptr().cast(), value.len())
+        })
     }
 
     pub fn set_bytes(&mut self, field: Field<'_>, value: &[u8]) -> &mut Self {
@@ -850,12 +851,7 @@ impl Message<'_> {
     }
 
     pub fn get_str(&self, field: Field<'_>) -> Option<&str> {
-        let value = self.value(field)?;
-        let ptr = unsafe { ffi::pbw_value_get_string(value.ptr.as_ptr()) };
-        if ptr.is_null() {
-            return None;
-        }
-        unsafe { CStr::from_ptr(ptr) }.to_str().ok()
+        self.value(field)?.as_str()
     }
 
     pub fn get_bytes(&self, field: Field<'_>) -> Option<&[u8]> {
@@ -1153,11 +1149,15 @@ impl<'a> Value<'a> {
     }
 
     pub fn as_str(&self) -> Option<&'a str> {
-        let ptr = unsafe { ffi::pbw_value_get_string(self.ptr.as_ptr()) };
+        // Length-delimited, not pbw_value_get_string: the C string stops at
+        // an embedded NUL (and would call a payload past one valid), where
+        // the bytes form is the whole payload, validated as a whole.
+        let mut len = 0usize;
+        let ptr = unsafe { ffi::pbw_value_get_bytes(self.ptr.as_ptr(), &mut len) };
         if ptr.is_null() {
             return None;
         }
-        unsafe { CStr::from_ptr(ptr) }.to_str().ok()
+        std::str::from_utf8(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) }).ok()
     }
 
     pub fn as_bytes(&self) -> Option<&'a [u8]> {
@@ -1692,5 +1692,24 @@ unsafe fn enum_default(field: *const ffi::pbw_field, kind: Kind) -> i32 {
     if text.is_null() {
         return 0;
     }
-    cstr(text).trim().parse().unwrap_or(0)
+    let owned = cstr(text);
+    let text = owned.trim();
+    if let Ok(number) = text.parse::<i32>() {
+        return number;
+    }
+    // A descriptor set spells an enum default by value name (`SHADE_NEG`),
+    // not by number, so resolve it against the enum type.
+    let enum_desc = unsafe { ffi::pbw_field_message_type(field) };
+    if enum_desc.is_null() {
+        return 0;
+    }
+    let Ok(name) = CString::new(text) else {
+        return 0;
+    };
+    let mut number = 0i32;
+    if unsafe { ffi::pbw_enum_find_value(enum_desc, name.as_ptr(), &mut number) } != 0 {
+        number
+    } else {
+        0
+    }
 }

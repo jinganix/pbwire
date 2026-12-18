@@ -10,7 +10,7 @@
 //! `bindings/python/pure/descriptor.py` (itself the twin of
 //! `bindings/node/lib/core/descriptor.ts` and `bindings/java/runtime/Proto.java`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::wire::{
     fail, fail_status, tag_bytes, CoreError, Reader, Result, Tag, MAX_DEPTH, WT_LEN, WT_VARINT,
@@ -598,8 +598,11 @@ fn parse_field(b: &[u8], off: usize, len: usize) -> Result<PField> {
             r.skip(wt)?;
         }
     }
-    if f.name.is_none() || f.type_ == 0 || f.number == 0 {
-        return fail("field without name/type/number");
+    if f.name.is_none() || f.type_ == 0 || !(1..=536_870_911).contains(&f.number) {
+        // 536870911 (2^29 - 1) is protobuf's max field number, the same bound
+        // the C core enforces: past it the tag needs more than the five bytes
+        // a u32 tag holds (and a negative number wraps to near u32::MAX).
+        return fail(format!("field without name/type or bad number {}", f.number));
     }
     if !(T_DOUBLE..=T_SINT64).contains(&f.type_) {
         return fail(format!("bad field type {}", f.type_));
@@ -712,11 +715,16 @@ impl Linker {
         }
         for e in &mut m.extensions {
             self.link_field(e, scope, proto3, file_utf8, None)?;
+            // The extension's global name is qualified by its declaring
+            // message (`full`), not by m's parent scope: two holders may
+            // declare same-named extensions of one extendee (the
+            // conformance MessageSetCorrect does), and only the declaring
+            // message tells them apart.
             e.full_name = e.name.as_ref().map(|n| {
-                if scope.is_empty() {
+                if full.is_empty() {
                     n.clone()
                 } else {
-                    format!("{scope}.{n}")
+                    format!("{full}.{n}")
                 }
             });
         }
@@ -742,6 +750,16 @@ impl Linker {
                 }
                 f.oneof = Some(f.oneof_index as usize);
             }
+        }
+        if (f.type_ == T_MESSAGE || f.type_ == T_GROUP || f.type_ == T_ENUM)
+            && f.type_name.is_none()
+        {
+            // The C core rejects these at link time; accepting one here would
+            // leave msg_type unset and panic on the first wire occurrence.
+            return fail(format!(
+                "field {} needs a type name",
+                f.name.clone().unwrap_or_default()
+            ));
         }
         if (f.type_ == T_MESSAGE || f.type_ == T_GROUP) && f.type_name.is_some() {
             let name = f.type_name.clone().unwrap_or_default();
@@ -1033,10 +1051,26 @@ fn build_field(f: &PField, oneofs: &mut HashMap<usize, usize>) -> Result<Field> 
 }
 
 fn finish_def(d: &mut MsgDef, mut fields: Vec<Field>, oneofs: &HashMap<usize, usize>,
-              oneof_names: &[String]) {
+              oneof_names: &[String]) -> Result<()> {
     // Stable sort by field number: the slots decode into are field-number
     // ordered, like the C core's table.
     fields.sort_by_key(|f| f.number);
+    // The C core rejects duplicate field numbers and names at load
+    // (ds_add_field): two fields sharing a number would decode into two
+    // slots and encode twice, and a repeated name would shadow the first
+    // in by_name. Extensions key on their global name: same short-named
+    // extensions from different declaring scopes are distinct fields of
+    // the extendee and must not collide here.
+    let mut seen_names = HashSet::new();
+    for (i, f) in fields.iter().enumerate() {
+        if i > 0 && fields[i - 1].number == f.number {
+            return fail(format!("duplicate field number {}.{}", d.full_name, f.number));
+        }
+        let key = f.full_name.as_deref().unwrap_or(&f.name);
+        if !seen_names.insert(key) {
+            return fail(format!("duplicate field name {}.{}", d.full_name, f.name));
+        }
+    }
     let mut max_number = 0u32;
     let mut has_required = false;
     for f in &fields {
@@ -1069,6 +1103,7 @@ fn finish_def(d: &mut MsgDef, mut fields: Vec<Field>, oneofs: &HashMap<usize, us
     d.oneof_by_name = oneof_by_name;
     d.oneof_count = d.oneof_count.max(oneofs.len());
     d.fields = fields;
+    Ok(())
 }
 
 fn build_def(schema: &mut CoreSchema, m: &PMessage, depth: u32) -> Result<()> {
@@ -1086,7 +1121,7 @@ fn build_def(schema: &mut CoreSchema, m: &PMessage, depth: u32) -> Result<()> {
         d.full_name = m.full_name.clone();
         d.reserved_names = m.reserved_names.clone();
         d.map_entry = m.map_entry;
-        finish_def(d, fields, &oneofs, &names);
+        finish_def(d, fields, &oneofs, &names)?;
     }
     for n in &m.nested {
         build_def(schema, n, depth + 1)?;
@@ -1109,7 +1144,7 @@ fn attach_extension(schema: &mut CoreSchema, e: &PField) -> Result<()> {
     fields.push(s);
     let oneof_by_name = std::mem::take(&mut schema.messages[idx].oneof_by_name);
     let count = schema.messages[idx].oneof_count;
-    finish_def(&mut schema.messages[idx], fields, &HashMap::new(), &[]);
+    finish_def(&mut schema.messages[idx], fields, &HashMap::new(), &[])?;
     schema.messages[idx].oneof_by_name = oneof_by_name; // extensions are never in a oneof
     schema.messages[idx].oneof_count = count;
     Ok(())

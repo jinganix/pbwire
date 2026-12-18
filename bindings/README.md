@@ -41,10 +41,14 @@ anything else:
   the set ships as a sidecar file or is embedded in the binary is a deployment
   choice — the loader takes bytes either way (see the
   [FAQ](../docs/faq.md#do-i-have-to-recompile-when-a-proto-changes)).
-- **FFI hosts get the descriptor set and nothing else.** Node and
+- **FFI hosts get the descriptor set, not a plugin.** Node and
   Objective-C call the C ABI directly and load a `FileDescriptorSet` at run
-  time, so neither of them carries a plugin, generated code or a second wire
-  implementation. The C core owns the format; the binding owns the ergonomics.
+  time, so neither of them carries a plugin or a second wire implementation.
+  The C core owns the format; the binding owns the ergonomics. Objective-C
+  also compiles the optional `PBWGen_*` model that `codegen` emits — typed
+  properties over the same `PBWMessage` tree, and the arm its published row
+  quotes — but that is generated ergonomics, not a plugin in the runtime and
+  not a second codec.
   This is also the cheapest way to add a language.
 - **Java is a pure-Java codec, not an FFI host.** It parses the same
   `FileDescriptorSet` with its own reader and owns its wire code in Java
@@ -125,6 +129,14 @@ headline.
 | `shim` | C reads and writes the host's own memory through a layout/offset table; one crossing per op, no intermediate tree | is a boundary worth paying for at all |
 | `core` | the C core ported to the host language: value tree plus wire engine plus skip/group/unknown/validation, native object in and out | can the host language replace the C core for this binding |
 | `proxy` | the prebuilt task: re-encode a held handle, decode-and-free with no materialization | what the proxy/transcoder task costs; published, never the headline |
+
+Two bindings publish a generated-model spelling of the full task rather than a
+`shim`/`core` row: the `gen` arm on Objective-C (the `codegen` `PBWGen_*`
+model over the same `PBWMessage` tree) and the `builder` arm on Clojure (the
+generated Builder-mirror model over the Java runtime). Both build a fresh
+native object per iteration, exactly like the `tree` arm, and they are the
+headline because their baselines are generated code that also builds one; the
+ARC `tree` and the mutable `core` stay in the same run as labeled references.
 
 The uniform contract, per binding:
 
@@ -289,7 +301,7 @@ throughput against the official runtime, copied from
 | Java | JNI glue, or protobuf-java re-deriving sizes before every write | pure-Java codec: columnar values, lazy decode, `Unsafe` stores (no JNI, no native lib, no generator) | 1.00x / 0.84x `core` (generated model, vs protobuf-java) |
 | Kotlin | official Kotlin is Kotlin over protobuf-java | reuses the Java runtime, adds a DSL | 27.74x / 0.77x `core` (vs protobuf-kotlin) |
 | Node | jspb resolves a code/type table per field and hands every repeated element to a closure | N-API addon (node headers only), reusable buffer, wire view for decoded messages; the native-object path is one addon call that walks the JS object in C | 0.19x / 0.14x `shim` (vs protobufjs) |
-| Objective-C | the ObjC runtime allocates and copies per field | ARC wrapper: the encoder's buffer is handed to `NSData` with no copy | 0.97x / 1.16x (vs protobuf-objc; single native path, fresh build per iteration) |
+| Objective-C | the ObjC runtime allocates and copies per field | ARC wrapper over the C ABI (its encoder's buffer is handed to `NSData` with no copy), plus the generated `PBWGen_*` model for typed access | 0.98x / 0.33x `gen` (vs protobuf-objc; fresh typed build; ARC `tree` reference 0.94x / 1.06x at 74 KB) |
 | PHP | the official runtime is pure PHP, all per-field bookkeeping in the interpreter | native C extension over the core (`ext-ffi` wrapper without a compiler); the native-object path is one extension entry that walks the PHP array in C | 2.94x / 2.81x `shim` (vs the C ext) |
 | Dart | a pure-Dart field loop dominates, and the per-field walk is what the native task pays | `dart:ffi` plus the core's arena; the native-object path is one FFI call that reads the flat `<Message>Layout` in place (`bindings/dart/native/`); the pure-Dart `core` is the portable path for hosts without a C library | 1.82x / 4.84x `shim` (vs protobuf-dart) |
 | Rust | rust-protobuf generated codecs | links `libpbwire.a` statically behind a safe wrapper | 2.02x / 1.86x `shim` vs prost |
@@ -302,7 +314,7 @@ throughput against the official runtime, copied from
 | Elixir | `elixir-protobuf` is pure Elixir, every field through the interpreter | struct↔tuple translation over the shared NIF (no C of its own) | 2.98x / 1.91x (vs elixir-protobuf) |
 | Zig | `zig-protobuf` codegen per message, fragmented across forks | `@cImport`-free static link (`translate-c` + `libpbwire.a` compiled in); the generated `extern struct` mirror is read in place by the C struct codec, one call per op; a pure-Zig `core` port behind `-Dcore=true` is the no-C-source build | 1.84x / 1.47x `shim` (vs zig-protobuf) |
 | F# | .NET protobuf means C# SDK style even in F# code | facade over the C# project (`ProjectReference`, same P/Invoke core and the same one-call C reader) | 1.31x / 0.91x `shim` (vs Google.Protobuf) |
-| Clojure | protobuf-java interop per message, maps materialized per field | mutable-message fast path over the Java runtime (maps stay for convenience) | 0.26x / 0.74x (vs protobuf-java; mutable-message fast path; 0.05x encode at 136 B) |
+| Clojure | protobuf-java interop per message, maps materialized per field | generated Builder-mirror model over the Java runtime (positional `fill-!`, `add-all-*` for repeated scalars); the mutable `core` and persistent maps stay for convenience | 0.63x / 0.71x `builder` (vs protobuf-java; fresh generated-model build; mutable `core` reference 0.26x / 0.63x at 74 KB, 0.05x encode at 136 B) |
 | Julia | `ProtoBuf.jl` is pure Julia, per-field interpreter overhead | `dlopen` + `ccall` FFI host (`FileDescriptorSet` at run time, `Dict` boundary); the generated layout image is read in place by a C-side reader (`bindings/julia/native/`), one `ccall` per op; the pure-Julia `core` (`runtime/src/core/`) is the no-native arm | 22.35x / 1.08x `shim` (vs ProtoBuf.jl) |
 | R | `RProtoBuf` binds the C++ runtime per message | C extension over the core (`.Call`, named lists in/out, statically linked) | 19.28x / 57.00x `shim` (vs RProtoBuf) |
 | Lua | game servers hand tables to `pbc`/`lua-protobuf`, each with its own schema story | C module over the core: one-entry table encode/decode plus a builder tree for mutation | 0.98x (tie) / 1.47x `shim` (vs lua-protobuf; native-object, one C entry per op) |
@@ -313,7 +325,11 @@ which is why the at-a-glance table in
 [BENCHMARKS.md](../BENCHMARKS.md#at-a-glance-every-binding-one-tier) puts them
 side by side with the absolute MB/s.
 
-Header ratios quote the native-object row (host data in, host data out): what a user of the shipped path pays.
+Header ratios quote the native-object row (host data in, host data out) of the
+arm that binding publishes: what a user of the shipped path pays. That is the
+generated model on Objective-C (`gen`) and Clojure (`builder`); there the ARC
+`tree` and the mutable `core` are labeled references in the same run, never
+the headline.
 
 Go-parity close (2026-11-22, issue 41 plan): every binding with a `pbench/`
 re-times its `tree` arm as the full task -- fresh native object per iteration,
@@ -340,7 +356,7 @@ the three mental-model shifts plus one row per language.
 | Java | `FileDescriptorSet` at run time, own pure-Java reader (JDK 17+) | ✅ | no JNI, no C glue, no generator, no native library; binary + JSON + text conformance testee |
 | Ruby | `FileDescriptorSet` at run time, a C extension linked against the core | ✅ | no gems, no generator; binary + JSON + text conformance testee |
 | Node | `FileDescriptorSet` at run time, hand-written N-API addon | ✅ | no npm deps, node headers only |
-| Objective-C | `FileDescriptorSet` at run time, ARC wrapper over the C API | ✅ | Foundation only, no codegen |
+| Objective-C | `FileDescriptorSet` at run time, ARC wrapper over the C API; `codegen` optionally emits typed `PBWGen_*` models over that tree | ✅ | Foundation only, the runtime needs no plugin; the generated model is the published benchmark arm |
 | Kotlin | the Java binding's runtime: `FileDescriptorSet` at run time, one Java runtime for both | ✅ | four DSL helpers, no second codec; JSON/text/delimited arrive with the Java runtime |
 | PHP | `Pbwire\Schema::fromFile` on a `FileDescriptorSet`, native C extension or `ext-ffi` | ✅ | no composer; the C extension needs only its `.so`; `Type::encodeArray`/`decodeArray` are the native-array entry |
 | Dart | `Schema.load` on a `FileDescriptorSet`, `dart:ffi` | ✅ | `package:ffi` only (malloc, strings) |
@@ -361,9 +377,9 @@ fields plus `encode`/`decode` over that binding's codec. C keeps its own
 generator (it is ahead-of-time compiled); Go's models are refreshed by
 `make codegen` like every other language; Erlang keeps gpb; Elixir keeps
 `elixir-protobuf` (which is also what its `codegen` emitter emits). Every
-other binding — including Swift, Zig, Scala, F#, Clojure, Julia and R — has a
-`codegen` emitter whose output is committed under `tests/gen` and
-`examples/gen`. Embedded needs no emitter: it encodes and decodes through
+other binding — including Objective-C, Swift, Zig, Scala, F#, Clojure, Julia
+and R — has a `codegen` emitter whose output is committed under `tests/gen`
+and `examples/gen`. Embedded needs no emitter: it encodes and decodes through
 the existing dynamic API (`pbw_encode_to`/`pbw_decode_ctx`) with no generated
 types of its own.
 

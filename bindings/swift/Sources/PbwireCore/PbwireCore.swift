@@ -53,6 +53,15 @@ public final class Schema: @unchecked Sendable {
     /// Capped at 1 MiB by default, like the C core; an explicit `Limits()`
     /// stays uncapped for trusted input.
     public convenience init(contentsOfFile path: String, limits: Limits = Limits.schemaDefaults) throws {
+        // Enforce the byte cap against the file size before reading it whole:
+        // `contents(atPath:)` on an oversized file would allocate first and
+        // only then hit the limit in `loadSchema`.
+        if limits.maxBytes != 0,
+            let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+            let size = attrs[.size] as? NSNumber
+        {
+            try limits.checkBytes(Int(clamping: size.int64Value), "descriptor set")
+        }
         let data = FileManager.default.contents(atPath: path)
         guard let data else {
             throw CoreError("\(path): cannot read the descriptor set")

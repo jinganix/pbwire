@@ -232,6 +232,20 @@ codec_tests(data::AbstractString = CORE_FIXTURES) = begin
     framed = UInt8[0xaa; bin; 0xbb]
     check(encode(decode_slice(scalars, framed, 2, length(bin))) == bin,
         "decode_slice reads one body slice of a larger buffer")
+    # Bounds are caller-supplied: past-the-end, offset 0 and negative lengths
+    # fail as CoreError (the readers index with @inbounds; a negative length
+    # otherwise decodes silently as an empty message).
+    check(status_of(() -> decode_slice(scalars, framed, 0, 2)) !== nothing,
+        "decode_slice rejects offset 0")
+    check(status_of(() -> decode_slice(scalars, framed, 2, -1)) !== nothing,
+        "decode_slice rejects a negative length")
+    check(status_of(() -> decode_slice(scalars, framed, length(framed), 3)) !== nothing,
+        "decode_slice rejects a slice past the end")
+    check(isempty(encode(decode_slice(
+            scalars, framed, length(framed) + 1, 0))),
+        "decode_slice accepts an empty slice at the end")
+    check(status_of(() -> decode_slice(scalars, framed, typemax(Int), 2)) !== nothing,
+        "decode_slice rejects an offset that would overflow the bound")
     bm = new_message(scalars)
     set_int!(bm, "flag", 1) # a bool field through the integer setter
     check(encode(bm) == UInt8[0x68, 0x01], "a bool set through set_int! is true")
@@ -248,6 +262,27 @@ codec_tests(data::AbstractString = CORE_FIXTURES) = begin
         "rawPayload returns the payload bytes")
     check(get_string(rm, "str") == "hello",
         "materializing the slice reads the value")
+    check(at(rm, "nums", 2) == -5, "at reads a repeated element")
+    check(at(rm, "nums", 0) === nothing && at(rm, "nums", 99) === nothing,
+        "at out of range is nothing, not a BoundsError")
+
+    # Concurrent encodes must not share the workspace buffer: with more
+    # than one thread this races (and corrupts/errors) on a global Writer;
+    # serially it is a smoke pass over the same code path.
+    cmsgs = [begin
+                 mm = new_message(scalars)
+                 set_bytes!(mm, "str", Vector{UInt8}("thread-$t-"^40))
+                 set_int!(mm, "i32", t)
+                 mm
+             end for t in 1:8]
+    cwants = [encode(mm) for mm in cmsgs]
+    cbad = fill(false, 8)
+    Base.Threads.@threads for t in 1:8
+        for _ in 1:300
+            encode(cmsgs[t]) == cwants[t] || (cbad[t] = true)
+        end
+    end
+    check(!any(cbad), "concurrent encodes are byte-exact (task-local workspace)")
 
     return checks, failures
 end

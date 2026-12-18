@@ -489,9 +489,21 @@ main(void)
             CHECK(len == ref_len && memcmp(wire, ref_bytes, len) == 0);
         }
         /* Re-opening the live box is refused and leaks nothing; reset rewinds
-         * the same block instead of releasing it. */
-        CHECK_STATUS(pbwe_open_mem(&mem_box, desc_bytes, desc_len, pool, pool_len, NULL),
-                     PBW_ERR_INVALID);
+         * the same block instead of releasing it. The refusal must also
+         * change nothing: pbw_ctx_new_mem memsets its header in place, so
+         * validating after creating the context would reset the live arena
+         * (used drops to 0) even though the open was rejected. */
+        CHECK_OK(pbwe_decode_desc(&mem_box, mem_desc, ref_bytes, ref_len, &msg));
+        {
+            size_t used_before = pbw_ctx_used(mem_box.ctx);
+
+            CHECK(used_before > 0);
+            CHECK_STATUS(pbwe_open_mem(&mem_box, desc_bytes, desc_len, pool, pool_len, NULL),
+                         PBW_ERR_INVALID);
+            CHECK(pbw_ctx_used(mem_box.ctx) == used_before);
+            CHECK_OK(pbwe_encode(msg, wire, sizeof(wire), &len));
+            CHECK(len == ref_len && memcmp(wire, ref_bytes, len) == 0);
+        }
         pbwe_reset(&mem_box);
         CHECK(pbw_ctx_used(mem_box.ctx) == 0);
         /* Encode-only firmware builds in the caller block too. */
@@ -521,6 +533,27 @@ main(void)
         /* A block too small for the pinned frame fails with NOMEM (no growth,
          * no malloc fallback) and still decodes a frame that fits. */
         memset(&mem_box, 0, sizeof(mem_box));
+        /* A rejected open (bad descriptor set) must not touch the block at
+         * all: the context header is only written once the args pass. */
+        memset(tiny_pool, 0xA5, tiny_len);
+        CHECK_STATUS(pbwe_open_mem(&mem_box, NULL, 0, tiny_pool, tiny_len, NULL),
+                     PBW_ERR_INVALID);
+        CHECK(((uint8_t *)tiny_pool)[0] == 0xA5 &&
+              ((uint8_t *)tiny_pool)[tiny_len - 1] == 0xA5);
+        CHECK(mem_box.schema == NULL && mem_box.ctx == NULL);
+        /* A descriptor set that fails to parse is rejected before the block
+         * is written, so the sentinel survives the failed open and the
+         * close; the partial schema stays in the box until pbwe_close(). */
+        memset(tiny_pool, 0xA5, tiny_len);
+        CHECK_STATUS(pbwe_open_mem(&mem_box, broken, sizeof(broken), tiny_pool, tiny_len,
+                                   NULL),
+                     PBW_ERR_INVALID);
+        CHECK(((uint8_t *)tiny_pool)[0] == 0xA5 &&
+              ((uint8_t *)tiny_pool)[tiny_len - 1] == 0xA5);
+        CHECK(mem_box.schema != NULL && mem_box.ctx == NULL);
+        pbwe_close(&mem_box);
+        CHECK(((uint8_t *)tiny_pool)[0] == 0xA5 &&
+              ((uint8_t *)tiny_pool)[tiny_len - 1] == 0xA5);
         CHECK_OK(pbwe_open_mem(&mem_box, desc_bytes, desc_len, tiny_pool, tiny_len, NULL));
         mem_desc = pbw_schema_find(mem_box.schema, "structtest.Scalars3");
 #ifdef PBWE_HAVE_ALLOC_HOOKS

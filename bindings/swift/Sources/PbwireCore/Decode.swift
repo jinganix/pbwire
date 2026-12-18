@@ -34,6 +34,11 @@ public func decodeSlice(_ schema: Schema, _ def: Int, _ data: [UInt8], _ off: In
                         _ limits: Limits = Limits()) throws -> Message
 {
     try limits.checkBytes(length, "message")
+    // Subtraction form first: `off + length` alone would trap on overflow
+    // and a negative offset would index before the buffer.
+    guard off >= 0, length >= 0, off <= data.count, length <= data.count - off else {
+        throw CoreError("slice out of bounds", status: 1)
+    }
     let end = off + length
     var r = try Reader(data, from: off, to: end)
     r.cap = limits.effectiveDepth
@@ -118,7 +123,7 @@ func decodeInto(_ m: Message, _ r: inout Reader, _ end: Int, _ groupEnd: Int64, 
             m.unknownFields.append(Array(r.b[fieldStart..<r.pos]))
             continue
         }
-        try readKnown(schema, defIdx, m, &r, Int(slot), wt, depth)
+        try readKnown(schema, defIdx, m, &r, Int(slot), wt, depth, fieldStart)
     }
     r.end = outerEnd
     if !closed {
@@ -126,8 +131,18 @@ func decodeInto(_ m: Message, _ r: inout Reader, _ end: Int, _ groupEnd: Int64, 
     }
 }
 
+/// A closed (proto2 / editions CLOSED) enum does not accept numbers its
+/// enum type does not declare: like the C core and the reference parsers,
+/// such a value leaves the field and is retained as an unknown field.
+private func isClosedUnknown(_ schema: Schema, _ f: Field, _ v: Value) -> Bool {
+    guard f.kind == .enumeration, f.enumClosed, let enumType = f.enumType,
+        case .i32(let number) = v
+    else { return false }
+    return schema.enums[enumType].byNumber[number] == nil
+}
+
 private func readKnown(_ schema: Schema, _ defIdx: Int, _ m: Message, _ r: inout Reader,
-                       _ slot: Int, _ wt: UInt8, _ depth: UInt32) throws
+                       _ slot: Int, _ wt: UInt8, _ depth: UInt32, _ fieldStart: Int) throws
 {
     let f = schema.messages[defIdx].fields[slot]
     let kind = f.kind
@@ -139,13 +154,19 @@ private func readKnown(_ schema: Schema, _ defIdx: Int, _ m: Message, _ r: inout
                 items = held
             }
             if wt == wtLen {
-                try readPacked(&r, kind, &items)
+                try readPacked(schema, m, f, &r, kind, &items)
                 // An empty packed run adds nothing: presence follows length, so
                 // the holder stays dropped.
                 if !items.isEmpty { m.values[slot] = .list(items) }
                 return
             }
-            items.append(try readNumSingle(&r, kind))
+            let single = try readNumSingle(&r, kind)
+            if isClosedUnknown(schema, f, single) {
+                m.unknownFields.append(Array(r.b[fieldStart..<r.pos]))
+                if !items.isEmpty { m.values[slot] = .list(items) }
+                return
+            }
+            items.append(single)
             m.values[slot] = .list(items)
             return
         }
@@ -176,6 +197,12 @@ private func readKnown(_ schema: Schema, _ defIdx: Int, _ m: Message, _ r: inout
     }
     if kind.isPackable {
         let value = try readNumSingle(&r, kind)
+        if isClosedUnknown(schema, f, value) {
+            // Diverted before presence/oneof handling, like the C core: the
+            // raw field bytes stay as an unknown, the slot stays unset.
+            m.unknownFields.append(Array(r.b[fieldStart..<r.pos]))
+            return
+        }
         // Implicit presence is decided on the *field's* zero, not the raw wire
         // bits: an int32/uint32 varint wider than 32 bits truncates and the
         // reference then drops the field as an implicit zero.
@@ -249,7 +276,13 @@ private func isZero(_ v: Value) -> Bool {
 }
 
 /// One packed run of numeric elements into `items`.
-private func readPacked(_ r: inout Reader, _ kind: Kind, _ items: inout [Value]) throws {
+private func readPacked(_ schema: Schema, _ m: Message, _ f: Field, _ r: inout Reader,
+                        _ kind: Kind, _ items: inout [Value]) throws
+{
+    // A closed enum's unknown packed items reappear as unpacked unknown
+    // fields (the field's element tag + the item's raw varint bytes).
+    let closedEnum = kind == .enumeration && f.enumClosed
+    let elemTag: [UInt8] = closedEnum ? Tag(fieldNumber: f.number, wireType: wtVarint).bytes : []
     let length = try r.readLen32()
     let end = r.pos + length
     switch kind {
@@ -268,7 +301,15 @@ private func readPacked(_ r: inout Reader, _ kind: Kind, _ items: inout [Value])
             items.append(kind == .sfixed64 ? .i64(Int64(bitPattern: v)) : .u64(v))
         }
     default:
-        while r.pos < end { items.append(try readPackedVar(&r, kind)) }
+        while r.pos < end {
+            let itemStart = r.pos
+            let value = try readPackedVar(&r, kind)
+            if closedEnum && isClosedUnknown(schema, f, value) {
+                m.unknownFields.append(elemTag + Array(r.b[itemStart..<r.pos]))
+            } else {
+                items.append(value)
+            }
+        }
     }
     if r.pos != end {
         throw CoreError("packed overrun", status: 1)

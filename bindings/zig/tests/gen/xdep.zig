@@ -40,6 +40,7 @@ pub const Xdep_DepMsg = struct {
 
     pub fn load(allocator: std.mem.Allocator, _ : *const pbwire.Schema, msg: *const pbwire.Message, ty: pbwire.MessageType) !Xdep_DepMsg {
         var out: Xdep_DepMsg = .{};
+        errdefer out.deinit(allocator);
         {
             const f = try ty.field("name");
             out.name = (if (msg.getStr(f)) |s| try allocator.dupe(u8, s) else "");
@@ -49,6 +50,10 @@ pub const Xdep_DepMsg = struct {
             out.value = @as(i32, @truncate(msg.getI64(f)));
         }
         return out;
+    }
+
+    pub fn deinit(self: *const Xdep_DepMsg, allocator: std.mem.Allocator) void {
+        if (self.name.len > 0) allocator.free(self.name);
     }
 };
 

@@ -358,8 +358,9 @@ end
 
 # ---------------------------------------------------------------- the message
 
-"""One dynamic message. A root owns its tree and must be closed explicitly;
-a nested message is a view of its parent and never frees anything."""
+"""One dynamic message. A root owns its tree; `close` releases it early and
+a finalizer releases it once the handle is unreachable. A nested message is a
+view of its parent and never frees anything."""
 mutable struct Message
     ty::MsgType
     handle::Ptr{Cvoid}
@@ -372,7 +373,13 @@ mutable struct Message
         if handle == C_NULL
             throw(PbwireError(-1, "pbw_message_new: out of memory"))
         end
-        return new(ty, handle, owned, parent, Threads.Atomic{Int}(cap))
+        m = new(ty, handle, owned, parent, Threads.Atomic{Int}(cap))
+        # Safety net for roots the caller forgets to close: a view has no
+        # native allocation of its own, so its finalizer is a no-op.
+        finalizer(m) do x
+            close(x)
+        end
+        return m
     end
 end
 
@@ -544,11 +551,11 @@ get_double(m::Message, f::Union{Field,String}) = (v = _value(m, _resolve(m.ty, f
 
 function get_string(m::Message, f::Union{Field,String})
     v = _value(m, _resolve(m.ty, f))
-    if v == C_NULL
-        return nothing
-    end
-    ptr = @libcall(:pbw_value_get_string, Ptr{UInt8}, (Ptr{Cvoid},), v)
-    return ptr == C_NULL ? nothing : unsafe_string(ptr)
+    v == C_NULL && return nothing
+    # Length-aware, not unsafe_string: a string field may carry an embedded
+    # NUL (valid on the wire), which a C-string read would truncate.
+    bytes = _load_bytes(v)
+    return bytes === nothing ? nothing : String(bytes)
 end
 
 function get_bytes(m::Message, f::Union{Field,String})
@@ -592,6 +599,9 @@ end
 
 """One item of a repeated field (`nothing` when absent or out of range)."""
 function at(m::Message, f::Union{Field,String}, index::Integer)
+    # Past the Csize_t range the conversion below would throw InexactError;
+    # the contract is `nothing` for out of range.
+    (index < 1 || index - 1 > typemax(Csize_t)) && return nothing
     ff = _resolve(m.ty, f)
     v = _value(m, ff)
     if v == C_NULL
@@ -609,8 +619,8 @@ as_bool(v::Value) =
 as_float(v::Value) = @libcall(:pbw_value_get_float, Cfloat, (Ptr{Cvoid},), v.ptr)
 as_double(v::Value) = @libcall(:pbw_value_get_double, Cdouble, (Ptr{Cvoid},), v.ptr)
 function as_string(v::Value)
-    ptr = @libcall(:pbw_value_get_string, Ptr{UInt8}, (Ptr{Cvoid},), v.ptr)
-    return ptr == C_NULL ? nothing : unsafe_string(ptr)
+    bytes = _load_bytes(v.ptr)
+    return bytes === nothing ? nothing : String(bytes)
 end
 as_bytes(v::Value) = _load_bytes(v.ptr)
 function as_message(v::Value)
@@ -690,9 +700,16 @@ function _store_scalar(m::Message, f::Field, v)
         if v isa Vector{UInt8}
             return set_bytes!(m, f, v) # a string field accepts bytes on the wire
         end
-        return set_string!(m, f, String(v))
+        s = String(v)
+        # Via the Dict path a decoded string may legitimately contain NUL;
+        # set_string! rejects it (C-string constructor), so go through the
+        # length-aware bytes constructor to keep the round trip exact.
+        return occursin('\0', s) ? set_bytes!(m, f, Vector{UInt8}(codeunits(s))) :
+               set_string!(m, f, s)
     elseif t == _T_BYTES
-        return set_bytes!(m, f, v isa Vector{UInt8} ? v : Vector{UInt8}(String(v)))
+        return set_bytes!(m, f,
+            v isa AbstractVector{UInt8} ? Vector{UInt8}(v) :
+            Vector{UInt8}(String(v)))
     elseif t == _T_MESSAGE || t == _T_GROUP
         if !(v isa AbstractDict)
             throw(PbwireError(-1, "set $(_fname(f)): expected Dict"))
@@ -707,7 +724,7 @@ end
 function encode_dict!(m::Message, d::AbstractDict)
     for (k, v) in d
         f = field(m.ty, String(k))
-        if f.label == _LABEL_REPEATED && v isa AbstractVector && !(v isa Vector{UInt8})
+        if f.label == _LABEL_REPEATED && v isa AbstractVector && !(v isa AbstractVector{UInt8})
             for item in v
                 _store_scalar(m, f, item)
             end
@@ -737,8 +754,8 @@ function _value_to_julia(f::Field, v::Ptr{Cvoid})
     elseif t == _T_DOUBLE
         return @libcall(:pbw_value_get_double, Cdouble, (Ptr{Cvoid},), v)
     elseif t == _T_STRING
-        ptr = @libcall(:pbw_value_get_string, Ptr{UInt8}, (Ptr{Cvoid},), v)
-        return ptr == C_NULL ? nothing : unsafe_string(ptr)
+        bytes = _load_bytes(v)
+        return bytes === nothing ? nothing : String(bytes)
     elseif t == _T_BYTES
         return _load_bytes(v)
     elseif t == _T_MESSAGE || t == _T_GROUP
@@ -933,6 +950,39 @@ end
 from the Julia struct. The child row must be registered first."""
 function layout_type(schema::LayoutSchema, name::String, ::Type{T},
         rows::Vector{LayoutRow}) where {T}
+    # The rows must describe `T`: the C reader walks the image at these
+    # offsets with no further check, so a row table compiled for another
+    # struct (or hand-edited) would read/write outside the image. Reject
+    # any slot (value, has, count, oneof word) that is not inside `T`,
+    # and any singular value slot narrower than its kind's width.
+    let sz = UInt64(sizeof(T))
+        # Aux slots have widths too: has and the oneof case word are 4-byte
+        # ints, count is a Csize_t. A slot starting inside `T` but running
+        # past its end would let the codec write outside the image.
+        aux_ok(off, width) = off == 0 || (off < sz && width <= sz - off)
+        for r in rows
+            width = if r.repeated != 0
+                UInt64(8) # a repeated slot is a pointer to the array
+            elseif r.kind == 8
+                UInt64(16) # singular bytes: inline _PbwBytes (data, len)
+            elseif r.kind in (1, 3, 6)
+                UInt64(8)
+            elseif r.kind == 4
+                UInt64(1)
+            elseif r.kind in (0, 2, 5, 9)
+                UInt64(4)
+            else
+                UInt64(8) # string/message/group pointer slots
+            end
+            if r.offset >= sz || r.offset + width > sz ||
+               !aux_ok(r.has, UInt64(4)) || !aux_ok(r.count, UInt64(8)) ||
+               !aux_ok(r.cs, UInt64(4))
+                throw(PbwireError(-1,
+                    "layout type $name: row for field $(r.number) does not fit " *
+                    "in $(sizeof(T))-byte struct"))
+            end
+        end
+    end
     crows = Vector{_PbwJuliaRow}(undef, length(rows))
     children = Vector{String}(undef, length(rows))
     for i in eachindex(rows)
@@ -1020,6 +1070,15 @@ end
 struct _PbwJsonOptions
     ignore_unknown::Cint
 end
+# Negative or oversized limits are a PbwireError, not the InexactError the
+# fixed-width conversions would throw: 0 means the core defaults.
+function _limits(max_bytes::Integer, max_depth::Integer)
+    if max_bytes < 0 || max_depth < 0 ||
+       max_bytes > typemax(Csize_t) || max_depth > typemax(UInt32)
+        throw(PbwireError(-1, "limits must be non-negative and fit the C widths"))
+    end
+    return Ref(_PbwLimits(Csize_t(max_bytes), UInt32(max_depth)))
+end
 # One scanned field, matching pbw_visit_value.
 struct _PbwVisitValue
     u64::UInt64
@@ -1085,7 +1144,7 @@ end
 """Decodes with explicit bounds: inputs larger than `max_bytes` fail, and
 nesting past `max_depth` fails. Zero means the defaults."""
 function decode_limits(ty::MsgType, wire::Vector{UInt8}, max_bytes::Integer = 0, max_depth::Integer = 0)
-    limits = Ref(_PbwLimits(Csize_t(max_bytes), UInt32(max_depth)))
+    limits = _limits(max_bytes, max_depth)
     out = Ref{Ptr{Cvoid}}(C_NULL)
     GC.@preserve ty limits begin
         status = @libcall(:pbw_decode_limits, Cint,
@@ -1115,7 +1174,7 @@ function parse_json(ty::MsgType, text::Union{String,AbstractVector{UInt8}},
                     max_depth::Integer = 0)
     bytes = _bytesof(text)
     opts = Ref(_PbwJsonOptions(ignore_unknown ? 1 : 0))
-    limits = Ref(_PbwLimits(Csize_t(max_bytes), UInt32(max_depth)))
+    limits = _limits(max_bytes, max_depth)
     out = Ref{Ptr{Cvoid}}(C_NULL)
     GC.@preserve ty bytes opts limits begin
         status = @libcall(:pbw_json_parse_limits, Cint,
@@ -1149,7 +1208,7 @@ bound the input (0 = the defaults)."""
 function parse_text(ty::MsgType, text::Union{String,AbstractVector{UInt8}},
                     max_bytes::Integer = 0, max_depth::Integer = 0)
     bytes = _bytesof(text)
-    limits = Ref(_PbwLimits(Csize_t(max_bytes), UInt32(max_depth)))
+    limits = _limits(max_bytes, max_depth)
     out = Ref{Ptr{Cvoid}}(C_NULL)
     GC.@preserve ty bytes limits begin
         status = @libcall(:pbw_text_parse_limits, Cint,
@@ -1277,6 +1336,8 @@ service_count(s::Schema) =
 
 """One service by 1-based index."""
 function service_at(s::Schema, i::Integer)
+    (i < 1 || i - 1 > typemax(Csize_t)) &&
+        throw(PbwireError(-1, "no service at index $i"))
     ptr = @libcall(:pbw_schema_service_at, Ptr{Cvoid},
         (Ptr{Cvoid}, Csize_t), s.handle, Csize_t(i - 1))
     ptr == C_NULL && throw(PbwireError(-1, "no service at index $i"))
@@ -1301,6 +1362,8 @@ method_count(svc::Service) =
 
 """One method by 1-based index."""
 function method_at(svc::Service, i::Integer)
+    (i < 1 || i - 1 > typemax(Csize_t)) &&
+        throw(PbwireError(-1, "no method at index $i"))
     ptr = @libcall(:pbw_service_method_at, Ptr{Cvoid},
         (Ptr{Cvoid}, Csize_t), svc.ptr, Csize_t(i - 1))
     ptr == C_NULL && throw(PbwireError(-1, "no method at index $i"))

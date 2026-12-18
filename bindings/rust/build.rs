@@ -38,6 +38,16 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 }
 
+/// Builds a command from a `CC`/`AR` value that may carry arguments
+/// (`CC="ccache gcc"`): the first word is the program, the rest are its
+/// leading arguments.
+fn tool_command(spec: &str, default: &str) -> Command {
+    let mut words = spec.split_whitespace();
+    let mut cmd = Command::new(words.next().unwrap_or(default));
+    cmd.args(words);
+    cmd
+}
+
 /// Compiles the layout codec into `libpbw_struct.a` in OUT_DIR. The archive is
 /// linked before the core so its `pbw_*` references resolve from the same
 /// command line, and it propagates to every binary that links this crate.
@@ -48,7 +58,8 @@ fn compile_struct_codec(root: &Path, out: &Path) {
     let obj = out.join("pbw_struct.o");
     let lib = out.join("libpbw_struct.a");
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
-    let status = Command::new(&cc)
+    let mut cc_cmd = tool_command(&cc, "cc");
+    let status = cc_cmd
         .arg("-O2")
         .arg("-std=c99")
         .arg("-fPIC")
@@ -64,7 +75,8 @@ fn compile_struct_codec(root: &Path, out: &Path) {
         .unwrap_or_else(|e| panic!("run {cc}: {e}"));
     assert!(status.success(), "{cc} failed on {}", src.display());
     let ar = std::env::var("AR").unwrap_or_else(|_| "ar".to_string());
-    let status = Command::new(&ar)
+    let mut ar_cmd = tool_command(&ar, "ar");
+    let status = ar_cmd
         .arg("crs")
         .arg(&lib)
         .arg(&obj)

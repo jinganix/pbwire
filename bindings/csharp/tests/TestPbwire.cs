@@ -263,6 +263,18 @@ using (var decoded = ty.Decode(oracle))
     Console.WriteLine("OK   decode round trip, repeated and nested fields");
 }
 
+using (var nul = ty.NewMessage())
+{
+    // A protobuf string may contain an embedded NUL: the length-delimited
+    // value must survive encode, decode and the string getter.
+    nul.Set("str", "a\0b");
+    var nulWire = nul.Encode();
+    Check(nulWire.SequenceEqual(new byte[] { 0x72, 0x03, 0x61, 0x00, 0x62 }),
+          "embedded NUL string encodes whole");
+    using var nulBack = ty.Decode(nulWire);
+    Check(nulBack.GetString("str") == "a\0b", "embedded NUL string round trip");
+}
+
 // A field the schema does not declare (99, varint 7) survives re-encoding.
 var unknown = new byte[] { 0x98, 0x06, 0x07 };
 using (var innerOnly = innerTy.Decode(unknown))
@@ -273,6 +285,7 @@ using (var innerOnly = innerTy.Decode(unknown))
 // Bad input is an error, not a crash.
 Check(Throws(() => ty.Decode(new byte[] { 0x80 })), "truncated tag accepted");
 Check(Throws(() => schema.Message("structtest.Nope")), "unknown message accepted");
+Check(Throws(() => schema.Message("structtest.Color3")), "enum name accepted as message");
 Check(Throws(() => ty.Field("nope")), "unknown field accepted");
 
 // The extended surface: deterministic/delimited encode, JSON and text
@@ -450,7 +463,242 @@ Check(Rejects(() => edgeTy.NewMessage().SetMessage("text"), "not a message field
     liveRoot.Dispose();
     Check(Throws(() => view.Set("name", "x")), "view after root dispose rejects writes");
     view.Dispose();
+    // A Field from a disposed schema must not reach native code through a
+    // live message of another schema: its descriptor memory is freed.
+    var dead = Schema.FromFile(desc);
+    var deadField = dead.Message("structtest.Scalars3").Field("i32");
+    dead.Dispose();
+    using var liveMsg = liveTy.NewMessage();
+    Check(Throws(() => liveMsg.Set(deadField, 1L)), "set with a disposed schema's field rejected");
+    Check(Throws(() => liveMsg.GetLong(deadField)), "get with a disposed schema's field rejected");
     live.Dispose();
+}
+
+// Flat-layout (shim) lifetime regressions: a cyclic layout graph must fail
+// loudly (it used to recurse until the stack overflowed the process), a plan
+// outliving its LayoutSource must throw instead of reading freed native
+// types, one plan shared by many threads must not tear the shim's reused
+// encode buffer, an empty decode must zero even a dirty image, and the
+// arena must refuse wrapped-negative sizes. Hand-built Inner3 rows mirror
+// generated/gen Inner3Layout (value@0 int32 has@16, name@8 string).
+{
+    var descBytes = File.ReadAllBytes(desc);
+    var innerSpec = new LayoutType("structtest.Inner3", 24, new LayoutRow[]
+    {
+        new(2, FlatKind.Int32, 0, 5, Has: 16),
+        new(1, FlatKind.String, 8, 9, Wire: 2),
+    });
+    var cyclicSpec = new LayoutType("structtest.Inner3", 24, new LayoutRow[]
+    {
+        new(2, FlatKind.Message, 0, 11, Wire: 2, Child: "structtest.Inner3"),
+    });
+    using (var cyclicSource = new LayoutSource("cycle", () => descBytes, new[] { cyclicSpec }))
+    {
+        string? cycleMsg = null;
+        try { LayoutPlan.Compile(cyclicSource, cyclicSpec); }
+        catch (PbwireException e) { cycleMsg = e.Message; }
+        Check(cycleMsg != null && cycleMsg.Contains("cyclic"), "cyclic layout graph rejected loudly");
+    }
+    // A fieldless message (size-0 image) compiles and round-trips through
+    // the shim instead of failing the native type registration.
+    {
+        static byte[] Field(int num, byte[] payload)
+        {
+            var b = new List<byte> { (byte)((num << 3) | 2) };
+            var n = (uint)payload.Length;
+            while (n >= 0x80) { b.Add((byte)(n | 0x80)); n >>= 7; }
+            b.Add((byte)n);
+            b.AddRange(payload);
+            return b.ToArray();
+        }
+        static byte[] Str(string s) => System.Text.Encoding.UTF8.GetBytes(s);
+        var file = Field(1, Str("empty.proto"))
+            .Concat(Field(2, Str("e")))
+            .Concat(Field(4, Field(1, Str("Empty"))))
+            .Concat(Field(12, Str("proto3")))
+            .ToArray();
+        var emptySet = Field(1, file);
+        var emptySpec = new LayoutType("e.Empty", 0, Array.Empty<LayoutRow>());
+        using var emptySource = new LayoutSource("empty", () => emptySet, new[] { emptySpec });
+        var emptyPlan = LayoutPlan.Compile(emptySource, emptySpec);
+        unsafe
+        {
+            using var c = ImageCall.Rent(0, 4096);
+            Check(emptyPlan.Encode(c.Image).Length == 0, "fieldless layout encodes empty");
+            emptyPlan.Decode(new byte[] { 0x98, 0x06, 0x07 }, c.Image, c.DecodeArena, c.DecodeArenaBytes);
+            Check(emptyPlan.Encode(c.Image).Length == 0, "fieldless layout decodes unknown-only wire");
+        }
+    }
+    var lifeSource = new LayoutSource("life", () => descBytes, new[] { innerSpec });
+    var plan = LayoutPlan.Compile(lifeSource, innerSpec);
+    byte[]? wantWire = null;
+    unsafe
+    {
+        using (var call = ImageCall.Rent(24))
+        {
+            *(int*)(call.Image + 0) = 42;
+            *(IntPtr*)(call.Image + 8) = call.Arena.Utf8("kid");
+            *(int*)(call.Image + 16) = 1; // value has-word, as generated WriteImage writes it
+            wantWire = plan.Encode(call.Image);
+            Check(wantWire.Length > 0, "layout plan encodes");
+        }
+        // Empty wire into a dirty image decodes to the default (zero) image.
+        using (var dirty = ImageCall.Rent(24, 4096))
+        {
+            new Span<byte>(dirty.Image, 24).Fill(0xFF);
+            plan.Decode(Array.Empty<byte>(), dirty.Image, dirty.DecodeArena, dirty.DecodeArenaBytes);
+            Check(*(int*)(dirty.Image + 0) == 0 && *(IntPtr*)(dirty.Image + 8) == IntPtr.Zero,
+                "layout empty decode zeroes a dirty image");
+        }
+        // Empty wire is still a decode: a proto2 required field must fail,
+        // not silently produce a message the schema says is invalid.
+        {
+            var proto2 = File.ReadAllBytes(Path.Combine(root, "bindings/c/tests/data/matrix2.desc"));
+            var reqSpec = new LayoutType("structtest.Inner2", 16, new LayoutRow[]
+            {
+                new(1, FlatKind.String, 0, 9, Wire: 2, Required: true),
+                new(2, FlatKind.Int32, 8, 5, Has: 12),
+            });
+            using var reqSource = new LayoutSource("req", () => proto2, new[] { reqSpec });
+            var reqPlan = LayoutPlan.Compile(reqSource, reqSpec);
+            using var call = ImageCall.Rent(16, 4096);
+            bool rejected = false;
+            try
+            {
+                reqPlan.Decode(Array.Empty<byte>(), call.Image, call.DecodeArena, call.DecodeArenaBytes);
+            }
+            catch (PbwireException e)
+            {
+                rejected = e.Status == 6; // PBW_ERR_REQUIRED
+            }
+            Check(rejected, "layout empty decode checks proto2 required fields");
+        }
+        // One compiled plan, many threads: every encode must equal the
+        // serial bytes (the shim buffer is per-type, so this needs the gate).
+        var race = new List<string>();
+        Parallel.For(0, 8, worker =>
+        {
+            try
+            {
+                for (var i = 0; i < 200; i++)
+                {
+                    using var c = ImageCall.Rent(24, 4096);
+                    *(int*)(c.Image + 0) = 42;
+                    *(IntPtr*)(c.Image + 8) = c.Arena.Utf8("kid");
+                    *(int*)(c.Image + 16) = 1;
+                    if (!plan.Encode(c.Image).SequenceEqual(wantWire!))
+                    {
+                        lock (race) { race.Add($"worker {worker} iter {i}: torn encode"); }
+                    }
+                    plan.Decode(wantWire!, c.Image, c.DecodeArena, c.DecodeArenaBytes);
+                    if (*(int*)(c.Image + 0) != 42)
+                    {
+                        lock (race) { race.Add($"worker {worker} iter {i}: decode mismatch"); }
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                lock (race) { race.Add($"worker {worker}: {e.GetType().Name}"); }
+            }
+        });
+        Check(race.Count == 0, "layout plan concurrent encode/decode: " + string.Join("; ", race.Take(4)));
+    }
+    // A call rented on a short-lived thread is unreachable once that thread
+    // exits: its unmanaged blocks must be reclaimable (finalizer) without
+    // disturbing this thread's own cached call.
+    {
+        var t = new Thread(() => { using var c = ImageCall.Rent(24, 4096); });
+        t.Start();
+        t.Join();
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        unsafe
+        {
+            using var again = ImageCall.Rent(24);
+            Check(plan.Encode(again.Image).Length == 0, "encode still works after a dead thread's call was finalized");
+        }
+    }
+    // Boundary sizes that cross to native as size_t must fail managed:
+    // a negative image size is a huge memset, a negative arena length a
+    // huge bump-allocator cap, a negative row offset a wild pointer.
+    {
+        var sizeThrew = false;
+        try { _ = new LayoutType("structtest.Inner3", -8, Array.Empty<LayoutRow>()); }
+        catch (ArgumentOutOfRangeException) { sizeThrew = true; }
+        Check(sizeThrew, "LayoutType with negative size rejected");
+        var arenaThrew = false;
+        unsafe
+        {
+            try { plan.Decode(wantWire!, null, IntPtr.Zero, -1); }
+            catch (ArgumentOutOfRangeException) { arenaThrew = true; }
+        }
+        Check(arenaThrew, "plan Decode with negative arenaBytes rejected");
+        var badSpec = new LayoutType("structtest.Inner3", 24, new LayoutRow[]
+        {
+            new(2, FlatKind.Int32, -1, 5, Has: 16),
+            new(1, FlatKind.String, 8, 9, Wire: 2),
+        });
+        var offsetThrew = false;
+        try
+        {
+            using var badSource = new LayoutSource("bad", () => descBytes, new[] { badSpec });
+            LayoutPlan.Compile(badSource, badSpec);
+        }
+        catch (PbwireException) { offsetThrew = true; }
+        Check(offsetThrew, "layout row with negative offset rejected");
+        // Non-negative is not enough: a slot starting inside the image but
+        // running past it (a string pointer is 8 bytes, a bytes slot 16)
+        // would make the C codec read/write past the caller's image.
+        var pastSpec = new LayoutType("structtest.Inner3", 24, new LayoutRow[]
+        {
+            new(1, FlatKind.String, 20, 9, Wire: 2),
+            new(2, FlatKind.Int32, 0, 5),
+        });
+        var pastThrew = false;
+        try
+        {
+            using var pastSource = new LayoutSource("past", () => descBytes, new[] { pastSpec });
+            LayoutPlan.Compile(pastSource, pastSpec);
+        }
+        catch (PbwireException) { pastThrew = true; }
+        Check(pastThrew, "layout row running past the image rejected");
+    }
+    lifeSource.Dispose();
+    unsafe
+    {
+        var encThrew = false;
+        try { plan.Encode(null); } catch (ObjectDisposedException) { encThrew = true; }
+        Check(encThrew, "plan encode after source dispose throws");
+        var decThrew = false;
+        try { plan.Decode(wantWire!, null, IntPtr.Zero, 0); } catch (ObjectDisposedException) { decThrew = true; }
+        Check(decThrew, "plan decode after source dispose throws");
+    }
+    // The arena refuses sizes that wrap negative (generated n*elem overflow)
+    // instead of handing back a pointer into an undersized block.
+    {
+        var arena = new ImageArena();
+        var threw = false;
+        unsafe { try { arena.Alloc(-1); } catch (ArgumentOutOfRangeException) { threw = true; } }
+        Check(threw, "ImageArena.Alloc(-1) rejected");
+        threw = false;
+        unsafe { try { arena.Alloc(int.MaxValue); } catch (PbwireException) { threw = true; } }
+        Check(threw, "ImageArena.Alloc(int.MaxValue) rejected");
+    }
+    // Set(Field, null string) is an ArgumentNullException like the name overload.
+    {
+        var ane = false;
+        try { edgeTy.NewMessage().Set(edgeTy.Field("text"), (string)null!); }
+        catch (ArgumentNullException) { ane = true; }
+        Check(ane, "Set(Field, null string) throws ArgumentNullException");
+    }
+    // default(Field) fails with a PbwireException, not a NullReferenceException.
+    {
+        var pwe = false;
+        try { _ = default(Field).Number; }
+        catch (PbwireException) { pwe = true; }
+        Check(pwe, "default(Field) rejected with PbwireException");
+    }
 }
 
 Concurrency(schema, ty, innerTy, oracle);

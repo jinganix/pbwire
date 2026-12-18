@@ -27,11 +27,18 @@ type FieldValue =
 /// Thin idioms over the C# dynamic API: load, build, parse, read.
 module Pbwire =
 
+    /// A null byte array is a caller error, not an empty message: without this
+    /// check `ReadOnlySpan(null)` would silently decode as empty wire bytes.
+    let private requireBytes (name: string) (bytes: byte[]) : byte[] =
+        if isNull (box bytes) then
+            raise (ArgumentNullException(name, "pbwire: byte array is null"))
+        bytes
+
     /// Loads a descriptor set written by `protoc --descriptor_set_out`.
     let schema (path: string) : Schema = Schema.FromFile path
 
     /// Loads descriptor-set bytes; use `--include_imports` so every type resolves.
-    let schemaBytes (bytes: byte[]) : Schema = Schema.FromBytes bytes
+    let schemaBytes (bytes: byte[]) : Schema = Schema.FromBytes(requireBytes "bytes" bytes)
 
     /// Looks up a message by fully qualified name, e.g. `structtest.Scalars3`.
     let messageType (schema: Schema) (name: string) : MessageType = schema.Message name
@@ -39,15 +46,23 @@ module Pbwire =
     /// A new message, then `init` against it (the Kotlin `build` idiom).
     let build (ty: MessageType) (init: Message -> unit) : Message =
         let msg = ty.NewMessage()
-        init msg
+        try
+            init msg
+        with _ ->
+            msg.Dispose()
+            reraise ()
         msg
 
     /// Decodes wire bytes; unknown fields are preserved and re-encoded.
-    let parse (ty: MessageType) (wire: byte[]) : Message = ty.Decode(ReadOnlySpan wire)
+    let parse (ty: MessageType) (wire: byte[]) : Message =
+        ty.Decode(ReadOnlySpan(requireBytes "wire" wire))
 
     /// Decodes wire bytes; refused input is an Error, not an exception.
     let tryParse (ty: MessageType) (wire: byte[]) : Result<Message, PbwireException> =
-        try Ok(parse ty wire) with :? PbwireException as e -> Error e
+        if isNull (box wire) then
+            Error(PbwireException(-1, "pbwire: wire bytes are null"))
+        else
+            try Ok(parse ty wire) with :? PbwireException as e -> Error e
 
     /// Encoded bytes (one allocation by the core, one copy into a managed array).
     let encode (msg: Message) : byte[] = msg.Encode()
@@ -68,7 +83,7 @@ module Pbwire =
             | Float v -> msg.Set(name, v) |> ignore
             | Double v -> msg.Set(name, v) |> ignore
             | Text v -> msg.Set(name, v) |> ignore
-            | Bytes v -> msg.Set(name, ReadOnlySpan v) |> ignore
+            | Bytes v -> msg.Set(name, ReadOnlySpan(requireBytes "value" v)) |> ignore
         msg
 
     /// True when a singular field is present (proto2 optional / proto3 optional / oneof member).
@@ -114,12 +129,12 @@ module Pbwire =
     /// Decodes one length-delimited frame; returns the message and how many
     /// bytes the frame occupied.
     let decodeDelimited (ty: MessageType) (wire: byte[]) : Message * int =
-        let struct (msg, consumed) = ty.DecodeDelimited(ReadOnlySpan<byte> wire)
+        let struct (msg, consumed) = ty.DecodeDelimited(ReadOnlySpan<byte>(requireBytes "wire" wire))
         msg, consumed
 
     /// Decodes with explicit bounds (0 = the defaults).
     let decodeLimits (ty: MessageType) (wire: byte[]) (maxBytes: uint64) (maxDepth: uint32) : Message =
-        ty.DecodeLimits(ReadOnlySpan<byte> wire, maxBytes, maxDepth)
+        ty.DecodeLimits(ReadOnlySpan<byte>(requireBytes "wire" wire), maxBytes, maxDepth)
 
     /// Protobuf JSON mapping. Unknown fields are not printed.
     let printJson (msg: Message) : string = msg.PrintJson()
@@ -163,7 +178,7 @@ module Pbwire =
 
     /// Packs `payload` into an `Any` tree; `ty` is the Any descriptor.
     let anyPack (ty: MessageType) (typeUrl: string) (payload: byte[]) : Message =
-        ty.AnyPack(typeUrl, ReadOnlySpan<byte> payload)
+        ty.AnyPack(typeUrl, ReadOnlySpan<byte>(requireBytes "payload" payload))
 
     /// A new Timestamp tree holding `ms`; `ty` is the Timestamp descriptor.
     let timestampFromMillis (ty: MessageType) (ms: int64) : Message = ty.TimestampFromMillis ms
@@ -174,13 +189,16 @@ module Pbwire =
     /// Single-level scan of the wire: one callback per field, no tree built.
     /// Return false from `cb` to abort the scan.
     let visit (ty: MessageType) (wire: byte[]) (cb: VisitField -> bool) : unit =
-        ty.Visit(ReadOnlySpan<byte> wire, Func<VisitField, bool> cb)
+        ty.Visit(ReadOnlySpan<byte>(requireBytes "wire" wire), Func<VisitField, bool> cb)
 
     /// How many services the loaded files declare.
     let serviceCount (schema: Schema) : int = schema.ServiceCount()
 
     /// One service by fully qualified name, e.g. `pkg.Service`.
     let service (schema: Schema) (name: string) : Service = schema.Service name
+
+    /// One service by index (0-based, below `serviceCount`).
+    let serviceAt (schema: Schema) (index: int) : Service = schema.ServiceAt index
 
     /// Resolves a method to its input/output message types for routing.
     let resolveMethod (schema: Schema) (svc: string) (meth: string) : MessageType * MessageType =

@@ -75,6 +75,7 @@ typedef struct {
     uint8_t packed;
     uint8_t required;
     uint8_t oneof; /* 1-based oneof group, 0 = none */
+    uint8_t utf8_check; /* proto3/editions string: values must be valid UTF-8 */
     ID ivar;      /* @<ruby_name>: the generated model's value slot */
     ID has_ivar;  /* @has_<ruby_name>, or 0 when the model has no has_ flag */
     const pbw_field *df; /* descriptor slot, cached: field_at per op -> once */
@@ -92,6 +93,7 @@ typedef struct {
     VALUE by_name;            /* Hash: field name -> Integer index */
     VALUE name_str;           /* frozen UTF-8 full name, for class lookup */
     pbw_ctx *ctx;             /* encode/decode arena, reset per object call */
+    int encoding;             /* encode_object in progress (reentry guard) */
     uint32_t oneofs;
     int has_required;
 } type_t;
@@ -124,6 +126,13 @@ typedef struct {
     /* context borrow */
     VALUE ctx_obj; /* Context object anchoring the arena */
     unsigned ctx_gen; /* generation seen at decode */
+    /* Borrowed-view identity: the root of a builder tree keeps a
+     * pointer -> serial map (borrow_serials); a borrow stores the serial
+     * its tree pointer had when it was taken. Replacing a field frees the
+     * old subtree and bumps the serial, so a later allocation reusing the
+     * address cannot resurrect the stale view. */
+    VALUE borrow_serials;
+    unsigned long borrow_serial;
     /* wire view */
     VALUE buffer; /* frozen String holding the bytes */
     const uint8_t *data;
@@ -254,6 +263,9 @@ type_mark(void *ptr)
     }
     rb_gc_mark(type->by_name);
     rb_gc_mark(type->name_str);
+    if (type->fields == NULL) {
+        return;
+    }
     for (i = 0; i < type->count; i++) {
         rb_gc_mark(type->fields[i].name);
         rb_gc_mark(type->fields[i].sub);
@@ -291,6 +303,7 @@ message_mark(void *ptr)
     rb_gc_mark(message->parent);
     rb_gc_mark(message->buffer);
     rb_gc_mark(message->ctx_obj);
+    rb_gc_mark(message->borrow_serials);
 }
 
 static void
@@ -341,6 +354,7 @@ type_alloc(VALUE klass)
     type->ctx = NULL;
     type->oneofs = 0;
     type->has_required = 0;
+    type->encoding = 0;
     return obj;
 }
 
@@ -360,6 +374,8 @@ message_alloc(VALUE klass)
     message->enc_cap = 0;
     message->ctx_obj = Qnil;
     message->ctx_gen = 0;
+    message->borrow_serials = Qnil;
+    message->borrow_serial = 0;
     message->buffer = Qnil;
     message->data = NULL;
     message->off = 0;
@@ -486,6 +502,8 @@ type_fill(VALUE argp)
         f->packed = pbw_field_is_packed(field) != 0;
         f->required = pbw_field_label(field) == PBW_LABEL_REQUIRED;
         f->oneof = (uint8_t)pbw_field_oneof_index(field);
+        f->utf8_check =
+            pbw_field_requires_utf8_validation(field) != 0;
         f->name = rb_utf8_str_new_cstr(pbw_field_name(field));
         rb_obj_freeze(f->name);
         f->ivar = model_ivar_id(pbw_field_name(field), "@");
@@ -567,8 +585,12 @@ type_for(VALUE schema_obj, const pbw_descriptor *desc)
      * alive (the descriptor pointers it holds point into it). */
     type->holder = schema->holder;
     holder_ref(type->holder);
-    type->count = count;
+    /* Allocate the field table before publishing the count: the GC can
+     * run inside ZALLOC_N, and type_mark walks fields[0..count) the
+     * moment this object is reachable (it is not yet, but the marker
+     * must never dereference a NULL table behind a nonzero count). */
     type->fields = count == 0 ? NULL : ZALLOC_N(field_t, count);
+    type->count = count;
     type->by_name = rb_hash_new();
     rb_hash_aset(types, key, obj); /* before the subs: recursive schemas */
     {
@@ -602,6 +624,11 @@ message_type_of(VALUE message)
     type_t *type;
 
     TypedData_Get_Struct(message, message_t, &message_data_type, m);
+    if (NIL_P(m->type)) {
+        /* A bare allocate: no Type was ever attached, so there is no name
+         * to format; report it like any other closed message. */
+        rb_raise(eError, "message is closed");
+    }
     TypedData_Get_Struct(m->type, type_t, &type_data_type, type);
     return type;
 }
@@ -1035,6 +1062,14 @@ scan_message(message_t *m, type_t *type, const uint8_t *data, size_t off,
                 goto done;
             }
             payload = (size_t)(r.p - data);
+            if (f->type == PBW_TYPE_STRING && f->utf8_check &&
+                !pbw_utf8_valid(r.p, (size_t)plen)) {
+                /* The core decoder rejects invalid UTF-8 in VERIFY string
+                 * fields; the lazy scan must reject it too, or decode()
+                 * would hand out strings to_builder/to_json refuse. */
+                status = PBW_ERR_INVALID;
+                goto done;
+            }
             if (f->type == PBW_TYPE_MESSAGE) {
                 type_t *sub = NULL;
 
@@ -1372,6 +1407,172 @@ static VALUE message_builder_new(VALUE type, pbw_holder *holder,
 
 /* A sub-message reached through a builder: the parent owns the tree, so the
  * Ruby object only borrows it (and marks the parent alive). */
+/* The owned builder at the top of `obj`'s parent chain: its message_t
+ * holds the borrow-serial map for the whole tree. */
+static VALUE
+message_root_obj(VALUE obj)
+{
+    message_t *m;
+
+    TypedData_Get_Struct(obj, message_t, &message_data_type, m);
+    while (!NIL_P(m->parent)) {
+        obj = m->parent;
+        TypedData_Get_Struct(obj, message_t, &message_data_type, m);
+    }
+    return obj;
+}
+
+static VALUE
+borrow_serials_hash(VALUE root_obj, int create)
+{
+    message_t *root;
+
+    TypedData_Get_Struct(root_obj, message_t, &message_data_type, root);
+    if (NIL_P(root->borrow_serials) && create) {
+        root->borrow_serials = rb_hash_new();
+    }
+    return root->borrow_serials;
+}
+
+/* The serial `tree` currently has in the root's map (0 when never retired
+ * or never registered; `create` registers it so a later retire is seen). */
+static unsigned long
+borrow_current_serial(VALUE root_obj, pbw_message *tree, int create)
+{
+    VALUE hash = borrow_serials_hash(root_obj, create);
+    VALUE key;
+    VALUE cur;
+
+    if (NIL_P(hash)) {
+        return 0;
+    }
+    key = ULL2NUM((unsigned long long)(uintptr_t)tree);
+    cur = rb_hash_aref(hash, key);
+    if (NIL_P(cur)) {
+        if (create) {
+            rb_hash_aset(hash, key, ULONG2NUM(0));
+        }
+        return 0;
+    }
+    return NUM2ULONG(cur);
+}
+
+/* A subtree pointer is about to be freed by a field replacement: bump its
+ * serial so every borrow taken at the old serial stays dead even if the
+ * address is reused for the replacement. */
+static void
+borrow_retire_ptr(VALUE any_obj, pbw_message *tree)
+{
+    VALUE root_obj;
+    VALUE hash;
+    VALUE key;
+    VALUE cur;
+    unsigned long serial;
+
+    if (tree == NULL) {
+        return;
+    }
+    root_obj = message_root_obj(any_obj);
+    hash = borrow_serials_hash(root_obj, 1);
+    key = ULL2NUM((unsigned long long)(uintptr_t)tree);
+    cur = rb_hash_aref(hash, key);
+    serial = NIL_P(cur) ? 0 : NUM2ULONG(cur);
+    rb_hash_aset(hash, key, ULONG2NUM(serial + 1));
+}
+
+/* Is `kid` still stored in `parent`'s tree under some message field?
+ * Pointer comparison only: when the parent replaces a field the core frees
+ * the old subtree, so a borrowed view of it must be recognized by its
+ * address and never dereferenced. */
+static int
+tree_contains_child(pbw_message *tree, VALUE parent_obj, pbw_message *kid)
+{
+    type_t *ptype = message_type_of(parent_obj);
+    size_t i;
+
+    for (i = 0; i < ptype->count; i++) {
+        field_t *f = &ptype->fields[i];
+        pbw_value *value;
+
+        if (f->type != PBW_TYPE_MESSAGE && f->type != PBW_TYPE_GROUP) {
+            continue;
+        }
+        value = pbw_message_get_field(tree, f->df);
+        if (value == NULL) {
+            continue;
+        }
+        if (f->repeated) {
+            size_t n = pbw_value_count(value);
+            size_t j;
+
+            for (j = 0; j < n; j++) {
+                if (pbw_value_get_message(pbw_value_at(value, j)) == kid) {
+                    return 1;
+                }
+            }
+        } else if (pbw_value_get_message(value) == kid) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* A borrowed chain stays live while every link is still stored in its
+ * parent. Validated root-down: the root tree is alive (its owner is a
+ * builder), and each link is confirmed present in its parent before that
+ * node's own tree is dereferenced for the next link, so a replaced subtree
+ * is never read through. Returns 1 live, 0 replaced, -1 out of memory. */
+static int
+borrowed_chain_live(VALUE obj, message_t *message)
+{
+    VALUE *anc;
+    VALUE p;
+    size_t count = 0;
+    size_t i;
+    int live = 1;
+
+    p = message->parent;
+    while (!NIL_P(p)) {
+        message_t *pm;
+
+        TypedData_Get_Struct(p, message_t, &message_data_type, pm);
+        count++;
+        p = pm->parent;
+    }
+    anc = (VALUE *)malloc(count * sizeof(VALUE));
+    if (anc == NULL) {
+        return -1;
+    }
+    p = message->parent;
+    for (i = 0; i < count; i++) {
+        message_t *pm;
+
+        anc[i] = p;
+        TypedData_Get_Struct(p, message_t, &message_data_type, pm);
+        p = pm->parent;
+    }
+    for (i = count; i > 0; i--) {
+        VALUE parent_obj = anc[i - 1];
+        VALUE node_obj = i > 1 ? anc[i - 2] : obj;
+        message_t *pm;
+        message_t *nm;
+
+        TypedData_Get_Struct(parent_obj, message_t, &message_data_type, pm);
+        TypedData_Get_Struct(node_obj, message_t, &message_data_type, nm);
+        /* Containment alone is not identity: the freed address may have
+         * been reused for the replacement subtree. The serial the borrow
+         * was taken at must still be current. */
+        if (nm->borrow_serial !=
+                borrow_current_serial(anc[count - 1], nm->tree, 0) ||
+            !tree_contains_child(pm->tree, parent_obj, nm->tree)) {
+            live = 0;
+            break;
+        }
+    }
+    free(anc);
+    return live;
+}
+
 static VALUE
 message_borrowed(VALUE parent, VALUE type, pbw_message *tree)
 {
@@ -1387,6 +1588,8 @@ message_borrowed(VALUE parent, VALUE type, pbw_message *tree)
     message->holder = owner->holder;
     message->parent = parent;
     message->owned = 0;
+    message->borrow_serial =
+        borrow_current_serial(message_root_obj(parent), tree, 1);
     holder_ref(owner->holder);
     return obj;
 }
@@ -1438,6 +1641,19 @@ message_tree(VALUE obj, message_t **out)
         }
         parent = owner->parent;
     }
+    if (!NIL_P(message->parent)) {
+        /* The ancestors are builders, but a replaced field frees the old
+         * subtree under this view: refuse it like a closed one. */
+        int live = borrowed_chain_live(obj, message);
+
+        if (live < 0) {
+            rb_raise(eError, "out of memory");
+        }
+        if (!live) {
+            rb_raise(eError, "%s: message is closed",
+                     type_name(message_type_of(obj)));
+        }
+    }
     return message->tree;
 }
 
@@ -1463,6 +1679,60 @@ value_error(VALUE owner, field_t *f, const char *expected)
              type_name(message_type_of(owner)), RSTRING_PTR(f->name), expected);
 }
 
+/* The core stores integers in 64 bits and truncates to the field width on
+ * encode, so an out-of-width value would silently wrap (-1 into a uint32
+ * reads back as 2^64-1, 2^40 into an int32 round-trips as 0). Reject it at
+ * the boundary instead. The 64-bit signed conversion runs here too, so a
+ * bignum that NUM2LL would refuse raises before any element of a repeated
+ * assignment is built. */
+static void
+int_range_check(field_t *f, VALUE value)
+{
+    /* The builder already requires an Integer; the generated model is a
+     * plain Ruby object, where rb_num2ll would otherwise silently truncate
+     * a Float or Rational (and run a custom to_int) on its way through. */
+    if (!RB_INTEGER_TYPE_P(value)) {
+        rb_raise(rb_eTypeError, "%s: expected an Integer",
+                 RSTRING_PTR(f->name));
+    }
+    switch ((pbw_type)f->type) {
+    case PBW_TYPE_INT32:
+    case PBW_TYPE_SINT32:
+    case PBW_TYPE_SFIXED32:
+    case PBW_TYPE_ENUM: {
+        long long v = NUM2LL(value);
+
+        if (v < INT32_MIN || v > INT32_MAX) {
+            rb_raise(rb_eRangeError, "%s: value out of range for a 32-bit "
+                                     "signed integer",
+                     RSTRING_PTR(f->name));
+        }
+        return;
+    }
+    case PBW_TYPE_UINT32:
+    case PBW_TYPE_FIXED32:
+        if (NUM2ULL(value) > 0xffffffffull) {
+            rb_raise(rb_eRangeError, "%s: value out of range for a 32-bit "
+                                     "unsigned integer",
+                     RSTRING_PTR(f->name));
+        }
+        return;
+    case PBW_TYPE_UINT64:
+    case PBW_TYPE_FIXED64:
+        /* NUM2ULL wraps a negative fixnum instead of raising; only the exact
+         * value round-trips. */
+        if (!rb_equal(ULL2NUM(NUM2ULL(value)), value)) {
+            rb_raise(rb_eRangeError, "%s: value out of range for an unsigned "
+                                     "64-bit integer",
+                     RSTRING_PTR(f->name));
+        }
+        return;
+    default:
+        (void)NUM2LL(value);
+        return;
+    }
+}
+
 /* Everything value_build() would reject, checked before any value is allocated,
  * so a bad element cannot leave a half-applied repeated field behind. */
 static void
@@ -1474,6 +1744,13 @@ validate_value(VALUE owner, field_t *f, VALUE value)
         if (!RB_TYPE_P(value, T_STRING)) {
             value_error(owner, f, "a String");
         }
+        if (f->type == PBW_TYPE_STRING && f->utf8_check &&
+            !pbw_utf8_valid((const uint8_t *)RSTRING_PTR(value),
+                            (size_t)RSTRING_LEN(value))) {
+            rb_raise(rb_eArgError, "%s.%s: invalid UTF-8",
+                     type_name(message_type_of(owner)),
+                     RSTRING_PTR(f->name));
+        }
         return;
     case PBW_TYPE_MESSAGE:
     case PBW_TYPE_GROUP: {
@@ -1482,8 +1759,24 @@ validate_value(VALUE owner, field_t *f, VALUE value)
         if (!rb_obj_is_kind_of(value, cMessage)) {
             value_error(owner, f, "a message");
         }
-        if (value == owner) {
-            rb_raise(eError, "a message cannot contain itself");
+        {
+            /* Refuse the owner itself and every ancestor it was borrowed
+             * from, before anything is moved: handing an ancestor to its
+             * own descendant would close a cycle in the C tree, and the
+             * core's rejection would then destroy the caller's message
+             * (value_build has already forgotten it by then). */
+            VALUE ancestor = owner;
+
+            while (!NIL_P(ancestor)) {
+                message_t *am;
+
+                if (ancestor == value) {
+                    rb_raise(eError, "a message cannot contain itself");
+                }
+                TypedData_Get_Struct(ancestor, message_t,
+                                     &message_data_type, am);
+                ancestor = am->parent;
+            }
         }
         TypedData_Get_Struct(value, message_t, &message_data_type, sub);
         if (sub->kind == MSG_CLOSED || sub->tree == NULL) {
@@ -1519,6 +1812,7 @@ validate_value(VALUE owner, field_t *f, VALUE value)
         if (!RB_INTEGER_TYPE_P(value)) {
             value_error(owner, f, "an Integer");
         }
+        int_range_check(f, value);
         return;
     }
 }
@@ -1665,6 +1959,10 @@ object_scalar_present(field_t *f, VALUE value)
         if (NIL_P(value)) {
             return 0;
         }
+        if (!RB_INTEGER_TYPE_P(value)) {
+            rb_raise(rb_eTypeError, "%s: expected an Integer",
+                     RSTRING_PTR(f->name));
+        }
         return scalar_is_unsigned(f->type) ? rb_num2ull(value) != 0
                                            : rb_num2ll(value) != 0;
     }
@@ -1681,6 +1979,12 @@ object_scalar_value(field_t *f, VALUE value, pbw_ctx *ctx)
     case PBW_TYPE_STRING:
     case PBW_TYPE_BYTES:
         Check_Type(value, T_STRING);
+        if (f->type == PBW_TYPE_STRING && f->utf8_check &&
+            !pbw_utf8_valid((const uint8_t *)RSTRING_PTR(value),
+                            (size_t)RSTRING_LEN(value))) {
+            rb_raise(rb_eArgError, "%s: invalid UTF-8",
+                     RSTRING_PTR(f->name));
+        }
         return pbw_value_new_bytes_ctx(ctx, RSTRING_PTR(value),
                                        (size_t)RSTRING_LEN(value));
     case PBW_TYPE_FLOAT: {
@@ -1704,8 +2008,10 @@ object_scalar_value(field_t *f, VALUE value, pbw_ctx *ctx)
     case PBW_TYPE_SFIXED32:
     case PBW_TYPE_SFIXED64:
     case PBW_TYPE_ENUM:
+        int_range_check(f, value);
         return pbw_value_new_uint_ctx(ctx, (uint64_t)rb_num2ll(value));
     default:
+        int_range_check(f, value);
         return pbw_value_new_uint_ctx(ctx, rb_num2ull(value));
     }
 }
@@ -1928,6 +2234,11 @@ object_decode_bytes(type_t *type, const uint8_t *data, size_t len,
                 rb_raise(eError, "%s: invalid serialized data",
                          type_name(type));
             }
+            if (f->type == PBW_TYPE_STRING && f->utf8_check &&
+                !pbw_utf8_valid(r.p, (size_t)plen)) {
+                rb_raise(eError, "%s: invalid serialized data",
+                         type_name(type));
+            }
             if (f->type != PBW_TYPE_MESSAGE &&
                 f->type != PBW_TYPE_STRING &&
                 f->type != PBW_TYPE_BYTES) {
@@ -2063,13 +2374,14 @@ object_default(field_t *f)
 }
 
 static void object_fill(pbw_message *msg, type_t *type, VALUE obj,
-                        pbw_ctx *ctx);
+                        pbw_ctx *ctx, uint32_t depth);
 
 typedef struct {
     pbw_message *msg;
     type_t *type;
     VALUE obj;
     pbw_ctx *ctx;
+    uint32_t depth;
 } object_fill_args;
 
 static VALUE
@@ -2077,15 +2389,23 @@ object_fill_protected(VALUE argp)
 {
     object_fill_args *a = (object_fill_args *)(void *)argp;
 
-    object_fill(a->msg, a->type, a->obj, a->ctx);
+    object_fill(a->msg, a->type, a->obj, a->ctx, a->depth);
     return Qnil;
 }
 
-/* Walk the generated model's ivars in descriptor order and fill the tree. */
+/* Walk the generated model's ivars in descriptor order and fill the tree.
+ * The model is a plain Ruby object graph: a self-referential one (a Node
+ * whose next is itself) would recurse here until the Ruby stack guard (or
+ * the C stack) gave out, instead of the nesting error decode raises. */
 static void
-object_fill(pbw_message *msg, type_t *type, VALUE obj, pbw_ctx *ctx)
+object_fill(pbw_message *msg, type_t *type, VALUE obj, pbw_ctx *ctx,
+            uint32_t depth)
 {
     size_t i;
+
+    if (depth >= RB_PBW_MAX_DEPTH) {
+        rb_raise(eError, "%s: nesting limit exceeded", type_name(type));
+    }
 
     for (i = 0; i < type->count; i++) {
         field_t *f = &type->fields[i];
@@ -2114,7 +2434,8 @@ object_fill(pbw_message *msg, type_t *type, VALUE obj, pbw_ctx *ctx)
                         rb_raise(eError, "%s.%s: out of memory",
                                  type_name(type), RSTRING_PTR(f->name));
                     }
-                    object_fill(child, field_sub_type(f), item, ctx);
+                    object_fill(child, field_sub_type(f), item, ctx,
+                                depth + 1);
                 } else {
                     pbw_value *built = object_scalar_value(f, item, ctx);
 
@@ -2141,7 +2462,8 @@ object_fill(pbw_message *msg, type_t *type, VALUE obj, pbw_ctx *ctx)
                 rb_raise(eError, "%s.%s: out of memory", type_name(type),
                          RSTRING_PTR(f->name));
             }
-            object_fill(child, field_sub_type(f), child_obj, ctx);
+            object_fill(child, field_sub_type(f), child_obj, ctx,
+                        depth + 1);
             continue;
         }
 
@@ -2177,6 +2499,22 @@ object_fill(pbw_message *msg, type_t *type, VALUE obj, pbw_ctx *ctx)
 /* One decoded message as an instance of the mapped host class. See
  * object_decode_bytes above: decode goes straight from the wire, no tree. */
 
+static size_t
+size_arg(VALUE value, const char *what)
+{
+    long long n;
+
+    if (!RB_INTEGER_TYPE_P(value)) {
+        rb_raise(rb_eTypeError, "%s: expected an Integer", what);
+    }
+    n = NUM2LL(value);
+    if (n < 0) {
+        /* NUM2SIZET would silently wrap a negative cap to SIZE_MAX. */
+        rb_raise(eError, "%s must not be negative", what);
+    }
+    return (size_t)n;
+}
+
 static VALUE
 type_encode_object(VALUE self, VALUE obj)
 {
@@ -2189,6 +2527,12 @@ type_encode_object(VALUE self, VALUE obj)
     pbw_status status;
 
     TypedData_Get_Struct(self, type_t, &type_data_type, type);
+    if (type->desc == NULL) {
+        rb_raise(eError, "type is not initialized");
+    }
+    if (type->encoding) {
+        rb_raise(eError, "%s: reentrant encode_object", type_name(type));
+    }
     if (type->ctx == NULL) {
         type->ctx = pbw_ctx_new();
         if (type->ctx == NULL) {
@@ -2204,7 +2548,16 @@ type_encode_object(VALUE self, VALUE obj)
     args.type = type;
     args.obj = obj;
     args.ctx = type->ctx;
+    args.depth = 0;
+    /* The fill converts Ruby numerics, which can run user code (a Numeric
+     * subclass overriding to_f/to_int) that re-enters encode_object on this
+     * Type and resets the shared ctx arena under the tree being filled.
+     * Refuse the inner call (checked above, before the reset) instead of
+     * corrupting the outer encode. No Ruby call runs between the check and
+     * this set, so the window cannot be entered. */
+    type->encoding = 1;
     rb_protect(object_fill_protected, (VALUE)(void *)&args, &state);
+    type->encoding = 0;
     if (state != 0) {
         rb_jump_tag(state);
     }
@@ -2230,6 +2583,9 @@ type_decode_object(int argc, VALUE *argv, VALUE self)
 
     rb_scan_args(argc, argv, "11", &wire, &classes);
     TypedData_Get_Struct(self, type_t, &type_data_type, type);
+    if (type->desc == NULL) {
+        rb_raise(eError, "type is not initialized");
+    }
     StringValue(wire);
     /* One C call: the layout table walks the bytes straight into the model.
      * No tree, no per-field API; stack scratch only, so a raise unwinds
@@ -2362,7 +2718,7 @@ schema_closed_p(VALUE self)
     schema_t *schema;
 
     TypedData_Get_Struct(self, schema_t, &schema_data_type, schema);
-    return schema->closed ? Qtrue : Qfalse;
+    return (schema->closed || schema->holder == NULL) ? Qtrue : Qfalse;
 }
 
 static VALUE
@@ -2372,7 +2728,9 @@ schema_inspect(VALUE self)
 
     TypedData_Get_Struct(self, schema_t, &schema_data_type, schema);
     return rb_sprintf("#<%" PRIsVALUE " %s>", rb_obj_class(self),
-                      schema->closed ? "closed" : "open");
+                      (schema->closed || schema->holder == NULL)
+                          ? "closed"
+                          : "open");
 }
 
 static VALUE
@@ -2386,6 +2744,47 @@ message_type(VALUE self)
                  type_name(message_type_of(self)));
     }
     return rb_utf8_str_new_cstr(type_name(message_type_of(self)));
+}
+
+/* Retire the subtree pointers a set on `self` is about to free: the field's
+ * old value, plus any oneof sibling the core clears when the winner changes.
+ * Runs after the new value is built and before it is stored, while the old
+ * subtree is still readable; a store that then fails only over-invalidates
+ * borrows, it never resurrects one. */
+static void
+borrow_retire_on_set(VALUE self, pbw_message *tree, type_t *type, field_t *f)
+{
+    if (f->type == PBW_TYPE_MESSAGE || f->type == PBW_TYPE_GROUP) {
+        pbw_value *value = pbw_message_get_field(tree, f->df);
+
+        if (f->repeated) {
+            if (value != NULL) {
+                size_t n = pbw_value_count(value);
+                size_t j;
+
+                for (j = 0; j < n; j++) {
+                    borrow_retire_ptr(
+                        self, pbw_value_get_message(pbw_value_at(value, j)));
+                }
+            }
+        } else {
+            borrow_retire_ptr(self, pbw_value_get_message(value));
+        }
+    }
+    if (f->oneof != 0 && !f->repeated) {
+        size_t i;
+
+        for (i = 0; i < type->count; i++) {
+            field_t *g = &type->fields[i];
+
+            if (g != f && g->oneof == f->oneof &&
+                (g->type == PBW_TYPE_MESSAGE || g->type == PBW_TYPE_GROUP)) {
+                borrow_retire_ptr(self,
+                                  pbw_value_get_message(
+                                      pbw_message_get_field(tree, g->df)));
+            }
+        }
+    }
 }
 
 static VALUE
@@ -2411,6 +2810,7 @@ message_set(VALUE self, VALUE key, VALUE value)
             }
             rb_raise(eError, "out of memory");
         }
+        borrow_retire_on_set(self, tree, type, f);
         status = pbw_message_set_field(tree, descriptor_field, built);
         if (status != PBW_OK) {
             pbw_value_free(built);
@@ -2429,6 +2829,22 @@ message_set(VALUE self, VALUE key, VALUE value)
         for (i = 0; i < count; i++) {
             validate_value(self, f, RARRAY_AREF(value, i));
         }
+        if (f->type == PBW_TYPE_MESSAGE || f->type == PBW_TYPE_GROUP) {
+            /* The same object twice would move on the first element and
+             * fail (destroying the earlier elements) on the second:
+             * reject it while nothing has been handed over yet. */
+            long j;
+
+            for (i = 0; i < count; i++) {
+                for (j = 0; j < i; j++) {
+                    if (RARRAY_AREF(value, i) == RARRAY_AREF(value, j)) {
+                        rb_raise(eError,
+                                 "%s.%s: the message was already moved",
+                                 type_name(type), RSTRING_PTR(f->name));
+                    }
+                }
+            }
+        }
         values = count > 0 ? ALLOC_N(pbw_value *, (size_t)count) : NULL;
         for (i = 0; i < count; i++) {
             values[i] = value_build(f, RARRAY_AREF(value, i), &moved);
@@ -2446,6 +2862,7 @@ message_set(VALUE self, VALUE key, VALUE value)
                 rb_raise(eError, "out of memory");
             }
         }
+        borrow_retire_on_set(self, tree, type, f);
         pbw_message_clear(tree, f->number);
         for (i = 0; i < count; i++) {
             status = pbw_message_set_field(tree, descriptor_field, values[i]);
@@ -2531,7 +2948,18 @@ message_encode(VALUE self)
     {
         pbw_message *tree = message_read_tree(self, &message);
         size_t cap = message->enc_cap;
-        size_t wire = pbw_message_wire_size(tree);
+        size_t wire = 0;
+        pbw_status sizing =
+            pbw_message_encoded_size(tree, &wire);
+
+        /* pbw_encode_to reports PBW_ERR_LIMIT for a too-small buffer and
+         * for an over-deep tree alike: sizing first refuses the deep tree
+         * here, instead of the retry loop below doubling forever (until
+         * rb_str_buf_new raises NoMemoryError) for a limit size cannot fix. */
+        if (sizing != PBW_OK) {
+            rb_raise(eError, "%s: %s", type_name(message_type_of(self)),
+                     pbw_strerror(sizing));
+        }
 
         if (cap == 0) {
             cap = wire > 0 ? wire + 32 : 256;
@@ -2553,6 +2981,12 @@ message_encode(VALUE self)
                 rb_raise(eError, "%s: %s",
                          type_name(message_type_of(self)),
                          pbw_strerror(status));
+            }
+            if (cap >= wire + PBW_ENCODE_SLACK) {
+                /* A buffer this size always fits: the limit is not size. */
+                rb_raise(eError, "%s: %s",
+                         type_name(message_type_of(self)),
+                         pbw_strerror(PBW_ERR_LIMIT));
             }
             if (cap > ((size_t)-1) / 2) {
                 rb_raise(eError, "%s: message too large to encode",
@@ -2945,12 +3379,15 @@ typedef struct {
 
 typedef struct {
     pbw_pool *pool;
+    long live;         /* contexts currently acquired from this pool */
+    int close_pending; /* closed while acquired: free at the last return */
 } pool_t;
 
 static VALUE cPool;
 static VALUE cContext;
 
 static const rb_data_type_t ctx_data_type;
+static const rb_data_type_t pool_data_type;
 
 /* Optional limits hash (nil = core defaults): {max_bytes:, max_depth:}. */
 static void
@@ -3068,7 +3505,7 @@ message_encode_cap(VALUE self, VALUE capval, int delimited)
 {
     message_t *message;
     pbw_message *tree;
-    size_t cap = (size_t)NUM2SIZET(capval);
+    size_t cap = size_arg(capval, "cap");
     VALUE out;
     size_t len = 0;
     pbw_status status;
@@ -3111,72 +3548,46 @@ message_encode_delimited_to(VALUE self, VALUE cap)
     return message_encode_cap(self, cap, 1);
 }
 
-struct sink_state {
-    int aborted;
-};
-
-/* Streams 8 KiB chunks to the block; the block aborts by returning false. */
-static pbw_status
-sink_yield(const uint8_t *data, size_t len, void *opaque)
-{
-    struct sink_state *st = (struct sink_state *)opaque;
-    VALUE chunk = rb_str_new((const char *)data, (long)len);
-    VALUE ret = rb_yield(chunk);
-
-    if (!RTEST(ret)) {
-        st->aborted = 1;
-        return PBW_ERR_INVALID;
-    }
-    return PBW_OK;
-}
-
+/* Streams 8 KiB chunks to the block; the block aborts by returning false.
+ * The message is encoded whole first: the block is Ruby code and may
+ * mutate or close the message, which would free the tree (or, for a wire
+ * view, the bytes) the core is still walking. Chunking the snapshot keeps
+ * the output the encoding of the message as it was at the call. */
 static VALUE
 message_encode_sink(VALUE self)
 {
+    VALUE bytes;
     message_t *message;
-    pbw_message *tree;
-    struct sink_state st;
-    pbw_status status;
+    int wire;
+    size_t len;
+    size_t off = 0;
 
     if (!rb_block_given_p()) {
         rb_raise(eError, "encode_sink needs a block");
     }
     TypedData_Get_Struct(self, message_t, &message_data_type, message);
-    if (message->kind == MSG_CLOSED) {
-        rb_raise(eError, "%s: message is closed",
-                 type_name(message_type_of(self)));
-    }
-    if (message->kind == MSG_WIRE) {
-        /* Wire views only borrow their bytes: chunk the copy. */
-        size_t off = 0;
-
-        while (off < message->len || (message->len == 0 && off == 0)) {
-            size_t n = message->len - off < 8192 ? message->len - off : 8192;
-            VALUE chunk = rb_str_new((const char *)message->data +
-                                     message->off + off, (long)n);
-            if (!RTEST(rb_yield(chunk))) {
-                rb_raise(eError, "%s: sink aborted",
-                         type_name(message_type_of(self)));
-            }
-            off += n;
-            if (message->len == 0) {
-                break;
-            }
-        }
-        return self;
-    }
-    tree = message_read_tree(self, &message);
-    st.aborted = 0;
-    /* A raising block longjmps through the core, which holds no
-     * allocations across the sink call (stack buffer only). */
-    status = pbw_encode_sink(tree, sink_yield, &st);
-    if (status != PBW_OK) {
-        if (st.aborted) {
+    wire = message->kind == MSG_WIRE;
+    bytes = message_encode(self);
+    len = (size_t)RSTRING_LEN(bytes);
+    if (len == 0) {
+        /* Keep the old per-kind empty behavior: the core sink fed no
+         * chunk for an empty builder, the wire arm fed one empty chunk. */
+        if (wire && !RTEST(rb_yield(rb_str_new("", 0)))) {
             rb_raise(eError, "%s: sink aborted",
                      type_name(message_type_of(self)));
         }
-        rb_raise(eError, "%s: %s", type_name(message_type_of(self)),
-                 pbw_strerror(status));
+        return self;
+    }
+    while (off < len) {
+        size_t n = len - off < 8192 ? len - off : 8192;
+        VALUE chunk =
+            rb_str_new(RSTRING_PTR(bytes) + off, (long)n);
+
+        if (!RTEST(rb_yield(chunk))) {
+            rb_raise(eError, "%s: sink aborted",
+                     type_name(message_type_of(self)));
+        }
+        off += n;
     }
     return self;
 }
@@ -3531,6 +3942,18 @@ ctx_mark(void *ptr)
     }
 }
 
+/* One acquired context came back: a pool closed underneath it is freed
+ * only now, when nobody can release into it any more. Releasing into a
+ * freed (and possibly reused) pool would corrupt a stranger's freelist. */
+static void
+pool_live_done(pool_t *pool)
+{
+    if (--pool->live == 0 && pool->close_pending && pool->pool != NULL) {
+        pbw_pool_free(pool->pool);
+        pool->pool = NULL;
+    }
+}
+
 static void
 ctx_free(void *ptr)
 {
@@ -3543,7 +3966,14 @@ ctx_free(void *ptr)
         if (ctx->pool != NULL && !ctx->released) {
             /* Collected while acquired: hand it back so the pool's
              * freelist never dangles. */
+            pool_t *pool = NULL;
+
             pbw_pool_release(ctx->pool, ctx->ctx);
+            if (!NIL_P(ctx->pool_obj)) {
+                TypedData_Get_Struct(ctx->pool_obj, pool_t,
+                                     &pool_data_type, pool);
+                pool_live_done(pool);
+            }
         } else if (ctx->pool == NULL) {
             pbw_ctx_free(ctx->ctx);
         }
@@ -3635,8 +4065,8 @@ pool_s_new(int argc, VALUE *argv, VALUE klass)
 
     rb_scan_args(argc, argv, "02", &max_idle, &retain_cap);
     obj = typed_object_alloc(klass, &pool_data_type, (void **)&pool);
-    pool->pool = pbw_pool_new(NIL_P(max_idle) ? 0 : (size_t)NUM2SIZET(max_idle),
-                              NIL_P(retain_cap) ? 0 : (size_t)NUM2SIZET(retain_cap));
+    pool->pool = pbw_pool_new(NIL_P(max_idle) ? 0 : size_arg(max_idle, "max_idle"),
+                              NIL_P(retain_cap) ? 0 : size_arg(retain_cap, "retain_cap"));
     if (pool->pool == NULL) {
         rb_raise(eError, "out of memory");
     }
@@ -3653,7 +4083,7 @@ pool_acquire(VALUE self)
     VALUE obj;
 
     TypedData_Get_Struct(self, pool_t, &pool_data_type, pool);
-    if (pool->pool == NULL) {
+    if (pool->pool == NULL || pool->close_pending) {
         rb_raise(eError, "pool is closed");
     }
     ctx = pbw_pool_acquire(pool->pool);
@@ -3667,6 +4097,7 @@ pool_acquire(VALUE self)
     c->released = 0;
     c->gen = 0;
     c->retain_cap = 0;
+    pool->live++;
     return obj;
 }
 
@@ -3687,6 +4118,7 @@ pool_release(VALUE self, VALUE ctx_obj)
     pbw_pool_release(pool->pool, ctx->ctx);
     ctx->released = 1;
     ctx->gen++;
+    pool_live_done(pool);
     return self;
 }
 
@@ -3708,9 +4140,16 @@ pool_close(VALUE self)
     pool_t *pool;
 
     TypedData_Get_Struct(self, pool_t, &pool_data_type, pool);
-    if (pool->pool != NULL) {
-        pbw_pool_free(pool->pool);
-        pool->pool = NULL;
+    if (pool->pool != NULL && !pool->close_pending) {
+        if (pool->live > 0) {
+            /* Acquired contexts are still out there holding the raw C
+             * pointer: defer the free to the last release (see
+             * pool_live_done) instead of freeing under them. */
+            pool->close_pending = 1;
+        } else {
+            pbw_pool_free(pool->pool);
+            pool->pool = NULL;
+        }
     }
     return self;
 }
@@ -3766,7 +4205,7 @@ context_set_retain_cap(VALUE self, VALUE cap)
 {
     ctx_t *ctx = ctx_ptr(self);
 
-    ctx->retain_cap = (size_t)NUM2SIZET(cap);
+    ctx->retain_cap = size_arg(cap, "retain_cap");
     pbw_ctx_set_retain_cap(ctx->ctx, ctx->retain_cap);
     return self;
 }
@@ -3788,7 +4227,14 @@ context_close(VALUE self)
     TypedData_Get_Struct(self, ctx_t, &ctx_data_type, ctx);
     if (ctx->ctx != NULL && !ctx->released) {
         if (ctx->pool != NULL) {
+            pool_t *pool = NULL;
+
             pbw_pool_release(ctx->pool, ctx->ctx);
+            if (!NIL_P(ctx->pool_obj)) {
+                TypedData_Get_Struct(ctx->pool_obj, pool_t,
+                                     &pool_data_type, pool);
+                pool_live_done(pool);
+            }
         } else {
             pbw_ctx_free(ctx->ctx);
         }
@@ -3901,7 +4347,8 @@ message_close(VALUE self)
     message_t *message;
 
     TypedData_Get_Struct(self, message_t, &message_data_type, message);
-    if (message->kind == MSG_BUILDER || message->kind == MSG_CTX) {
+    if (message->kind == MSG_BUILDER || message->kind == MSG_CTX ||
+        message->kind == MSG_WIRE) {
         if (message->owned && message->tree != NULL) {
             pbw_message_free(message->tree);
         }

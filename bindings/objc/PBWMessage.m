@@ -6,12 +6,42 @@
 
 #include <string.h>
 
+/* NSNumber's objCType distinguishes the unsigned encodings: converting an
+ * unsigned 64-bit value through longLongValue wraps it (UINT64_MAX reads as
+ * -1), so range checks against signed fields must look at the raw type. */
+static BOOL
+PBWNumberIsUnsigned(NSNumber *number)
+{
+    const char *type = number.objCType;
+
+    return type != NULL && strchr("CSILQ", type[0]) != NULL;
+}
+
+/* A floating-point NSNumber must not truncate into an integer field:
+ * @1.9 for an int32 stored 1 and @-0.9 for a uint32 stored 0, both
+ * reporting success. Integral values are not exempted: the caller has
+ * the integer NSNumber constructors for that. */
+static BOOL
+PBWNumberIsFloating(NSNumber *number)
+{
+    const char *type = number.objCType;
+
+    return type != NULL && (type[0] == 'f' || type[0] == 'd');
+}
+
 @implementation PBWMessage {
     PBWSchema *_schema; /* strong: owns the descriptor below */
     const pbw_descriptor *_descriptor;
     pbw_message *_message; /* the C tree; freed here when _ownsMessage */
     BOOL _ownsMessage;
-    PBWMessage *_parent;  /* strong: a view must not outlive its storage */
+    PBWMessage *_parent;         /* strong: a view must not outlive its storage */
+    uint32_t _parentFieldNumber; /* field of _parent holding this view (0: root) */
+    BOOL _dead;                  /* permanently invalidated by the parent wrapper that made it */
+    /* Child-view registry, kept on the root wrapper and keyed by parent
+     * tree pointer then field number: two wrappers can view the same tree
+     * node, and a mutation through either must retire the views made
+     * through the other. */
+    NSMutableDictionary<NSValue *, NSMutableDictionary<NSNumber *, NSHashTable<PBWMessage *> *> *> *_childViews;
     PBWContext *_context; /* strong when decoded with one: it owns the tree */
 }
 
@@ -70,10 +100,160 @@
     return name != NULL ? @(name) : @"";
 }
 
+/* A nested view is live only while its parent's slot (or list) still holds
+ * this exact C tree. Clearing or replacing the field frees the subtree the
+ * view points at, so a held view must stop touching it instead of reading
+ * freed memory. Roots (no parent) are always live: their storage dies with
+ * the wrapper itself, and context roots follow the documented reset rule. */
+- (BOOL)viewIsLive
+{
+    const pbw_field *field;
+    pbw_value *value;
+    size_t count, i;
+
+    if (_dead) {
+        return NO;
+    }
+    if (_parent == nil) {
+        return YES;
+    }
+    if (![_parent viewIsLive]) {
+        return NO;
+    }
+    field = pbw_descriptor_find_field(_parent->_descriptor, _parentFieldNumber);
+    if (field == NULL) {
+        return NO;
+    }
+    value = pbw_message_get(_parent->_message, _parentFieldNumber);
+    if (value == NULL) {
+        return NO;
+    }
+    if (pbw_field_label(field) != PBW_LABEL_REPEATED) {
+        return pbw_value_get_message(value) == _message;
+    }
+    count = pbw_value_count(value);
+    for (i = 0; i < count; i++) {
+        if (pbw_value_get_message(pbw_value_at(value, i)) == _message) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+/* The wrapper at the top of this view's parent chain: it owns the child
+ * registry for the whole tree, so views made through any alias wrapper
+ * of a tree node are found when another alias mutates that node. */
+- (PBWMessage *)rootView
+{
+    PBWMessage *root = self;
+
+    while (root->_parent != nil) {
+        root = root->_parent;
+    }
+    return root;
+}
+
+/* Track views by (parent tree, field number) on the root wrapper, so a
+ * later clear or replacement of that field can retire them for good.
+ * Pointer equality alone is not enough: freeing a subtree and allocating
+ * the next nested message of the same field usually reuses the same
+ * address, which would resurrect the old view as an alias of the new
+ * message. Keying by the parent tree (not the wrapper object) is what
+ * makes a mutation through one alias wrapper retire views made through
+ * another wrapper viewing the same tree. */
+- (void)registerChildView:(PBWMessage *)view fieldNumber:(uint32_t)number
+{
+    PBWMessage *root;
+    NSValue *parentKey;
+    NSMutableDictionary *byField;
+    NSNumber *key = @(number);
+    NSHashTable<PBWMessage *> *views;
+
+    if (_message == NULL) {
+        return;
+    }
+    root = [self rootView];
+    parentKey = [NSValue valueWithPointer:(void *)_message];
+    byField = root->_childViews[parentKey];
+    if (byField == nil) {
+        if (root->_childViews == nil) {
+            root->_childViews = [NSMutableDictionary dictionary];
+        }
+        byField = [NSMutableDictionary dictionary];
+        root->_childViews[parentKey] = byField;
+    }
+    views = byField[key];
+    if (views == nil) {
+        views = [NSHashTable weakObjectsHashTable];
+        byField[key] = views;
+    }
+    [views addObject:view];
+}
+
+- (void)invalidateChildViewsForFieldNumber:(uint32_t)number
+{
+    PBWMessage *root = [self rootView];
+    NSValue *parentKey = [NSValue valueWithPointer:(void *)_message];
+    NSMutableDictionary *byField = root->_childViews[parentKey];
+    NSNumber *key = @(number);
+    NSHashTable<PBWMessage *> *views = byField[key];
+
+    for (PBWMessage *view in views) {
+        view->_dead = YES;
+    }
+    [byField removeObjectForKey:key];
+    if (byField.count == 0) {
+        [root->_childViews removeObjectForKey:parentKey];
+    }
+}
+
+/* Retire views of this field and of any oneof sibling: storing a member
+ * clears the previously set sibling in the core, freeing its subtree. */
+- (void)invalidateChildViewsForField:(const pbw_field *)field
+                           excluding:(uint32_t)skip
+{
+    uint32_t index = pbw_field_oneof_index(field);
+    size_t count, i;
+
+    if (pbw_field_number(field) != skip) {
+        [self invalidateChildViewsForFieldNumber:pbw_field_number(field)];
+    }
+    if (index == 0) {
+        return;
+    }
+    count = pbw_descriptor_field_count(_descriptor);
+    for (i = 0; i < count; i++) {
+        const pbw_field *sibling = pbw_descriptor_field_at(_descriptor, i);
+
+        if (sibling != NULL && pbw_field_oneof_index(sibling) == index &&
+            pbw_field_number(sibling) != skip) {
+            [self invalidateChildViewsForFieldNumber:pbw_field_number(sibling)];
+        }
+    }
+}
+
+/* YES (with *error set) when this view's tree has been freed under it: the
+ * direct _message entry points fail here instead of following the pointer. */
+- (BOOL)failIfDeadView:(NSError **)error
+{
+    if ([self viewIsLive]) {
+        return NO;
+    }
+    PBWSetError(error, PBW_ERR_INVALID, @"stale message view");
+    return YES;
+}
+
 - (const pbw_field *)fieldForName:(NSString *)name
 {
-    const char *utf8 = name.UTF8String;
+    const char *utf8;
 
+    /* A dead view reads as "no such field" everywhere through here, and a
+     * name with an interior NUL must not truncate into a different field. */
+    if (![self viewIsLive] || name == nil ||
+        [name rangeOfString:@"\0"].location != NSNotFound) {
+        return NULL;
+    }
+    utf8 = name.UTF8String;
     return utf8 != NULL ? pbw_descriptor_find_field_name(_descriptor, utf8) : NULL;
 }
 
@@ -160,6 +340,11 @@
     if (pbw_field_label(field) != PBW_LABEL_REPEATED) {
         return PBWSetError(error, PBW_ERR_INVALID, @"singular field (use setValue:forField:error:)");
     }
+    /* Clearing a context-decoded (read-only) field is a no-op in the core,
+     * so an empty assignment must fail here instead of reporting success. */
+    if (count == 0 && _context != nil) {
+        return PBWSetError(error, PBW_ERR_INVALID, name);
+    }
     /* Build every element before touching the field: a bad element used to
      * leave a half-written repeated field behind. */
     if (count > 0) {
@@ -177,6 +362,7 @@
     }
     if (ok) {
         pbw_message_clear(_message, pbw_field_number(field));
+        [self invalidateChildViewsForField:field excluding:0];
         for (i = 0; i < count; i++) {
             pbw_status status =
                 pbw_message_set(_message, pbw_field_number(field), built[i]);
@@ -277,7 +463,18 @@
             continue;
         }
         key = [self objectForMapKey:pbw_message_get(item, 1) keyField:keyField];
-        itemValue = [self objectForValue:pbw_message_get(item, 2) field:valueField];
+        if (pbw_field_type(valueField) == PBW_TYPE_MESSAGE ||
+            pbw_field_type(valueField) == PBW_TYPE_GROUP) {
+            /* The value's parent is the entry message, not this one: only
+             * then does the view's liveness chain match the tree. */
+            PBWMessage *entryView = [self objectForValue:pbw_value_at(value, i)
+                                                   field:field];
+
+            itemValue = [entryView objectForValue:pbw_message_get(item, 2)
+                                            field:valueField];
+        } else {
+            itemValue = [self objectForValue:pbw_message_get(item, 2) field:valueField];
+        }
         if (key != nil && itemValue != nil) {
             out[key] = itemValue;
         }
@@ -290,6 +487,7 @@
              error:(NSError **)error
 {
     const pbw_field *field = [self fieldForName:name];
+    const pbw_field *valueField;
 
     if (field == NULL) {
         return PBWSetError(error, PBW_ERR_NOT_FOUND, name);
@@ -299,7 +497,41 @@
         !pbw_descriptor_is_map_entry(pbw_field_message_type(field))) {
         return PBWSetError(error, PBW_ERR_TYPE, name);
     }
+    /* A read-only context tree refuses every write here (the core clear
+     * is a silent no-op and addMessageForField: would fail on the first
+     * entry): fail up front, before the clear below could retire held
+     * views of a tree that is in fact unchanged. */
+    if (_context != nil) {
+        return PBWSetError(error, PBW_ERR_INVALID, name);
+    }
+    valueField = pbw_descriptor_find_field(pbw_field_message_type(field), 2);
+    /* Snapshot message values as wire bytes before clearing: the entries
+     * may be this message's own entriesForField: result, and clearing
+     * first would stale the very views being grafted (leaving a
+     * placeholder entry behind on failure). */
+    NSMutableDictionary<id, NSData *> *wireByKey = nil;
+
+    if (valueField != NULL &&
+        (pbw_field_type(valueField) == PBW_TYPE_MESSAGE ||
+         pbw_field_type(valueField) == PBW_TYPE_GROUP)) {
+        wireByKey = [NSMutableDictionary dictionaryWithCapacity:entries.count];
+        for (id key in entries) {
+            id itemValue = entries[key];
+            NSData *wire;
+
+            if (![itemValue isKindOfClass:[PBWMessage class]]) {
+                PBWSetError(error, PBW_ERR_TYPE, @"value");
+                return NO;
+            }
+            wire = [(PBWMessage *)itemValue encode:error];
+            if (wire == nil) {
+                return NO;
+            }
+            wireByKey[key] = wire;
+        }
+    }
     pbw_message_clear(_message, pbw_field_number(field));
+    [self invalidateChildViewsForField:field excluding:0];
     for (id key in entries) {
         PBWMessage *item = [self addMessageForField:name error:error];
         id itemValue = entries[key];
@@ -310,7 +542,59 @@
         if (![item setValue:key forField:@"key" error:error]) {
             return NO;
         }
-        if (![item setValue:itemValue forField:@"value" error:error]) {
+        if (valueField != NULL &&
+            (pbw_field_type(valueField) == PBW_TYPE_MESSAGE ||
+             pbw_field_type(valueField) == PBW_TYPE_GROUP)) {
+            /* entriesForField: hands back PBWMessage values for a
+             * message-valued map, so setEntries: must take them too:
+             * round-trip the value through the destination descriptor
+             * (wire-compatible graft, unknown fields included) and store
+             * the decoded tree in the entry's value slot. */
+            PBWMessage *valueView = nil;
+            PBWMessage *template = nil;
+            PBWMessage *copyRoot = nil;
+            NSData *wire = nil;
+            pbw_message *tree = NULL;
+            pbw_value *stored = NULL;
+            pbw_status status;
+
+            valueView = [item addMessageForField:@"value" error:error];
+            if (valueView == nil) {
+                return NO;
+            }
+            wire = wireByKey[key];
+            if (wire == nil) {
+                PBWSetError(error, PBW_ERR_TYPE, @"value");
+                return NO;
+            }
+            template = [PBWMessage messageWithDescriptor:
+                                       pbw_field_message_type(valueField)
+                                                  schema:_schema
+                                                   error:error];
+            if (template == nil) {
+                return NO;
+            }
+            copyRoot = [template decode:wire error:error];
+            if (copyRoot == nil) {
+                return NO;
+            }
+            /* Detach the tree from copyRoot (it would free it) and hand it
+             * to the entry: pbw_message_set takes ownership on success and
+             * replaces the placeholder value created above. */
+            tree = copyRoot->_message;
+            copyRoot->_ownsMessage = NO;
+            stored = pbw_value_new_message(tree);
+            if (stored == NULL) {
+                pbw_message_free(tree);
+                PBWSetError(error, PBW_ERR_NOMEM, name);
+                return NO;
+            }
+            status = pbw_message_set(item->_message, 2, stored);
+            if (status != PBW_OK) {
+                pbw_value_free(stored);
+                return PBWSetError(error, status, name);
+            }
+        } else if (![item setValue:itemValue forField:@"value" error:error]) {
             return NO;
         }
     }
@@ -337,13 +621,19 @@
         bytes = pbw_value_get_bytes(value, &len);
         return [NSData dataWithBytes:bytes length:len];
     case PBW_TYPE_MESSAGE:
-    case PBW_TYPE_GROUP:
-        return [[PBWMessage alloc] initWithDescriptor:pbw_field_message_type(field)
-                                               schema:_schema
-                                              message:pbw_value_get_message(value)
-                                                owned:NO
-                                               parent:self
-                                              context:_context];
+    case PBW_TYPE_GROUP: {
+        PBWMessage *view =
+            [[PBWMessage alloc] initWithDescriptor:pbw_field_message_type(field)
+                                            schema:_schema
+                                           message:pbw_value_get_message(value)
+                                             owned:NO
+                                            parent:self
+                                           context:_context];
+
+        view->_parentFieldNumber = pbw_field_number(field);
+        [self registerChildView:view fieldNumber:pbw_field_number(field)];
+        return view;
+    }
     case PBW_TYPE_BOOL:
         return @(pbw_value_get_bool(value) != 0);
     case PBW_TYPE_FLOAT:
@@ -448,10 +738,26 @@
             PBWSetError(error, PBW_ERR_TYPE, name);
             return NULL;
         }
-        number = [value longLongValue];
-        if (number < INT32_MIN || number > INT32_MAX) {
-            PBWSetError(error, PBW_ERR_TYPE, @"32-bit field out of range");
+        if (PBWNumberIsFloating(value)) {
+            PBWSetError(error, PBW_ERR_TYPE, @"floating-point value for integer field");
             return NULL;
+        }
+        /* An unsigned NSNumber above INT64_MAX would wrap to a negative
+         * long long and slip past the signed range check. */
+        if (PBWNumberIsUnsigned(value)) {
+            unsigned long long wide = [value unsignedLongLongValue];
+
+            if (wide > (unsigned long long)INT32_MAX) {
+                PBWSetError(error, PBW_ERR_TYPE, @"32-bit field out of range");
+                return NULL;
+            }
+            number = (long long)wide;
+        } else {
+            number = [value longLongValue];
+            if (number < INT32_MIN || number > INT32_MAX) {
+                PBWSetError(error, PBW_ERR_TYPE, @"32-bit field out of range");
+                return NULL;
+            }
         }
         /* Signed types are stored sign extended, like the C ABI documents. */
         stored = pbw_value_new_uint((uint64_t)(int64_t)number);
@@ -465,10 +771,24 @@
             PBWSetError(error, PBW_ERR_TYPE, name);
             return NULL;
         }
-        number = [value unsignedLongLongValue];
-        if (number > UINT32_MAX) {
-            PBWSetError(error, PBW_ERR_TYPE, @"32-bit field out of range");
+        if (PBWNumberIsFloating(value)) {
+            PBWSetError(error, PBW_ERR_TYPE, @"floating-point value for integer field");
             return NULL;
+        }
+        if (PBWNumberIsUnsigned(value)) {
+            number = [value unsignedLongLongValue];
+            if (number > UINT32_MAX) {
+                PBWSetError(error, PBW_ERR_TYPE, @"32-bit field out of range");
+                return NULL;
+            }
+        } else {
+            long long wide = [value longLongValue];
+
+            if (wide < 0 || wide > (long long)UINT32_MAX) {
+                PBWSetError(error, PBW_ERR_TYPE, @"32-bit field out of range");
+                return NULL;
+            }
+            number = (unsigned long long)wide;
         }
         stored = pbw_value_new_uint(number);
         break;
@@ -480,7 +800,21 @@
             PBWSetError(error, PBW_ERR_TYPE, name);
             return NULL;
         }
-        stored = pbw_value_new_int([value longLongValue]);
+        if (PBWNumberIsFloating(value)) {
+            PBWSetError(error, PBW_ERR_TYPE, @"floating-point value for integer field");
+            return NULL;
+        }
+        if (PBWNumberIsUnsigned(value)) {
+            unsigned long long wide = [value unsignedLongLongValue];
+
+            if (wide > (unsigned long long)INT64_MAX) {
+                PBWSetError(error, PBW_ERR_TYPE, @"64-bit field out of range");
+                return NULL;
+            }
+            stored = pbw_value_new_int((int64_t)wide);
+        } else {
+            stored = pbw_value_new_int([value longLongValue]);
+        }
         break;
     case PBW_TYPE_UINT64:
     case PBW_TYPE_FIXED64:
@@ -488,7 +822,22 @@
             PBWSetError(error, PBW_ERR_TYPE, name);
             return NULL;
         }
-        stored = pbw_value_new_uint([value unsignedLongLongValue]);
+        if (PBWNumberIsFloating(value)) {
+            PBWSetError(error, PBW_ERR_TYPE, @"floating-point value for integer field");
+            return NULL;
+        }
+        if (PBWNumberIsUnsigned(value)) {
+            stored = pbw_value_new_uint([value unsignedLongLongValue]);
+        } else {
+            long long wide = [value longLongValue];
+
+            /* A negative signed value would wrap to a huge unsigned one. */
+            if (wide < 0) {
+                PBWSetError(error, PBW_ERR_TYPE, @"64-bit field out of range");
+                return NULL;
+            }
+            stored = pbw_value_new_uint((uint64_t)wide);
+        }
         break;
     case PBW_TYPE_MESSAGE:
     case PBW_TYPE_GROUP:
@@ -515,7 +864,18 @@
         return PBWSetError(error, PBW_ERR_NOT_FOUND, name);
     }
     if (value == nil) {
+        /* addValue:forField: appends one item: nil there is a caller bug,
+         * not a clear (setValue:forField: is the clearing path). */
+        if (allowRepeated) {
+            return PBWSetError(error, PBW_ERR_INVALID, @"nil value");
+        }
+        /* Same read-only rule as setValues: core clear is a silent no-op on
+         * a context tree, and YES would lie about the field being cleared. */
+        if (_context != nil) {
+            return PBWSetError(error, PBW_ERR_INVALID, name);
+        }
         pbw_message_clear(_message, pbw_field_number(field));
+        [self invalidateChildViewsForField:field excluding:0];
         return YES;
     }
     if (pbw_field_label(field) == PBW_LABEL_REPEATED && !allowRepeated) {
@@ -531,6 +891,9 @@
         pbw_value_free(stored);
         return PBWSetError(error, status, name);
     }
+    /* Replacing this member (or setting a oneof sibling) freed any nested
+     * subtree it held: retire the views made from this wrapper. */
+    [self invalidateChildViewsForField:field excluding:0];
     return YES;
 }
 
@@ -564,19 +927,32 @@
                     name);
         return nil;
     }
-    return [[PBWMessage alloc] initWithDescriptor:pbw_field_message_type(field)
-                                           schema:_schema
-                                          message:nested
-                                            owned:NO
-                                           parent:self
-                                          context:_context];
+    PBWMessage *view =
+        [[PBWMessage alloc] initWithDescriptor:pbw_field_message_type(field)
+                                        schema:_schema
+                                       message:nested
+                                         owned:NO
+                                        parent:self
+                                       context:_context];
+
+    /* Creating/reusing this member retires views of any oneof sibling
+     * (the core clears it); this field's own view stays live. */
+    [self invalidateChildViewsForField:field excluding:pbw_field_number(field)];
+    view->_parentFieldNumber = pbw_field_number(field);
+    [self registerChildView:view fieldNumber:pbw_field_number(field)];
+    return view;
 }
 
 - (nullable NSData *)encode:(NSError **)error
 {
     uint8_t *bytes = NULL;
     size_t len = 0;
-    pbw_status status = pbw_encode(_message, &bytes, &len);
+    pbw_status status;
+
+    if ([self failIfDeadView:error]) {
+        return nil;
+    }
+    status = pbw_encode(_message, &bytes, &len);
 
     if (status != PBW_OK) {
         PBWSetError(error, status, nil);
@@ -599,7 +975,12 @@
 {
     uint8_t *bytes = NULL;
     size_t len = 0;
-    pbw_status status = pbw_encode_deterministic(_message, &bytes, &len);
+    pbw_status status;
+
+    if ([self failIfDeadView:error]) {
+        return nil;
+    }
+    status = pbw_encode_deterministic(_message, &bytes, &len);
 
     if (status != PBW_OK) {
         PBWSetError(error, status, nil);
@@ -617,7 +998,12 @@
 {
     uint8_t *bytes = NULL;
     size_t len = 0;
-    pbw_status status = pbw_encode_delimited(_message, &bytes, &len);
+    pbw_status status;
+
+    if ([self failIfDeadView:error]) {
+        return nil;
+    }
+    status = pbw_encode_delimited(_message, &bytes, &len);
 
     if (status != PBW_OK) {
         PBWSetError(error, status, nil);
@@ -722,7 +1108,12 @@
 {
     const uint8_t *bytes = NULL;
     size_t len = 0;
-    pbw_status status = pbw_encode_ctx(context.ctx, _message, &bytes, &len);
+    pbw_status status;
+
+    if ([self failIfDeadView:error]) {
+        return nil;
+    }
+    status = pbw_encode_ctx(context.ctx, _message, &bytes, &len);
 
     if (status != PBW_OK) {
         PBWSetError(error, status, nil);
@@ -741,6 +1132,7 @@
     NSString *out;
 
     if (status != PBW_OK) {
+        pbw_free(text); /* NULL on every core failure path today; free anyway */
         PBWSetError(error, status, nil);
         return nil;
     }
@@ -757,7 +1149,12 @@
 {
     char *text = NULL;
     size_t len = 0;
-    pbw_status status = pbw_json_print(_message, &text, &len);
+    pbw_status status;
+
+    if ([self failIfDeadView:error]) {
+        return nil;
+    }
+    status = pbw_json_print(_message, &text, &len);
 
     return [self stringFromTextStatus:status text:text len:len error:error];
 }
@@ -778,16 +1175,18 @@
                                   limits:(pbw_limits)limits
                                    error:(NSError **)error
 {
-    const char *utf8 = text.UTF8String;
+    /* Length-aware bytes, not UTF8String+strlen: an interior NUL must reach
+     * the parser (and fail there), not silently truncate the input. */
+    NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
     pbw_message *parsed = NULL;
     pbw_json_parse_options options = {ignoreUnknownFields ? 1 : 0};
     pbw_status status;
 
-    if (utf8 == NULL) {
+    if (utf8 == nil) {
         PBWSetError(error, PBW_ERR_INVALID, nil);
         return nil;
     }
-    status = pbw_json_parse_limits(_descriptor, utf8, strlen(utf8), &limits,
+    status = pbw_json_parse_limits(_descriptor, utf8.bytes, utf8.length, &limits,
                                    &options, &parsed);
     if (status != PBW_OK) {
         PBWSetError(error, status, nil);
@@ -805,7 +1204,12 @@
 {
     char *text = NULL;
     size_t len = 0;
-    pbw_status status = pbw_text_print(_message, &text, &len);
+    pbw_status status;
+
+    if ([self failIfDeadView:error]) {
+        return nil;
+    }
+    status = pbw_text_print(_message, &text, &len);
 
     return [self stringFromTextStatus:status text:text len:len error:error];
 }
@@ -822,16 +1226,16 @@
                                   limits:(pbw_limits)limits
                                    error:(NSError **)error
 {
-    const char *utf8 = text.UTF8String;
+    NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
     pbw_message *parsed = NULL;
     pbw_status status;
 
-    if (utf8 == NULL) {
+    if (utf8 == nil) {
         PBWSetError(error, PBW_ERR_INVALID, nil);
         return nil;
     }
-    status =
-        pbw_text_parse_limits(_descriptor, utf8, strlen(utf8), &limits, &parsed);
+    status = pbw_text_parse_limits(_descriptor, utf8.bytes, utf8.length,
+                                   &limits, &parsed);
     if (status != PBW_OK) {
         PBWSetError(error, status, nil);
         return nil;
@@ -846,7 +1250,7 @@
 
 - (nullable NSString *)anyTypeURL
 {
-    const char *url = pbw_any_type_url(_message);
+    const char *url = [self viewIsLive] ? pbw_any_type_url(_message) : NULL;
 
     return url != NULL ? @(url) : nil;
 }
@@ -854,7 +1258,7 @@
 - (nullable NSData *)anyPayload
 {
     size_t len = 0;
-    const void *bytes = pbw_any_payload(_message, &len);
+    const void *bytes = [self viewIsLive] ? pbw_any_payload(_message, &len) : NULL;
 
     return bytes != NULL ? [NSData dataWithBytes:bytes length:len] : nil;
 }
@@ -867,7 +1271,10 @@
     const char *utf8 = typeURL.UTF8String;
     pbw_status status;
 
-    if (utf8 == NULL) {
+    /* The C packer takes a NUL-terminated URL: an interior NUL would
+     * silently truncate the type URL instead of failing. */
+    if (utf8 == NULL ||
+        [typeURL rangeOfString:@"\0"].location != NSNotFound) {
         PBWSetError(error, PBW_ERR_INVALID, nil);
         return nil;
     }
@@ -888,7 +1295,12 @@
 - (nullable NSNumber *)timestampMillis:(NSError **)error
 {
     int64_t ms = 0;
-    pbw_status status = pbw_timestamp_to_millis(_message, &ms);
+    pbw_status status;
+
+    if ([self failIfDeadView:error]) {
+        return nil;
+    }
+    status = pbw_timestamp_to_millis(_message, &ms);
 
     if (status != PBW_OK) {
         PBWSetError(error, status, nil);
@@ -918,7 +1330,12 @@
 - (nullable NSNumber *)durationMillis:(NSError **)error
 {
     int64_t ms = 0;
-    pbw_status status = pbw_duration_to_millis(_message, &ms);
+    pbw_status status;
+
+    if ([self failIfDeadView:error]) {
+        return nil;
+    }
+    status = pbw_duration_to_millis(_message, &ms);
 
     if (status != PBW_OK) {
         PBWSetError(error, status, nil);
@@ -947,7 +1364,7 @@
 
 - (nonnull NSArray<NSString *> *)fieldMaskPaths
 {
-    size_t count = pbw_fieldmask_path_count(_message);
+    size_t count = [self viewIsLive] ? pbw_fieldmask_path_count(_message) : 0;
     NSMutableArray<NSString *> *out =
         [NSMutableArray arrayWithCapacity:count];
     size_t i;

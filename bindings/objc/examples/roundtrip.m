@@ -56,8 +56,18 @@ int
 main(int argc, char **argv)
 {
     @autoreleasepool {
-        NSString *desc = argc > 1 ? @(argv[1]) : @"examples/addressbook.desc";
-        NSString *bin = argc > 2 ? @(argv[2]) : @"examples/addressbook.bin";
+        /* Defaults resolve from __FILE__ (bindings/objc/examples/ ->
+         * repo root examples/): the binary must work from any cwd. */
+        NSString *here = [@(__FILE__) stringByDeletingLastPathComponent];
+        NSString *root = [[[here stringByDeletingLastPathComponent]
+            stringByDeletingLastPathComponent]
+            stringByDeletingLastPathComponent];
+        NSString *desc = argc > 1 ? @(argv[1])
+                                  : [root stringByAppendingPathComponent:
+                                              @"examples/addressbook.desc"];
+        NSString *bin = argc > 2 ? @(argv[2])
+                                 : [root stringByAppendingPathComponent:
+                                             @"examples/addressbook.bin"];
         NSError *error = nil;
 
         PBWSchema *schema = [PBWSchema schemaFromFile:desc error:&error];

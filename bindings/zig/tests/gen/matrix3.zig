@@ -47,6 +47,7 @@ pub const Structtest_Inner3 = struct {
 
     pub fn load(allocator: std.mem.Allocator, _ : *const pbwire.Schema, msg: *const pbwire.Message, ty: pbwire.MessageType) !Structtest_Inner3 {
         var out: Structtest_Inner3 = .{};
+        errdefer out.deinit(allocator);
         {
             const f = try ty.field("name");
             out.name = (if (msg.getStr(f)) |s| try allocator.dupe(u8, s) else "");
@@ -56,6 +57,10 @@ pub const Structtest_Inner3 = struct {
             out.value = @as(i32, @truncate(msg.getI64(f)));
         }
         return out;
+    }
+
+    pub fn deinit(self: *const Structtest_Inner3, allocator: std.mem.Allocator) void {
+        if (self.name.len > 0) allocator.free(self.name);
     }
 };
 
@@ -218,6 +223,7 @@ pub const Structtest_Scalars3 = struct {
 
     pub fn load(allocator: std.mem.Allocator, schema: *const pbwire.Schema, msg: *const pbwire.Message, ty: pbwire.MessageType) !Structtest_Scalars3 {
         var out: Structtest_Scalars3 = .{};
+        errdefer out.deinit(allocator);
         {
             const f = try ty.field("i32");
             out.i32 = @as(i32, @truncate(msg.getI64(f)));
@@ -276,7 +282,7 @@ pub const Structtest_Scalars3 = struct {
         }
         {
             const f = try ty.field("color");
-            out.color = @enumFromInt(msg.getI64(f));
+            out.color = std.enums.fromInt(Structtest_Color3, @as(i32, @truncate(msg.getI64(f)))) orelse .COLOR3_UNSPECIFIED;
         }
         {
             const f = try ty.field("inner");
@@ -289,24 +295,26 @@ pub const Structtest_Scalars3 = struct {
             const f = try ty.field("nums");
             if (msg.value(f)) |v| {
                 var xs = try allocator.alloc(i32, v.len());
+                @memset(xs, std.mem.zeroes(i32));
+                out.nums = xs;
                 for (0..v.len()) |i| {
                     if (v.at(i)) |item| {
                         xs[i] = @as(i32, @truncate(item.asI64()));
                     }
                 }
-                out.nums = xs;
             }
         }
         {
             const f = try ty.field("tags");
             if (msg.value(f)) |v| {
                 var xs = try allocator.alloc([]const u8, v.len());
+                @memset(xs, std.mem.zeroes([]const u8));
+                out.tags = xs;
                 for (0..v.len()) |i| {
                     if (v.at(i)) |item| {
                         xs[i] = (if (item.asStr()) |s| try allocator.dupe(u8, s) else "");
                     }
                 }
-                out.tags = xs;
             }
         }
         {
@@ -314,6 +322,8 @@ pub const Structtest_Scalars3 = struct {
             if (msg.value(f)) |v| {
                 const sty = try schema.messageType("structtest.Inner3");
                 var xs = try allocator.alloc(Structtest_Inner3, v.len());
+                @memset(xs, std.mem.zeroes(Structtest_Inner3));
+                out.inners = xs;
                 for (0..v.len()) |i| {
                     if (v.at(i)) |item| {
                         if (item.asMessage()) |sub| {
@@ -321,7 +331,6 @@ pub const Structtest_Scalars3 = struct {
                         }
                     }
                 }
-                out.inners = xs;
             }
         }
         {
@@ -336,15 +345,28 @@ pub const Structtest_Scalars3 = struct {
             const f = try ty.field("flags");
             if (msg.value(f)) |v| {
                 var xs = try allocator.alloc(bool, v.len());
+                @memset(xs, std.mem.zeroes(bool));
+                out.flags = xs;
                 for (0..v.len()) |i| {
                     if (v.at(i)) |item| {
                         xs[i] = item.asBool();
                     }
                 }
-                out.flags = xs;
             }
         }
         return out;
+    }
+
+    pub fn deinit(self: *const Structtest_Scalars3, allocator: std.mem.Allocator) void {
+        if (self.str.len > 0) allocator.free(self.str);
+        if (self.inner) |v| v.deinit(allocator);
+        if (self.nums.len > 0) allocator.free(self.nums);
+        for (self.tags) |el| { if (el.len > 0) allocator.free(el); }
+        if (self.tags.len > 0) allocator.free(self.tags);
+        for (self.inners) |el| el.deinit(allocator);
+        if (self.inners.len > 0) allocator.free(self.inners);
+        if (self.opt_str) |v| { if (v.len > 0) allocator.free(v); }
+        if (self.flags.len > 0) allocator.free(self.flags);
     }
 };
 

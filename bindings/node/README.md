@@ -221,22 +221,24 @@ per-message finalizer.
 
 ![Node vs protobufjs — MB/s by tier](../../docs/charts/bench-node-vs-protobufjs.svg)
 
-| payload | op | pbwire-node-shim (MB/s, x protobufjs) | protobufjs (MB/s) |
+| payload | op | pbwire-node-shim (MB/s, x protobufjs) | pbwire-node-direct (MB/s, x protobufjs) | protobufjs (MB/s) |
 |---|---|---|---|---|
-| 136 B | encode | 49.6 (0.66x ❌) | 74.8 |
-| 136 B | decode | 62.7 (0.16x ❌) | 392.6 |
-| 174 B | encode | 49.8 (0.57x ❌) | 87.8 |
-| 174 B | decode | 48.0 (0.12x ❌) | 395.6 |
-| 2469 B | encode | 52.3 (0.21x ❌) | 248.7 |
-| 2469 B | decode | 53.3 (0.12x ❌) | 434.0 |
-| 74913 B | encode | 56.8 (0.19x ❌) | 303.7 |
-| 74913 B | decode | 59.5 (0.14x ❌) | 414.1 |
+| 136 B | encode | 48.6 (0.67x ❌) | 68.0 (0.95x ❌) | 71.3 |
+| 136 B | decode | 62.8 (0.16x ❌) | 101.9 (0.26x ❌) | 388.5 |
+| 174 B | encode | 52.3 (0.59x ❌) | 74.3 (0.84x ❌) | 88.5 |
+| 174 B | decode | 49.8 (0.13x ❌) | 82.4 (0.21x ❌) | 398.4 |
+| 2469 B | encode | 52.9 (0.21x ❌) | 181.5 (0.71x ❌) | 254.0 |
+| 2469 B | decode | 54.0 (0.12x ❌) | 90.6 (0.21x ❌) | 434.6 |
+| 74913 B | encode | 57.6 (0.19x ❌) | 218.1 (0.72x ❌) | 303.4 |
+| 74913 B | decode | 59.5 (0.14x ❌) | 96.9 (0.23x ❌) | 421.7 |
 
-The pbwire column is the native-in/native-out full task
+The pbwire columns are the native-in/native-out full task
 (`pbench/`): `shim` runs the native-object task in one
-`encodeObject` / `decodeToObject` downcall. The per-field `tree` arm is
+`encodeObject` / `decodeToObject` downcall; `direct` runs the same task
+through the fused `encodeObjectDirect` / `decodeObjectDirect` entry points
+(no intermediate tree). The per-field `tree` arm is
 compared in `pbench/README.md`, not here. Formal run
-`../../results/bench-node-20261126T004306Z.json`.
+`../../results/bench-node-20261201T145025Z.json`.
 
 Each field of a native-object op is one N-API property read or
 write (~60-70 ns) where protobufjs pays a few ns in its own heap.
@@ -254,6 +256,23 @@ What the gap is made of, and what the optimization pass changed:
 | N-API addon, tree per message | 1300.4 | 565.2 |
 | encode into a reusable buffer, wire view for decoded messages | 1366.6 | 1596.7 |
 | leaf-table single-pass `decodeToObject` (Task 4, 2026-11-24) | 1330.4 | 1294.2 |
+
+Stage A on the pure-TS core (2026-12-01, formal run
+`results/bench-node-20261201T140011Z.json`): hoisted per-field dispatch
+(`writerForKind`) plus length-first packed writes. Core xlarge holds
+165.1→164.7 MB/s encode and 86.4→87.2 decode (flat, within noise), large
+encode gains 141.0→149.8 (+6%). A fused single-pass string writer (+24%
+enc-tree) and a packed-reader table (+0.5% noise) were both measured
+back-to-back and reverted. Decode still ~0.2x protobufjs, so the stage-B
+trigger (direct object↔wire codec, no intermediate tree) stands.
+
+Stage B (2026-12-01, formal run `results/bench-node-20261201T145025Z.json`,
+clean baselines) shipped the fused paths as `encodeObjectDirect` /
+`decodeObjectDirect`: xlarge direct encode 218.1 MB/s (0.72x protobufjs,
+4.27x jspb) and decode 96.9 MB/s (0.23x protobufjs, 1.16x jspb); small-tier
+encode reaches 0.95x protobufjs. Full tier table in [`pbench/README.md`](pbench/README.md#stage-b-fused-direct-paths-2026-12-01).
+Decode is still ~0.2x protobufjs: what remains is per-value validation and
+materialization no generic table-driven codec can skip.
 
 - `decode()` returns the bytes plus one 12-byte slice per wire field instead of
   materializing a tree: one validating tag scan, one allocation for the slice

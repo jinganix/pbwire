@@ -327,6 +327,9 @@ func EncodeTable(e *Encoder, msg any, t *Table, depth int) error {
 	if msg == nil {
 		return nil
 	}
+	if t == nil {
+		return ErrNilTable
+	}
 	base := fastBase(t, msg)
 	for _, f := range t.Fields {
 		if base != nil && f.Fast {
@@ -1053,6 +1056,9 @@ func encodeRepeated(e *Encoder, msg any, f *Field, depth int) error {
 // GetOrCreateMsg; repeated numerics accept packed runs and unpacked
 // singles; enums keep unknown values as int32.
 func DecodeTable(d *Decoder, a *Arena, msg any, t *Table, depth int) error {
+	if t == nil {
+		return ErrNilTable
+	}
 	if err := CheckDepth(depth); err != nil {
 		return err
 	}

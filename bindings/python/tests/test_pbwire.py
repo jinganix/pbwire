@@ -444,6 +444,81 @@ def service():
                      "unknown method is a KeyError")
 
 
+def encode_mutation():
+    """A scalar's __bool__/__index__ runs during encode and may shrink the
+    very list being encoded; the direct list access must not read past it.
+    A group whose body exactly fills the encode buffer must still leave
+    room for the END_GROUP tag."""
+    with pbw.Schema.from_file(os.path.join(DATA, "matrix3.desc")) as schema:
+        scalars = schema.message("structtest.Scalars3")
+
+        flags = []
+
+        class EvilBool:
+            def __bool__(self):
+                flags.clear()
+                return True
+
+        flags.extend([EvilBool(), EvilBool(), EvilBool()])
+        check_raises(RuntimeError, lambda: scalars.encode({"flags": flags}),
+                     "packed list shrunk by __bool__ during encode")
+
+        inners = []
+
+        class EvilFloat:
+            def __float__(self):
+                inners.clear()
+                return 1.0
+
+        # Inner3.value is an int32, whose conversion never calls back; the
+        # repeated-message loop needs a float/bool member (TYPE_DOUBLE=1)
+        # to reach user code, so build that schema inline.
+        inner = _msg("Inner", [_field("d", 1, 1, 1)])
+        outer = _msg("Outer", [_field("items", 1, 3, 11, ".m.Inner")])
+        desc = _ld(1, _ld(1, b"m.proto") + _ld(2, b"m") + _ld(4, inner) +
+                   _ld(4, outer) + _ld(12, b"proto3"))
+        with pbw.Schema.load(desc) as mschema:
+            items = mschema.message("m.Outer")
+            inners.extend([{"d": EvilFloat()}, {"d": 2.0}])
+            check_raises(RuntimeError,
+                         lambda: items.encode({"items": inners}),
+                         "repeated message list shrunk during nested encode")
+
+        # A scalar callback that deletes the very sub-dict being encoded
+        # must not free it under the encoder: the remaining fields still
+        # come from that dict, not from whatever reuses its memory.
+        parent = {}
+        junk = []
+
+        class EvilDelete:
+            def __float__(self):
+                del parent["inner"]
+                for i in range(5000):
+                    junk.append({"poison%d" % i: [i] * 8, "x": 999})
+                return 1.0
+
+        inner2 = _msg("Inner", [_field("d", 1, 1, 1),
+                                _field("x", 2, 1, 5)])
+        outer2 = _msg("Outer", [_field("inner", 1, 1, 11, ".m.Inner")])
+        desc2 = _ld(1, _ld(1, b"m.proto") + _ld(2, b"m") + _ld(4, inner2) +
+                    _ld(4, outer2) + _ld(12, b"proto3"))
+        with pbw.Schema.load(desc2) as mschema:
+            outer_t = mschema.message("m.Outer")
+            parent["inner"] = {"d": EvilDelete(), "x": 7}
+            wire = outer_t.encode(parent)
+            check(outer_t.decode(wire).to_dict() ==
+                  {"inner": {"d": 1.0, "x": 7}},
+                  "sub-dict deleted by __float__ still encodes its x=7")
+
+    with pbw.Schema.from_file(os.path.join(DATA, "grouptest.desc")) as schema:
+        gtest = schema.message("structtest.GroupTest")
+        for size in (250, 251, 252, 253, 254, 380, 382, 384):
+            values = {"inner": {"s": "A" * size}}
+            wire = gtest.encode(values)
+            check(gtest.decode(wire).to_dict() == values,
+                  "group body at buffer boundary (%d) round trips" % size)
+
+
 def main():
     check(pbw.abi_version() == 2, "ABI version matches the core")
 
@@ -640,6 +715,7 @@ def main():
     limits()
     wkt()
     service()
+    encode_mutation()
 
     print("test_pbwire: %s" % ("all checks passed" if not failures
                                else "%d FAILURES" % failures))

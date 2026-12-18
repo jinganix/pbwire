@@ -470,3 +470,100 @@ fn every_kind_has_a_storage_form() {
     let _ = Presence::Implicit;
     let _ = load("matrix3.desc");
 }
+
+#[test]
+fn negative_zero_is_not_the_implicit_zero() {
+    let ty = type_of("matrix3.desc", "structtest.Scalars3");
+    // f32 -0.0 (field 11) and f64 -0.0 (field 12) on the wire: the reference
+    // decides proto3 implicit presence on the raw bits
+    // (`bit_cast<uint32_t>(f) != 0`), so -0.0 (non-zero sign bit) is present
+    // and round-trips; only +0.0 is the implicit default.
+    let wire = vec![0x5d, 0, 0, 0, 0x80, 0x61, 0, 0, 0, 0, 0, 0, 0, 0x80];
+    let m = ty.decode(&wire).expect("decode -0.0");
+    assert!(m.has("f32").unwrap(), "implicit -0.0 float is present");
+    assert!(m.has("f64").unwrap(), "implicit -0.0 double is present");
+    assert!(matches!(
+        m.get("f32").unwrap(),
+        Some(&Value::F32(0x8000_0000))
+    ));
+    assert!(matches!(
+        m.get("f64").unwrap(),
+        Some(&Value::F64(0x8000_0000_0000_0000))
+    ));
+    assert_eq!(ty.encode(&m).unwrap(), wire);
+    // Setting -0.0 through the tree API emits the same bits.
+    let mut built = ty.new_message();
+    built.set_f32("f32", -0.0).unwrap();
+    built.set_f64("f64", -0.0).unwrap();
+    assert_eq!(ty.encode(&built).unwrap(), wire);
+    // +0.0 stays the implicit default and encodes nothing.
+    let mut zero = ty.new_message();
+    zero.set_f32("f32", 0.0).unwrap();
+    zero.set_f64("f64", 0.0).unwrap();
+    assert_eq!(ty.encode(&zero).unwrap(), Vec::<u8>::new());
+}
+
+#[test]
+fn packed_float_and_double_keep_their_storage_form() {
+    // `message M { repeated float fs = 1; repeated double ds = 2; }` (proto3,
+    // packed by default), as a synthetic descriptor set.
+    let field = |name: &[u8], number: u64, type_: u64| {
+        let mut f = ld(1, name);
+        f.extend(vint(3, number));
+        f.extend(vint(4, 3));
+        f.extend(vint(5, type_));
+        f
+    };
+    let mut msg = ld(1, b"M");
+    msg.extend(ld(2, &field(b"fs", 1, 2)));
+    msg.extend(ld(2, &field(b"ds", 2, 1)));
+    let mut file = ld(1, b"m.proto");
+    file.extend(ld(2, b"m"));
+    file.extend(ld(4, &msg));
+    file.extend(ld(12, b"proto3"));
+    let schema = Schema::from_bytes(&ld(1, &file), &Limits::default()).expect("synthetic set");
+    let ty = schema.message("m.M").expect("M");
+
+    let mut wire = ld(1, &0x3fc0_0000u32.to_le_bytes()); // 1.5f
+    wire.extend(ld(2, &0xc000_0000_0000_0000u64.to_le_bytes())); // -2.0
+    let m = ty.decode(&wire).expect("decode packed float/double");
+    assert!(matches!(m.items("fs").unwrap(), [Value::F32(0x3fc0_0000)]), "packed float storage: {:?}", m.items("fs").unwrap());
+    assert!(matches!(m.items("ds").unwrap(), [Value::F64(0xc000_0000_0000_0000)]), "packed double storage: {:?}", m.items("ds").unwrap());
+    assert_eq!(ty.encode(&m).unwrap(), wire);
+}
+
+#[test]
+fn wrong_shape_values_are_refused_not_dropped() {
+    let ty = type_of("matrix3.desc", "structtest.Scalars3");
+    let mut m = ty.new_message();
+    // A number for a message field, bytes for a message field, a number for
+    // a string field: refused here instead of silently vanishing at encode.
+    assert!(m.set("inner", Value::I64(3)).is_err(), "number for message field");
+    assert!(m.set("str", Value::I64(3)).is_err(), "number for string field");
+    // A sub-message of the wrong type (Scalars3 where Inner3 belongs).
+    let wrong = ty.new_message();
+    assert!(m.set("inner", Value::Msg(Box::new(wrong))).is_err(), "wrong message type");
+    // Cardinality: push on singular and the message twins refuse (set on a
+    // repeated field appends, like the C-backed tree's set_*).
+    m.set("nums", Value::I64(1)).unwrap();
+    assert_eq!(m.len("nums").unwrap(), 1, "set on repeated appends");
+    assert!(m.push("i32", Value::I64(1)).is_err(), "push on singular");
+    assert!(m.set_message("inners").is_err(), "set_message on repeated");
+    assert!(m.push_message("inner").is_err(), "push_message on singular");
+    // The well-shaped forms still work.
+    m.set_str("str", "ok").unwrap();
+    m.push("nums", Value::I64(1)).unwrap();
+    assert_eq!(m.len("nums").unwrap(), 2);
+}
+
+#[test]
+fn closed_enum_unknown_rounds_as_unknown_field() {
+    let ty = type_of("matrix2.desc", "structtest.Scalars2");
+    // id (required) = 1, then shade (closed proto2 enum) = 9 (undeclared).
+    let wire = vec![0x08, 0x01, 0x40, 0x09];
+    let m = ty.decode(&wire).expect("decode closed enum unknown");
+    assert!(m.get("shade").unwrap().is_none(), "unknown number leaves the field");
+    assert!(!m.has("shade").unwrap(), "unknown number leaves the field absent");
+    assert_eq!(m.unknown(), &[vec![0x40, 0x09]]);
+    assert_eq!(ty.encode(&m).unwrap(), wire);
+}

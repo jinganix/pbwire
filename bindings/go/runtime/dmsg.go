@@ -166,6 +166,9 @@ func (t *DType) Encode(m *DMsg) ([]byte, error) { return m.Encode() }
 // deterministic encoder. Only map-entry rows reorder, and the caller's
 // tree keeps its insertion order. Every other row keeps its order.
 func (t *DType) EncodeDeterministic(m *DMsg) ([]byte, error) {
+	if m == nil {
+		return []byte{}, nil
+	}
 	// The tree's own plan drives the rows: a caller may pass a tree of
 	// another type, and the row closures index its slots.
 	tb := m.typ.tableFor()
@@ -204,8 +207,18 @@ func (m *DMsg) EncodedSize() int {
 // check. A nil tree is trivially initialized; encode never enforces this,
 // like the C core.
 func (m *DMsg) IsInitialized() bool {
+	return m.isInitializedAt(0)
+}
+
+// isInitializedAt bounds the recursion like the encoder and EncodedSize:
+// a tree nested past MaxDepth (or a cycle built through the slice getters)
+// reports not-initialized instead of growing the goroutine stack.
+func (m *DMsg) isInitializedAt(depth int) bool {
 	if m == nil {
 		return true
+	}
+	if depth > MaxDepth {
+		return false
 	}
 	for i, fp := range m.typ.plan.Fields {
 		s := &m.slots[i]
@@ -218,7 +231,7 @@ func (m *DMsg) IsInitialized() bool {
 		if fp.Repeated {
 			if subs, ok := s.rep.([]*DMsg); ok {
 				for _, sub := range subs {
-					if sub != nil && !sub.IsInitialized() {
+					if sub != nil && !sub.isInitializedAt(depth+1) {
 						return false
 					}
 				}
@@ -226,12 +239,12 @@ func (m *DMsg) IsInitialized() bool {
 			continue
 		}
 		if fp.Presence == PresenceOneof {
-			if sub, ok := s.oneof.(*DMsg); ok && sub != nil && !sub.IsInitialized() {
+			if sub, ok := s.oneof.(*DMsg); ok && sub != nil && !sub.isInitializedAt(depth+1) {
 				return false
 			}
 			continue
 		}
-		if s.m != nil && !s.m.IsInitialized() {
+		if s.m != nil && !s.m.isInitializedAt(depth+1) {
 			return false
 		}
 	}
@@ -243,14 +256,14 @@ func (m *DMsg) IsInitialized() bool {
 		if extField(&m.ext[i]).Repeated {
 			if subs, ok := s.rep.([]*DMsg); ok {
 				for _, sub := range subs {
-					if sub != nil && !sub.IsInitialized() {
+					if sub != nil && !sub.isInitializedAt(depth+1) {
 						return false
 					}
 				}
 			}
 			continue
 		}
-		if s.m != nil && !s.m.IsInitialized() {
+		if s.m != nil && !s.m.isInitializedAt(depth+1) {
 			return false
 		}
 	}
@@ -739,7 +752,12 @@ func (m *DMsg) Encode() ([]byte, error) {
 
 // UnknownBytes returns the fields this message retained that its schema does
 // not declare, as raw wire bytes including their tags.
-func (m *DMsg) UnknownBytes() []byte { return m.unknown }
+func (m *DMsg) UnknownBytes() []byte {
+	if m == nil {
+		return nil
+	}
+	return m.unknown
+}
 
 // buildTable turns the plan into the shared engine's row form. Rows land in
 // field-number order (C4): the engine emits table order, and the wire is

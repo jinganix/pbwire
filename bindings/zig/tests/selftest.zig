@@ -371,6 +371,36 @@ test "services are absent without a service fixture" {
     try std.testing.expectError(pbwire.Error.InvalidArgument, schema.resolve("pbwire.svc.Jobs", "Get"));
 }
 
+test "unterminated string slices encode by length" {
+    const alloc = std.testing.allocator;
+    var schema = try loadSchema();
+    defer schema.deinit();
+    const ty = try schema.messageType(MSG);
+    const f_str = try ty.field("str");
+    var msg = try ty.newMessage();
+    defer msg.deinit();
+
+    // A slice cut out of a larger buffer is not NUL-terminated: the bytes
+    // past its end ('!') must not leak into the encoded string.
+    var backing = [_]u8{ 'h', 'e', 'l', 'l', 'o', '!' };
+    try msg.setStr(f_str, backing[0..5]);
+    try std.testing.expectEqualStrings("hello", msg.getStr(f_str).?);
+
+    // Same through Value.newString + Message.set (string path shared).
+    const v = try pbwire.Value.newString(backing[0..5]);
+    try msg.set(f_str.number(), v); // ownership transfers to the message
+    try std.testing.expectEqualStrings("hello", msg.getStr(f_str).?);
+
+    // Past the stack-copy threshold the heap copy must behave the same.
+    const big = try alloc.alloc(u8, 601);
+    defer alloc.free(big);
+    @memset(big[0..600], 'a');
+    big[600] = '!';
+    try msg.setStr(f_str, big[0..600]);
+    try std.testing.expectEqual(@as(usize, 600), msg.getStr(f_str).?.len);
+    try std.testing.expectEqualSlices(u8, big[0..600], msg.getStr(f_str).?);
+}
+
 test "pool and context recycle arenas" {
     const alloc = std.testing.allocator;
     var schema = try loadSchema();
@@ -392,11 +422,17 @@ test "pool and context recycle arenas" {
     try std.testing.expectEqualSlices(u8, wire, bytes);
     try std.testing.expect(ctx.used() > 0);
     ctx.reset();
-    pool.release(&ctx);
+    try pool.release(&ctx);
     try std.testing.expectEqual(@as(usize, 1), pool.idle());
     try std.testing.expect(ctx.released);
     // A released context must not be freed a second time by the usual
     // `defer ctx.deinit()`; the pool owns it now.
     ctx.deinit();
     try std.testing.expectEqual(@as(usize, 1), pool.idle());
+}
+
+test "an enum name is not a message type" {
+    var schema = try loadSchema();
+    defer schema.deinit();
+    try std.testing.expectError(pbwire.Error.WrongType, schema.messageType("structtest.Color3"));
 }

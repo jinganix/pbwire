@@ -1,0 +1,7 @@
+syntax = "proto3";
+package pbwire.node;
+message Node {
+  string name = 1;
+  Node child = 2;
+  repeated Node kids = 3;
+}

@@ -64,6 +64,12 @@ final class _Frames {
     }
     final size =
         header[0] | (header[1] << 8) | (header[2] << 16) | (header[3] << 24);
+    if (size < 0) {
+      /* A length at/above 2^31 is not a frame the runner sends; ending the
+       * loop beats a RangeError from Uint8List(negative) killing the
+       * testee mid-suite. */
+      return null;
+    }
     final body = Uint8List(size);
     if (size > 0 && !await _take(size, body, 0)) {
       return null;

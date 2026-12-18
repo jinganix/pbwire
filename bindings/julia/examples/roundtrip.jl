@@ -8,18 +8,19 @@ using Pbwire
 include(joinpath(@__DIR__, "gen", "addressbook_pbwire.jl"))
 
 function phone(number::String, kind::Integer)
-    return Tutorial_Person_PhoneNumber(number = number, type = Int32(kind))
+    # The generated field is Int64-backed; setfield! does not convert.
+    return Tutorial_Person_PhoneNumber(number = number, type = Int64(kind))
 end
 
 function build()
     alice = Tutorial_Person(
         name = "Alice",
-        id = Int32(1),
+        id = Int64(1),
         phones = [phone("555-0100", Tutorial_Person_PhoneType.MOBILE)],
     )
     bob = Tutorial_Person(
         name = "Bob",
-        id = Int32(2),
+        id = Int64(2),
         email = "bob@example.com",
         phones = [phone("555-0200", Tutorial_Person_PhoneType.HOME)],
     )

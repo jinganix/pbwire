@@ -42,6 +42,7 @@ public final class TestCoverage {
         try (Schema schema = Schema.fromFile(mapDesc)) {
             deterministicMaps(schema.message("spectest.MapTest"));
         }
+        explicitJsonName();
         // A proto2 required field missing on the wire: the binary path must
         // report PBW_ERR_REQUIRED (6), like the JSON/text parsers do, and
         // keep the field name instead of collapsing to a generic failure.
@@ -54,6 +55,14 @@ public final class TestCoverage {
             } catch (PbwireException e) {
                 check(e.status() == 6 && e.getMessage().contains("id"),
                         "required-field decode reports status 6");
+            }
+            // A proto2 closed enum's unknown number leaves the field and
+            // re-emits as an unknown field, like the C core.
+            byte[] closed = new byte[] {0x08, 0x01, 0x40, 0x09};
+            try (Message m = scalars.decode(closed)) {
+                check(!m.has("shade"), "closed enum unknown leaves the field");
+                check(Arrays.equals(m.encode(), closed),
+                        "closed enum unknown re-emits verbatim");
             }
         }
         String confDesc = args.length > 3 ? args[3] : "../../build/conformance.desc";
@@ -193,6 +202,24 @@ public final class TestCoverage {
         check(st.buffered() == 5, "failed frame stays buffered");
         st.reset();
         check(st.buffered() == 0, "reset drops the bytes");
+        // feed() itself bounds never-completing bytes at the cap (plus the
+        // 5-byte prefix slack): a frame announcing 100 bytes under a
+        // 4-byte cap fits the window briefly, then fails instead of
+        // growing the buffer without limit.
+        GenericCodec.Stream capped = new GenericCodec.Stream(new Limits(4, 0));
+        capped.feed(new byte[] {100, 1, 2, 3, 4}, 0, 5);
+        fails(() -> capped.feed(new byte[8], 0, 8),
+                "feed past the cap window without a complete frame fails");
+        // Pipelined complete in-cap frames in one bulk feed still pass:
+        // the first frame is whole, so next() can drain them one by one.
+        GenericCodec.Stream pipelined =
+                new GenericCodec.Stream(new Limits(2, 0));
+        pipelined.feed(new byte[] {2, 8, 1, 2, 8, 2, 2, 8, 3}, 0, 9);
+        for (int expect = 1; expect <= 3; expect++) {
+            GenericCodec.DMsg got = pipelined.next(type.def);
+            check(got != null && ((Long) got.get(1)).intValue() == expect,
+                    "pipelined frame " + expect + " decodes");
+        }
     }
 
     /* ---------------- limits ---------------- */
@@ -386,6 +413,32 @@ public final class TestCoverage {
                 check(Arrays.equals(m.encode(), ref.encode()), "text round trip");
             }
         }
+        // A float field prints in float's shortest form, not widened to
+        // double (0.1f, not 0.10000000149011612), like JSON and the reference.
+        try (Message m = type.newMessage()) {
+            m.set("float_field", 0.1);
+            check(m.toText().contains("float_field: 0.1\n"),
+                    "float prints shortest");
+            check(m.toJson().contains("\"floatField\":0.1"),
+                    "JSON float prints shortest");
+        }
+        // Special float spellings parse locale-free: under a Turkish default
+        // locale "Infinity".toLowerCase() is not "infinity", and the text
+        // parser used to reject the word its own printer emits.
+        java.util.Locale previous = java.util.Locale.getDefault();
+        try {
+            java.util.Locale.setDefault(java.util.Locale.forLanguageTag("tr-TR"));
+            try (Message m = type.parseText("double_field: Infinity\n")) {
+                check(Double.isInfinite(m.getDouble("double_field")),
+                        "text Infinity parses under tr-TR");
+            }
+            try (Message m = type.parseJson("{\"double_field\": \"Infinity\"}")) {
+                check(Double.isInfinite(m.getDouble("double_field")),
+                        "JSON Infinity parses under tr-TR");
+            }
+        } finally {
+            java.util.Locale.setDefault(previous);
+        }
         // Optional colons, <> delimiters, lists, hex/octal, escapes, comments.
         String loose = "# a comment\n"
                 + "int32_field: 0x2A\n"
@@ -522,6 +575,24 @@ public final class TestCoverage {
                 .set("query", "x").set("limit", 3)) {
             try (Message parsed = find.inputType().decode(req.encode())) {
                 check("x".equals(parsed.getString("query")), "linked type decodes");
+            }
+        }
+    }
+
+    /* FieldDescriptorProto.json_name overrides the computed camel spelling,
+     * like the C core and the reference parsers. */
+    private static void explicitJsonName() {
+        byte[] set = new byte[] {(byte)0x0a,(byte)0x2d,(byte)0x0a,(byte)0x08,(byte)0x6a,(byte)0x6e,(byte)0x2e,(byte)0x70,(byte)0x72,(byte)0x6f,(byte)0x74,(byte)0x6f,(byte)0x12,(byte)0x02,(byte)0x6a,(byte)0x6e,(byte)0x22,(byte)0x15,(byte)0x0a,(byte)0x01,(byte)0x4d,(byte)0x12,(byte)0x10,(byte)0x0a,(byte)0x03,(byte)0x66,(byte)0x6f,(byte)0x6f,(byte)0x18,(byte)0x01,(byte)0x20,(byte)0x01,(byte)0x28,(byte)0x05,(byte)0x52,(byte)0x03,(byte)0x5a,(byte)0x65,(byte)0x64,(byte)0x62,(byte)0x06,(byte)0x70,(byte)0x72,(byte)0x6f,(byte)0x74,(byte)0x6f,(byte)0x33};
+        try (Schema schema = Schema.fromBytes(set)) {
+            MessageType type = schema.message("jn.M");
+            try (Message m = type.parseJson("{\"Zed\":7}")) {
+                check(m.getInt(1) == 7, "explicit json_name parses");
+                check("{\"Zed\":7}".equals(m.toJson()),
+                        "explicit json_name prints: " + m.toJson());
+            }
+            try (Message m = type.parseJson("{\"foo\":7}")) {
+                check("{\"Zed\":7}".equals(m.toJson()),
+                        "proto name still parses, json_name prints");
             }
         }
     }

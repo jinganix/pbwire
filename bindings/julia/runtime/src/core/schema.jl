@@ -135,12 +135,14 @@ function count(m::Message, name_or_number)
     return length(v)
 end
 
-"""Element `i` (1-based) of a repeated field, materialized."""
+"""Element `i` (1-based) of a repeated field, materialized;
+`nothing` when absent or out of range, like the `ccall` binding."""
 function at(m::Message, name_or_number, i::Int)
     slot = require_slot(m.def, name_or_number)
     f = m.def.fields[slot]::Field
     v = m.v[slot]
     (v === nothing || isempty(v)) && return nothing
+    (v isa AbstractVector && (i < 1 || i > length(v))) && return nothing
     return to_value(f, v[i])
 end
 

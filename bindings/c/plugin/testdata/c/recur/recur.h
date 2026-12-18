@@ -35,17 +35,52 @@ struct recur_beta {
     dep_base_t *base; /* optional, dep.Base */
 };
 
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#pragma warning(push)
+#pragma warning(disable: 4132)
+#endif
+#ifdef __cplusplus
+extern inline const pbw_struct_field_t recur_node_fields[2];
+#else
+static const pbw_struct_field_t recur_node_fields[2];
+#endif
+#ifdef __cplusplus
+extern inline const pbw_struct_field_t recur_alpha_fields[1];
+#else
+static const pbw_struct_field_t recur_alpha_fields[1];
+#endif
+#ifdef __cplusplus
+extern inline const pbw_struct_field_t recur_beta_fields[2];
+#else
+static const pbw_struct_field_t recur_beta_fields[2];
+#endif
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#pragma warning(pop)
+#endif
+
+#ifdef __cplusplus
+inline const pbw_struct_field_t recur_node_fields[] = {
+#else
 static const pbw_struct_field_t recur_node_fields[] = {
+#endif
     {1, PBW_SF_MESSAGE, 0, offsetof(recur_node_t, next), 0, 0, sizeof(recur_node_t), 0, recur_node_fields, 2, PBW_TYPE_MESSAGE, 2, 0, 0, 0, 0},
     {2, PBW_SF_INT32, 0, offsetof(recur_node_t, v), 0, 0, 0, 0, NULL, 0, PBW_TYPE_INT32, 0, 0, 0, 0, 0},
 };
 
+#ifdef __cplusplus
+inline const pbw_struct_field_t recur_beta_fields[] = {
+#else
 static const pbw_struct_field_t recur_beta_fields[] = {
+#endif
     {1, PBW_SF_INT32, 0, offsetof(recur_beta_t, x), 0, 0, 0, 0, NULL, 0, PBW_TYPE_INT32, 0, 0, 0, 0, 0},
     {2, PBW_SF_MESSAGE, 0, offsetof(recur_beta_t, base), 0, 0, sizeof(dep_base_t), 0, dep_base_fields, 1, PBW_TYPE_MESSAGE, 2, 0, 0, 0, 0},
 };
 
+#ifdef __cplusplus
+inline const pbw_struct_field_t recur_alpha_fields[] = {
+#else
 static const pbw_struct_field_t recur_alpha_fields[] = {
+#endif
     {1, PBW_SF_MESSAGE, 0, offsetof(recur_alpha_t, b), 0, 0, sizeof(recur_beta_t), 0, recur_beta_fields, 2, PBW_TYPE_MESSAGE, 2, 0, 0, 0, 0},
 };
 

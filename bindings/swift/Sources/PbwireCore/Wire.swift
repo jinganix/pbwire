@@ -57,6 +57,11 @@ public struct Limits: Sendable {
     }
 
     func checkBytes(_ n: Int, _ what: String) throws {
+        // A negative cap would silently read as "no cap" (the FFI wrapper
+        // rejects it in `makeLimits`); fail instead of disabling the bound.
+        if maxBytes < 0 {
+            throw CoreError("\(what) byte limit must not be negative", status: 5)
+        }
         if maxBytes > 0 && n > maxBytes {
             throw CoreError("\(what) exceeds the \(maxBytes)-byte limit", status: 5)
         }
@@ -77,6 +82,10 @@ public struct Tag: Sendable, Equatable {
     public let count: Int
 
     public init(fieldNumber: UInt32, wireType: UInt8) {
+        // The largest legal field number (2^29 - 1) already needs all five
+        // bytes; clamp instead of indexing past the array on invalid input
+        // (descriptor parsing rejects such numbers before they get here).
+        let fieldNumber = Swift.min(fieldNumber, 536_870_911)
         var tmp: [UInt8] = [0, 0, 0, 0, 0]
         var tag = UInt64(fieldNumber) * 8 + UInt64(wireType)
         var n = 0
@@ -299,7 +308,7 @@ public struct Reader {
     }
 
     public init(_ b: [UInt8], from off: Int, to end: Int) throws {
-        if off > end || end > b.count {
+        if off < 0 || off > end || end > b.count {
             throw CoreError("descriptor overrun")
         }
         self.b = b
@@ -503,6 +512,11 @@ public struct Reader {
 /// Structural UTF-8 check: rejects overlong forms, surrogates and values past
 /// U+10FFFF, like the core's `pbw_utf8_valid` and the reference parsers.
 public func utf8Valid(_ b: [UInt8], from start: Int, count: Int) -> Bool {
+    // A public entry point: an out-of-range window reads as invalid, never
+    // as an out-of-bounds index trap.
+    guard start >= 0, count >= 0, start <= b.count, count <= b.count - start else {
+        return false
+    }
     var i = start
     let end = start + count
     while i < end {

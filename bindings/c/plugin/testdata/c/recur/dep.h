@@ -20,7 +20,24 @@ struct dep_base {
     int32_t x; /* optional */
 };
 
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#pragma warning(push)
+#pragma warning(disable: 4132)
+#endif
+#ifdef __cplusplus
+extern inline const pbw_struct_field_t dep_base_fields[1];
+#else
+static const pbw_struct_field_t dep_base_fields[1];
+#endif
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#pragma warning(pop)
+#endif
+
+#ifdef __cplusplus
+inline const pbw_struct_field_t dep_base_fields[] = {
+#else
 static const pbw_struct_field_t dep_base_fields[] = {
+#endif
     {1, PBW_SF_INT32, 0, offsetof(dep_base_t, x), 0, 0, 0, 0, NULL, 0, PBW_TYPE_INT32, 0, 0, 0, 0, 0},
 };
 

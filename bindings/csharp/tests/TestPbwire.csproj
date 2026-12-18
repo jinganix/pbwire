@@ -8,6 +8,7 @@
     <AssemblyName>TestPbwire</AssemblyName>
     <RootNamespace>Pbwire.Test</RootNamespace>
     <InvariantGlobalization>true</InvariantGlobalization>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>

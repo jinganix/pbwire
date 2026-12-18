@@ -152,6 +152,14 @@ public final class TestGenerated {
         // T6: errors are loud.
         checkThrows(() -> Structtest_Scalars3.parseFrom(new byte[]{(byte) 0xff, (byte) 0xff, (byte) 0xff}),
                 "T6 bad wire fails");
+        // Invalid UTF-8 in a string field fails (str=14, tags=18), like
+        // the dynamic codec and the reference generated parsers.
+        checkThrows(() -> Structtest_Scalars3.parseFrom(
+                        new byte[]{0x72, 0x01, (byte) 0xFF}),
+                "T6 invalid UTF-8 singular string fails");
+        checkThrows(() -> Structtest_Scalars3.parseFrom(
+                        new byte[]{(byte) 0x92, 0x01, 0x01, (byte) 0xFF}),
+                "T6 invalid UTF-8 repeated string fails");
         checkThrows(() -> structtest.Matrix3.Scalars3.parseFrom(
                         new byte[]{(byte) 0xff, (byte) 0xff, (byte) 0xff}),
                 "T6 oracle bad wire fails");
@@ -201,6 +209,23 @@ public final class TestGenerated {
                 "T6 zero-valued oneof member encodes");
         check(Spectest_Oneof1.newBuilder().setText("").build().toByteArray().length == 2,
                 "T6 empty-string oneof member encodes");
+        // -0.0f/-0.0 are not the implicit default: the sign bit is non-zero
+        // bits, so an implicit float/double field holding them still emits
+        // (like the dynamic codec and the C core). A == 0.0 value compare
+        // silently dropped them on the typed path only.
+        byte[] negZero = Structtest_Scalars3.newBuilder()
+                .setF32(-0.0f).setF64(-0.0).build().toByteArray();
+        check(Arrays.equals(negZero, new byte[] {0x5D, 0, 0, 0, (byte) 0x80,
+                0x61, 0, 0, 0, 0, 0, 0, 0, (byte) 0x80}),
+                "T6 implicit -0.0f/-0.0 encode on the typed path");
+        check(Float.floatToRawIntBits(Structtest_Scalars3.parseFrom(negZero).getF32())
+                == Float.floatToRawIntBits(-0.0f)
+                && Double.doubleToRawLongBits(Structtest_Scalars3.parseFrom(negZero).getF64())
+                        == Double.doubleToRawLongBits(-0.0),
+                "T6 -0.0f/-0.0 round-trip");
+        check(Structtest_Scalars3.newBuilder().setF32(0.0f).setF64(0.0)
+                .build().toByteArray().length == 0,
+                "T6 implicit +0.0 still omitted");
         check(Arrays.equals(
                 Spectest_Oneof1.newBuilder().setNum(0).build().toByteArray(),
                 spectest.Oneof1OuterClass.Oneof1.newBuilder().setNum(0).build().toByteArray()),

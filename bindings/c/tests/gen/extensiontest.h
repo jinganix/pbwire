@@ -33,11 +33,37 @@ struct exttest_has_ext {
     exttest_inner_t *ext_inner; /* extension exttest.ext_inner */
 };
 
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#pragma warning(push)
+#pragma warning(disable: 4132)
+#endif
+#ifdef __cplusplus
+extern inline const pbw_struct_field_t exttest_inner_fields[1];
+#else
+static const pbw_struct_field_t exttest_inner_fields[1];
+#endif
+#ifdef __cplusplus
+extern inline const pbw_struct_field_t exttest_has_ext_fields[5];
+#else
+static const pbw_struct_field_t exttest_has_ext_fields[5];
+#endif
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#pragma warning(pop)
+#endif
+
+#ifdef __cplusplus
+inline const pbw_struct_field_t exttest_inner_fields[] = {
+#else
 static const pbw_struct_field_t exttest_inner_fields[] = {
+#endif
     {1, PBW_SF_STRING, 0, offsetof(exttest_inner_t, name), 0, 0, 0, 0, NULL, 0, PBW_TYPE_STRING, 2, 0, 0, 0, 0},
 };
 
+#ifdef __cplusplus
+inline const pbw_struct_field_t exttest_has_ext_fields[] = {
+#else
 static const pbw_struct_field_t exttest_has_ext_fields[] = {
+#endif
     {1, PBW_SF_INT32, 0, offsetof(exttest_has_ext_t, id), offsetof(exttest_has_ext_t, has_id), 0, 0, 0, NULL, 0, PBW_TYPE_INT32, 0, 0, 0, 0, 0},
     {100, PBW_SF_INT32, 0, offsetof(exttest_has_ext_t, ext_int), offsetof(exttest_has_ext_t, has_ext_int), 0, 0, 0, NULL, 0, PBW_TYPE_INT32, 0, 0, 0, 0, 0},
     {101, PBW_SF_STRING, 0, offsetof(exttest_has_ext_t, ext_str), 0, 0, 0, 0, NULL, 0, PBW_TYPE_STRING, 2, 0, 0, 0, 0},

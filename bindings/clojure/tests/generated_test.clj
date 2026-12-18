@@ -7,6 +7,7 @@
 ;;     clojure.main -m generated-test [matrix3.bin]
 (ns generated-test
   (:require [clojure.java.io :as io]
+            [maptest :as mt]
             [matrix3 :as m]
             [matrix3-meta :as mm])
   (:import (java.nio.file Files)
@@ -95,7 +96,51 @@
       (doseq [x [true false true]] (m/add-structtest-scalars3-flags! b x))
       (check (Arrays/equals ^bytes reference ^bytes (m/encode-structtest-scalars3! b))
              "builder zero-map build equals the protoc reference bytes"))
-    ;; fill-! walks the same map through the generated fns.
+    ;; Positional shape: -of! for nested messages, add-all-! for repeated
+    ;; scalars -- same bytes, no maps, no per-element closures or var calls.
+    ;; Positional fill arity matches the map arity, field for field.
+    (let [via-map (m/encode-structtest-inner3! (m/fill-structtest-inner3! (m/new-structtest-inner3) {:name "x" :value 1}))
+          via-pos (m/encode-structtest-inner3! (m/fill-structtest-inner3! (m/new-structtest-inner3) "x" 1))]
+      (check (Arrays/equals ^bytes via-map ^bytes via-pos)
+             "fill-! positional arity equals the map arity"))
+    (let [b (m/new-structtest-scalars3)]
+      (m/set-structtest-scalars3-i32! b Integer/MIN_VALUE)
+      (m/set-structtest-scalars3-i64! b Long/MAX_VALUE)
+      (m/set-structtest-scalars3-u32! b 0xffffffff)
+      (m/set-structtest-scalars3-u64! b -1)
+      (m/set-structtest-scalars3-s32! b Integer/MIN_VALUE)
+      (m/set-structtest-scalars3-s64! b Long/MIN_VALUE)
+      (m/set-structtest-scalars3-fx32! b 0xdeadbeef)
+      (m/set-structtest-scalars3-fx64! b 72623859790382856)
+      (m/set-structtest-scalars3-sfx32! b Integer/MIN_VALUE)
+      (m/set-structtest-scalars3-sfx64! b Long/MIN_VALUE)
+      (m/set-structtest-scalars3-f32! b Double/POSITIVE_INFINITY)
+      (m/set-structtest-scalars3-f64! b -123456.789)
+      (m/set-structtest-scalars3-flag! b true)
+      (m/set-structtest-scalars3-str! b "hello")
+      (m/set-structtest-scalars3-color! b 2)
+      (m/set-structtest-scalars3-inner-of! b "kid" 42)
+      (m/set-structtest-scalars3-opt_i32! b -7)
+      (m/set-structtest-scalars3-opt_str! b "opt")
+      (m/add-all-structtest-scalars3-nums! b [1 -5 300])
+      (m/add-all-structtest-scalars3-tags! b ["a" "bb"])
+      (m/add-structtest-scalars3-inners-of! b "x" 1)
+      (m/add-structtest-scalars3-inners-of! b "y" -2)
+      (m/add-all-structtest-scalars3-flags! b [true false true])
+      (check (Arrays/equals ^bytes reference ^bytes (m/encode-structtest-scalars3! b))
+             "positional -of!/add-all-! build equals the protoc reference bytes"))
+    ;; add-all-! threads the message, adds nothing for a nil or empty seq, and
+    ;; still rejects a nil element exactly like add-!.
+    (let [b (m/new-structtest-scalars3)]
+      (check (identical? b (m/add-all-structtest-scalars3-nums! b nil))
+             "add-all-! threads the message over a nil seq")
+      (check (identical? b (m/add-all-structtest-scalars3-tags! b []))
+             "add-all-! threads the message over an empty seq")
+      (check (try (m/add-all-structtest-scalars3-nums! b [1 nil])
+                  false
+                  (catch clojure.lang.ExceptionInfo _ true))
+             "add-all-! still rejects a nil element")
+      (m/encode-structtest-scalars3! b))
     (check (Arrays/equals ^bytes reference
                            ^bytes (m/encode-structtest-scalars3!
                                    (m/fill-structtest-scalars3! (m/new-structtest-scalars3) payload)))
@@ -109,6 +154,15 @@
     (let [zero (m/decode-structtest-scalars3
                 (m/encode-structtest-scalars3 {:opt_i32 0}))]
       (check (= (:opt_i32 zero) 0) "explicit zero with presence survives"))
+    ;; Map fields ride as repeated entry structs in this binding (the
+    ;; committed maptest model had no test at all): encode the three
+    ;; map shapes and decode them back.
+    (let [maps {:by_int [{:key 1 :value "one"}]
+                :by_str [{:key "a" :value 1}]
+                :by_msg [{:key "k" :value {:name "n" :value 42}}]}]
+      (check (= maps (mt/decode-spectest-maptest
+                      (mt/encode-spectest-maptest maps)))
+             "maptest entries round-trip"))
     ;; Registry: whole-file list plus preload; models keep working.
     (check (some #{"structtest.Scalars3"} mm/message-names) "registry lists every message")
     (mm/preload)

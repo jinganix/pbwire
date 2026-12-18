@@ -148,6 +148,44 @@ fn descriptor() {
     assert!(!node.def().has_required, "proto3 message has no required field");
 }
 
+/// A descriptor set whose one field carries `number` and, when `type_name`
+/// is set, a type name: the malformed shapes the loader must refuse with an
+/// error, never a panic (a field number past 536870911 overruns the 5-byte
+/// tag; a message/enum field without a type name left msg_type unset and
+/// panicked on decode).
+#[test]
+fn malformed_fields_are_refused_not_panics() {
+    fn set_with(number: u64, type_: u64, type_name: Option<&[u8]>) -> Vec<u8> {
+        let mut fld = ld(1, b"f");
+        fld.extend(vint(3, number));
+        fld.extend(vint(4, 1));
+        fld.extend(vint(5, type_));
+        if let Some(name) = type_name {
+            fld.extend(ld(6, name));
+        }
+        let mut msg = ld(1, b"M");
+        msg.extend(ld(2, &fld));
+        let mut file = ld(1, b"m.proto");
+        file.extend(ld(2, b"m"));
+        file.extend(ld(4, &msg));
+        file.extend(ld(12, b"proto3"));
+        ld(1, &file)
+    }
+    let limits = pbwire::core::Limits::default();
+    for bad in [
+        set_with(536_870_912, 5, None),       // past the max field number
+        set_with(u64::MAX, 5, None),          // wraps to a negative i32
+        set_with(1, 11, None),                // message without a type name
+        set_with(1, 10, None),                // group without a type name
+        set_with(1, 14, None),                // enum without a type name
+    ] {
+        assert!(pbwire::core::Schema::from_bytes(&bad, &limits).is_err());
+    }
+    // The boundary itself, and a well-formed message field, still load.
+    assert!(pbwire::core::Schema::from_bytes(&set_with(536_870_911, 5, None), &limits).is_ok());
+    assert!(pbwire::core::Schema::from_bytes(&set_with(1, 11, Some(b".m.M")), &limits).is_ok());
+}
+
 fn varint(mut v: u64) -> Vec<u8> {
     let mut out = Vec::new();
     while v > 0x7f {
@@ -188,4 +226,70 @@ fn deep_type() -> MessageType {
     let set = ld(1, &file);
     let schema = Schema::from_bytes(&set, &pbwire::core::Limits::default()).expect("synthetic");
     schema.message("deep.Node").expect("deep.Node")
+}
+
+/// Two fields sharing a number (or a name) are refused at load, like the C
+/// core: accepting them would decode into two slots and encode twice.
+#[test]
+fn duplicate_fields_are_refused() {
+    fn set_with_fields(fields: &[(u32, &[u8])]) -> Vec<u8> {
+        let mut msg = ld(1, b"M");
+        for (number, name) in fields {
+            let mut fld = ld(1, name);
+            fld.extend(vint(3, *number as u64));
+            fld.extend(vint(4, 1));
+            fld.extend(vint(5, 5));
+            msg.extend(ld(2, &fld));
+        }
+        let mut file = ld(1, b"m.proto");
+        file.extend(ld(2, b"m"));
+        file.extend(ld(4, &msg));
+        file.extend(ld(12, b"proto3"));
+        ld(1, &file)
+    }
+    let limits = pbwire::core::Limits::default();
+    let dup_number = set_with_fields(&[(1, b"a"), (1, b"b")]);
+    assert!(Schema::from_bytes(&dup_number, &limits).is_err(), "duplicate number");
+    let dup_name = set_with_fields(&[(1, b"a"), (2, b"a")]);
+    assert!(Schema::from_bytes(&dup_name, &limits).is_err(), "duplicate name");
+    let ok = set_with_fields(&[(1, b"a"), (2, b"b")]);
+    assert!(Schema::from_bytes(&ok, &limits).is_ok(), "distinct fields load");
+}
+
+/// Two holders declare a same-named extension of one extendee (the
+/// conformance MessageSet shape): the extensions stay distinct entries,
+/// keyed by their declaring message, and the set loads.
+#[test]
+fn same_named_extensions_from_two_holders_load() {
+    fn extension_field(number: u64) -> Vec<u8> {
+        let mut f = ld(1, b"ext");
+        f.extend(ld(2, b".m.M"));
+        f.extend(vint(3, number));
+        f.extend(vint(4, 1));
+        f.extend(vint(5, 5));
+        f
+    }
+    let holder = |name: &[u8], number: u64| {
+        let mut m = ld(1, name);
+        m.extend(ld(6, &extension_field(number)));
+        m
+    };
+    let mut extendee = ld(1, b"M");
+    let mut file = ld(1, b"m.proto");
+    file.extend(ld(2, b"m"));
+    file.extend(ld(4, &extendee));
+    file.extend(ld(4, &holder(b"A", 1)));
+    file.extend(ld(4, &holder(b"B", 2)));
+    file.extend(ld(12, b"proto2"));
+    let _ = &mut extendee;
+    let schema = Schema::from_bytes(&ld(1, &file), &pbwire::core::Limits::default())
+        .expect("same-named extensions in different holders load");
+    let m = schema.message("m.M").expect("extendee");
+    let names: Vec<&str> = m
+        .def()
+        .fields
+        .iter()
+        .map(|f| f.full_name.as_deref().unwrap_or(&f.name))
+        .collect();
+    assert_eq!(names, ["m.A.ext", "m.B.ext"]);
 }

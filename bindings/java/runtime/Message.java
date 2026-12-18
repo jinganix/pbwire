@@ -166,6 +166,12 @@ public final class Message implements AutoCloseable {
 
     private void store(int slot, GenericCodec.Field f, Object value) {
         segment();
+        if (value == null) {
+            /* Storing null poisoned the slot: has[] said present while the
+             * encoder later died on a NullPointerException. */
+            throw new PbwireException(type.name() + ": field " + f.number
+                    + " needs a value");
+        }
         if (f.repeated) {
             data.appendRef(slot, value);
         } else {

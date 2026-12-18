@@ -153,7 +153,17 @@ final class Limits {
 
 const Limits defaultLimits = Limits();
 
+void _checkLimitValues(Limits? lim) {
+  /* A negative cap is a caller bug, not "no cap": like the Java twin's
+   * Limits constructor and the FFI binding's _checkLimits, reject it
+   * instead of silently disabling the byte bound. */
+  if (lim != null && (lim.maxBytes < 0 || lim.maxDepth < 0)) {
+    throw CoreError('limits must be non-negative', 1);
+  }
+}
+
 int effectiveDepth(Limits? lim) {
+  _checkLimitValues(lim);
   if (lim == null || lim.maxDepth == 0 || lim.maxDepth > maxDepth) {
     return maxDepth;
   }
@@ -161,6 +171,7 @@ int effectiveDepth(Limits? lim) {
 }
 
 void checkBytes(Limits? lim, int n, String what) {
+  _checkLimitValues(lim);
   if (lim != null && lim.maxBytes > 0 && n > lim.maxBytes) {
     throw CoreError('$what exceeds the ${lim.maxBytes}-byte limit', 5);
   }
@@ -581,8 +592,11 @@ PField parseField(Uint8List b, int off, int len) {
       skip(r, wt);
     }
   }
-  if (f.name == null || f.type == 0 || f.number == 0) {
-    throw CoreError('field without name/type/number');
+  /* Same 1..536870911 bound as the C core (src/descriptor_set.c): a
+   * sign-extended negative or an over-max number would otherwise index
+   * the dense slot table out of range or emit a wrapped tag. */
+  if (f.name == null || f.type == 0 || f.number < 1 || f.number > 536870911) {
+    throw CoreError('field without name/type/number in 1..536870911');
   }
   if (f.type < tDouble || f.type > tSint64) {
     throw CoreError('bad field type ${f.type}');
@@ -662,32 +676,45 @@ void _linkEnums(PMessage m, bool proto3, int fileEnumOpen) {
   }
 }
 
-void _linkMessage(PMessage m, String scope, bool proto3, int fileEnumOpen,
-    int fileUtf8, Map<String, PMessage> byName, Map<String, PEnum> enums) {
+void _linkMessage(PMessage m, String scope, bool proto3, int fileEnumOpen, int fileUtf8,
+    Map<String, PMessage> byName, Map<String, PEnum> enums) {
   for (final f in m.fields) {
     _linkField(f, scope, proto3, fileUtf8, byName, enums, m);
   }
   for (final n in m.nested) {
-    _linkMessage(
-        n, m.fullName, proto3, fileEnumOpen, fileUtf8, byName, enums);
+    _linkMessage(n, m.fullName, proto3, fileEnumOpen, fileUtf8, byName, enums);
   }
   for (final e in m.extensions) {
     _linkField(e, scope, proto3, fileUtf8, byName, enums, null);
+    // The extension's global name is qualified by its declaring message
+    // (m), not by m's parent scope: two holders nested in one extendee
+    // may declare same-named extensions (MessageSetCorrect does), and
+    // only the declaring scope tells them apart.
     e.fullName =
-        e.name == null ? null : (scope.isEmpty ? e.name : '$scope.${e.name}');
+        e.name == null ? null : (m.fullName.isEmpty ? e.name : '${m.fullName}.${e.name}');
   }
 }
 
-bool _isPackableType(int t) =>
-    !(t == tString || t == tGroup || t == tMessage || t == tBytes);
+bool _isPackableType(int t) => !(t == tString || t == tGroup || t == tMessage || t == tBytes);
 
-void _linkField(PField f, String scope, bool proto3, int fileUtf8,
-    Map<String, PMessage> byName, Map<String, PEnum> enums, PMessage? parent) {
+void _linkField(PField f, String scope, bool proto3, int fileUtf8, Map<String, PMessage> byName,
+    Map<String, PEnum> enums, PMessage? parent) {
   if (f.oneofIndex >= 0 && parent != null) {
     if (f.oneofIndex >= parent.oneofs.length) {
       throw CoreError('field ${f.name}: oneof_index out of range');
     }
     f.oneof = parent.oneofs[f.oneofIndex];
+  }
+  /* The C core's link checks (schema.c link_message), mirrored so a
+   * malformed set fails at load instead of misbehaving at codec time:
+   * a repeated oneof member would encode alongside its siblings (the
+   * repeated path never clears a case), and a message/group field
+   * without a type name has no MsgDef to decode into. */
+  if (f.oneofIndex >= 0 && f.label == lRepeated) {
+    throw CoreError('field ${f.name}: repeated field cannot be in a oneof');
+  }
+  if ((f.type == tMessage || f.type == tGroup || f.type == tEnum) && f.typeName == null) {
+    throw CoreError('field ${f.name}: needs a type name');
   }
   if ((f.type == tMessage || f.type == tGroup) && f.typeName != null) {
     f.messageType = _resolve(byName, scope, f.typeName!);
@@ -707,13 +734,14 @@ void _linkField(PField f, String scope, bool proto3, int fileUtf8,
   if (f.label == lRepeated && _isPackableType(f.type) && !f.hasPackedOption) {
     f.packed = proto3; // the syntax default
   }
+  if (f.packed && (f.label != lRepeated || !_isPackableType(f.type))) {
+    throw CoreError('field ${f.name}: cannot be packed');
+  }
   /* utf8_validation: field FeatureSet, then the file's, then the dialect
    * default (VERIFY for proto3/editions, NONE for proto2). Only `string`
    * fields carry it, and only they validate on parse. */
   if (f.type == tString) {
-    final utf8 = f.utf8 != 0
-        ? f.utf8
-        : (fileUtf8 != 0 ? fileUtf8 : (proto3 ? 2 : 3));
+    final utf8 = f.utf8 != 0 ? f.utf8 : (fileUtf8 != 0 ? fileUtf8 : (proto3 ? 2 : 3));
     f.utf8 = utf8 == 2 ? 2 : 3;
   } else {
     f.utf8 = 3;
@@ -727,26 +755,31 @@ void _linkField(PField f, String scope, bool proto3, int fileUtf8,
 }
 
 /// Leading-dot names resolve from the root; otherwise search the scope up.
-PMessage? _resolve(
-    Map<String, PMessage> byName, String scope, String name) {
+/// The prefix match below is a tail call in recursive form; the loop keeps
+/// an adversarial dotted name (thousands of components, each a real scope)
+/// from recursing one frame per component into a stack overflow.
+PMessage? _resolve(Map<String, PMessage> byName, String scope, String name) {
   if (name.startsWith('.')) {
     return byName[name.substring(1)];
   }
   var s = scope;
+  var n = name;
   while (true) {
-    final cand = s.isEmpty ? name : '$s.$name';
+    final cand = s.isEmpty ? n : '$s.$n';
     final m = byName[cand];
     if (m != null) {
       return m;
     }
     // Nested scopes qualify from the inside out: C++ scoping.
-    final dot = name.indexOf('.');
+    final dot = n.indexOf('.');
     if (dot >= 0) {
-      final head = name.substring(0, dot);
-      final rest = name.substring(dot + 1);
+      final head = n.substring(0, dot);
+      final rest = n.substring(dot + 1);
       final prefix = s.isEmpty ? head : '$s.$head';
       if (byName.containsKey(prefix)) {
-        return _resolve(byName, prefix, rest);
+        s = prefix;
+        n = rest;
+        continue;
       }
     }
     if (s.isEmpty) {
@@ -757,25 +790,29 @@ PMessage? _resolve(
   }
 }
 
-/// The enum counterpart of [_resolve]: same C++ scoping rules.
+/// The enum counterpart of [_resolve]: same C++ scoping rules, same
+/// loop-instead-of-tail-recursion shape.
 PEnum? _resolveEnum(Map<String, PEnum> byName, String scope, String name) {
   if (name.startsWith('.')) {
     return byName[name.substring(1)];
   }
   var s = scope;
+  var n = name;
   while (true) {
-    final cand = s.isEmpty ? name : '$s.$name';
+    final cand = s.isEmpty ? n : '$s.$n';
     final e = byName[cand];
     if (e != null) {
       return e;
     }
-    final dot = name.indexOf('.');
+    final dot = n.indexOf('.');
     if (dot >= 0) {
-      final head = name.substring(0, dot);
-      final rest = name.substring(dot + 1);
+      final head = n.substring(0, dot);
+      final rest = n.substring(dot + 1);
       final prefix = s.isEmpty ? head : '$s.$head';
       if (byName.containsKey(prefix)) {
-        return _resolveEnum(byName, prefix, rest);
+        s = prefix;
+        n = rest;
+        continue;
       }
     }
     if (s.isEmpty) {
@@ -947,6 +984,14 @@ final class _Builder {
     }
   }
 
+  /* _buildField follows message-type references with a fresh depth, so a
+   * descriptor whose types chain M0 -> M1 -> ... recurses once per type
+   * and overflows the stack (a few MB of descriptor bytes suffice) long
+   * before the parse-time nesting cap sees anything wrong. Budget the
+   * type-graph recursion explicitly and fail as a CoreError instead. */
+  int _typeDepth = 0;
+  static const int _maxTypeDepth = 1000;
+
   MsgDef _buildDef(PMessage m, int depth) {
     if (depth > maxDepth) {
       throw CoreError('descriptor nesting exceeds $maxDepth');
@@ -955,18 +1000,26 @@ final class _Builder {
     if (done != null) {
       return done;
     }
-    final d = MsgDef(m.fullName, m.mapEntry, List<String>.of(m.reservedNames));
-    schema.messages[m.fullName] = d; // before fields: recursion-safe
-    final fs = <Field>[];
-    final oneofs = <POneof, int>{};
-    for (final f in m.fields) {
-      fs.add(_buildField(f, oneofs));
+    if (++_typeDepth > _maxTypeDepth) {
+      _typeDepth--;
+      throw CoreError('message type graph exceeds $_maxTypeDepth levels');
     }
-    _finishDef(d, fs, oneofs);
-    for (final n in m.nested) {
-      _buildDef(n, depth + 1);
+    try {
+      final d = MsgDef(m.fullName, m.mapEntry, List<String>.of(m.reservedNames));
+      schema.messages[m.fullName] = d; // before fields: recursion-safe
+      final fs = <Field>[];
+      final oneofs = <POneof, int>{};
+      for (final f in m.fields) {
+        fs.add(_buildField(f, oneofs));
+      }
+      _finishDef(d, fs, oneofs);
+      for (final n in m.nested) {
+        _buildDef(n, depth + 1);
+      }
+      return d;
+    } finally {
+      _typeDepth--;
     }
-    return d;
   }
 
   Field _buildField(PField f, Map<POneof, int> oneofs) {
@@ -1052,6 +1105,22 @@ final class _Builder {
 
 void _finishDef(MsgDef d, List<Field> fs, Map<POneof, int> oneofs) {
   fs.sort((a, b) => a.number - b.number);
+  /* The C core rejects duplicate field numbers and names at load
+   * (ds_add_field): two fields sharing a number would decode into two
+   * slots and encode twice, and a repeated name would shadow the first
+   * in byName. */
+  final seenNames = <String>{};
+  for (var i = 0; i < fs.length; i++) {
+    // Extensions key on their global name: same short-named extensions
+    // from different declaring scopes (MessageSet) are distinct fields
+    // of the extendee and must not collide here.
+    if (!seenNames.add(fs[i].fullName ?? fs[i].name)) {
+      throw CoreError('duplicate field name ${d.fullName}.${fs[i].name}');
+    }
+    if (i > 0 && fs[i].number == fs[i - 1].number) {
+      throw CoreError('duplicate field number ${d.fullName}.${fs[i].number}');
+    }
+  }
   var max = 0;
   var req = false;
   for (final f in fs) {
@@ -1075,7 +1144,9 @@ void _finishDef(MsgDef d, List<Field> fs, Map<POneof, int> oneofs) {
   }
   final byName = <String, int>{};
   for (var i = 0; i < fs.length; i++) {
-    byName[fs[i].name] = i;
+    // First declaration wins a shared short name (the MessageSet case
+    // above): later same-named extensions stay reachable by number.
+    byName.putIfAbsent(fs[i].name, () => i);
   }
   d.byName = byName;
   final oneofByName = <String, int>{};
@@ -1102,30 +1173,36 @@ int slotOf(MsgDef def, int fnum) {
 }
 
 void _finishTransitive(CoreSchema schema) {
-  var changed = true;
-  while (changed) {
-    changed = false;
-    for (final d in schema.messages.values) {
-      if (!d.deepRequired && _needsRequired(d)) {
-        d.deepRequired = true;
-        changed = true;
+  // Worklist over reverse references, not repeated full scans: a chain of
+  // N messages each referencing the next propagates one level per scan in
+  // the old loop (O(N^2) on a descriptor set a few MB of peer data can
+  // carry thousands of messages in). Seed with the directly-required
+  // messages, then walk dependents edges once each.
+  final dependents = <MsgDef, List<MsgDef>>{};
+  final queue = <MsgDef>[];
+  for (final d in schema.messages.values) {
+    var direct = false;
+    for (final f in d.fields) {
+      if (f.presence == presenceRequired) {
+        direct = true;
+      }
+      if ((f.kind == K.message || f.kind == K.group) && f.msgType != null) {
+        (dependents[f.msgType!] ??= <MsgDef>[]).add(d);
+      }
+    }
+    if (direct && !d.deepRequired) {
+      d.deepRequired = true;
+      queue.add(d);
+    }
+  }
+  for (var i = 0; i < queue.length; i++) {
+    for (final dep in dependents[queue[i]] ?? const <MsgDef>[]) {
+      if (!dep.deepRequired) {
+        dep.deepRequired = true;
+        queue.add(dep);
       }
     }
   }
-}
-
-bool _needsRequired(MsgDef d) {
-  for (final f in d.fields) {
-    if (f.presence == presenceRequired) {
-      return true;
-    }
-    if ((f.kind == K.message || f.kind == K.group) &&
-        f.msgType != null &&
-        f.msgType!.deepRequired) {
-      return true;
-    }
-  }
-  return false;
 }
 
 /* ---------------- public entry ---------------- */

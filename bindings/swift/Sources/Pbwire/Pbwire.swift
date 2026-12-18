@@ -79,11 +79,27 @@ public final class Schema {
     // resolve through it) plus the compiled mirrors by proto name.
     fileprivate var registry: OpaquePointer?
     fileprivate var mirrors: [String: Any] = [:]
+    // Registration mutates `mirrors`/`registry` and reallocates the C type
+    // table, so concurrent first use of `inPlace` needs one lock (recursive:
+    // registering a parent registers its children first).
+    fileprivate let mirrorsLock = NSRecursiveLock()
 
     /// Loads a schema from a serialized `FileDescriptorSet` file.
     /// Capped at 1 MiB by default, like the C core; pass `maxBytes: 0` for
     /// trusted input without a byte cap (`maxDepth: 0` means `PBW_MAX_DEPTH`).
     public convenience init(contentsOfFile path: String, maxBytes: Int = 1 << 20, maxDepth: Int = 0) throws {
+        // Reject negative limits and enforce the cap against the file size
+        // before reading it whole (the C loader's cap would only fire after
+        // `Data(contentsOf:)` had already allocated the file).
+        _ = try makeLimits(maxBytes: maxBytes, maxDepth: maxDepth)
+        if maxBytes > 0,
+            let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+            let size = attrs[.size] as? NSNumber, size.int64Value > Int64(maxBytes)
+        {
+            throw PbwireError(
+                status: PBW_ERR_LIMIT.code,
+                message: "descriptor set exceeds the \(maxBytes)-byte limit")
+        }
         let data: Data
         do {
             data = try Data(contentsOf: URL(fileURLWithPath: path))
@@ -203,7 +219,8 @@ public final class Message: Equatable {
     /// One item of a repeated field, or nil when the field is not repeated
     /// or the index is out of range.
     public func at(_ name: String, _ index: Int) -> PbwireValue? {
-        guard let tree, let f = field(name),
+        // A negative index would trap converting to the C `size_t`.
+        guard index >= 0, let tree, let f = field(name),
             pbw_field_label(f) == PBW_LABEL_REPEATED,
             let value = pbw_message_get(tree, pbw_field_number(f))
         else { return nil }
@@ -672,32 +689,38 @@ public struct FieldPlan {
 /// whatever it points at has to outlive the read: strings are NUL-terminated
 /// UTF-8, arrays are contiguous elements and a sub-message is its own mirror.
 public final class ReprStorage {
-    private var blocks: [UnsafeMutableRawPointer] = []
+    // Each block keeps its destroy step: elements were initialized in place,
+    // so a typed `destroy` must run before the raw deallocate or reference-
+    // bearing elements (a generic `array` of class instances) would leak.
+    private var blocks: [(UnsafeMutableRawPointer, () -> Void)] = []
 
     public init() {}
 
     deinit {
-        for block in blocks { block.deallocate() }
+        for (block, destroy) in blocks {
+            destroy()
+            block.deallocate()
+        }
     }
 
     public func string(_ text: String) -> UnsafePointer<CChar> {
         let utf8 = Array(text.utf8) + [0]
         let buffer = UnsafeMutablePointer<CChar>.allocate(capacity: utf8.count)
-        blocks.append(UnsafeMutableRawPointer(buffer))
+        blocks.append((UnsafeMutableRawPointer(buffer), { buffer.deinitialize(count: utf8.count) }))
         for (i, byte) in utf8.enumerated() { buffer[i] = CChar(bitPattern: byte) }
         return UnsafePointer(buffer)
     }
 
     public func array<T>(_ values: [T]) -> UnsafeMutablePointer<T> {
         let buffer = UnsafeMutablePointer<T>.allocate(capacity: Swift.max(values.count, 1))
-        blocks.append(UnsafeMutableRawPointer(buffer))
+        blocks.append((UnsafeMutableRawPointer(buffer), { buffer.deinitialize(count: values.count) }))
         for (i, value) in values.enumerated() { buffer[i] = value }
         return buffer
     }
 
     public func mirror<R: ReprMessage>(of type: R.Type) -> UnsafeMutablePointer<R> {
         let buffer = UnsafeMutablePointer<R>.allocate(capacity: 1)
-        blocks.append(UnsafeMutableRawPointer(buffer))
+        blocks.append((UnsafeMutableRawPointer(buffer), { buffer.deinitialize(count: 1) }))
         buffer.initialize(to: R())
         return buffer
     }
@@ -711,6 +734,11 @@ public final class InPlace<R: ReprMessage> {
     private let type: String
     private let size: Int
     private let image: UnsafeMutablePointer<R>
+    // The C type owns one reusable encode buffer, one decode arena and the
+    // shared image above, so concurrent calls on this (cached, shared)
+    // object must serialize: without the lock two threads' encodes can
+    // interleave in the buffer and each copy out the other's bytes.
+    private let lock = NSLock()
 
     fileprivate init(handle: OpaquePointer, type: String) {
         self.handle = handle
@@ -741,6 +769,8 @@ public final class InPlace<R: ReprMessage> {
     /// Mirror -> wire bytes: one call, borrowing the image. The bytes are a
     /// copy of the type's reusable buffer (which stays the type's).
     public func encodeInPlace(_ value: R) throws -> Data {
+        lock.lock()
+        defer { lock.unlock() }
         var copy = value
         var bytes: UnsafeMutablePointer<UInt8>?
         var len = 0
@@ -757,6 +787,8 @@ public final class InPlace<R: ReprMessage> {
     /// its arena. The result is valid until the next decode of this type (or
     /// its release), which is what the decoded image borrows from.
     public func decodeInPlace(_ wire: Data, into value: inout R) throws {
+        lock.lock()
+        defer { lock.unlock() }
         let status = wire.withUnsafeBytes { raw in
             pbw_swift_decode(
                 handle, raw.baseAddress?.assumingMemoryBound(to: UInt8.self), wire.count,
@@ -771,6 +803,8 @@ extension Schema {
     /// The registered mirror of `type`, creating it and its children on first
     /// use. One registry per schema, so two schemas have two sets of mirrors.
     public func inPlace<R: ReprMessage>(_ type: R.Type) throws -> InPlace<R> {
+        mirrorsLock.lock()
+        defer { mirrorsLock.unlock() }
         try registerOpened(type)
         guard let mirror = mirrors[R.protoName] as? InPlace<R> else {
             throw PbwireError(
@@ -811,6 +845,39 @@ extension Schema {
             throw PbwireError(status: PBW_ERR_INVALID.code, message: "no layout registry")
         }
         let plans = R.fields
+        // A hand-written mirror with a bogus row would make the C codec read
+        // or write outside the image; validate the rows against the layout
+        // before they cross. (Generated rows come from
+        // `MemoryLayout.offset(of:)` and always pass.) Aux slots use 0 for
+        // "absent", so 0 or an in-size offset is accepted for them.
+        let layoutSize = Swift.max(MemoryLayout<R>.size, 1)
+        // Subtraction form: `offset + width` alone could overflow on a
+        // hostile Int.max offset. Widths follow the codec's slot reads:
+        // has/cs are 4 bytes, count is a size_t, value slots match their
+        // kind (pointer-shaped slots hold one pointer, bytes a ptr+len).
+        func inLayout(_ offset: Int, _ width: Int) -> Bool {
+            offset >= 0 && offset <= layoutSize - width
+        }
+        for plan in plans {
+            let width: Int
+            switch plan.kind.rawValue {
+            case 0, 2, 5, 9: width = 4 // int32, uint32, float, enum
+            case 1, 3, 6: width = 8 // int64, uint64, double
+            case 4: width = 1 // bool
+            case 7, 10: width = MemoryLayout<UnsafeRawPointer>.size // string, message
+            default: width = MemoryLayout<PbwireBytes>.size // bytes (ptr + len)
+            }
+            guard plan.number >= 1, plan.number <= 536_870_911,
+                inLayout(plan.offset, width), plan.elem >= 0,
+                plan.has == 0 || inLayout(plan.has, 4),
+                plan.count == 0 || inLayout(plan.count, MemoryLayout<Int>.size),
+                plan.cs == 0 || inLayout(plan.cs, 4)
+            else {
+                throw PbwireError(
+                    status: PBW_ERR_INVALID.code,
+                    message: "invalid layout row for \(R.protoName) field \(plan.number)")
+            }
+        }
         let rows = plans.map { plan in
             pbw_swift_row(
                 number: UInt64(plan.number), kind: UInt64(plan.kind.rawValue),

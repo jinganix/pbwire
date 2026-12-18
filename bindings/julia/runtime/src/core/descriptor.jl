@@ -573,6 +573,12 @@ function parse_field(b::Vector{UInt8}, off::Int, len::Int)
     if f.name === nothing || f.type == 0 || f.number == 0
         throw(CoreError("field without name/type/number"))
     end
+    # Field numbers are 1..2^29-1 (PBW_MAX_FIELD_NUMBER in the C core): a
+    # negative or larger number from a hostile set must fail here as a
+    # CoreError, not as a raw InexactError when the tag bytes are built.
+    if f.number < 1 || f.number > 536870911
+        throw(CoreError("bad field number $(f.number)"))
+    end
     if f.type < T_DOUBLE || f.type > T_SINT64
         throw(CoreError("bad field type $(f.type)"))
     end
@@ -664,8 +670,10 @@ function _link_message(m::PMessage, scope::String, proto3::Bool,
     end
     for e in m.extensions
         _link_field(e, scope, proto3, file_utf8, by_name, enums, nothing)
+        # The declaring message qualifies the extension, not its parent scope:
+        # two holders may declare same-named extensions (MessageSet).
         e.full_name = (e.name === nothing ? nothing :
-                       scope == "" ? e.name : scope * "." * e.name)
+                       m.full_name == "" ? e.name : m.full_name * "." * e.name)
     end
     return nothing
 end
@@ -987,6 +995,15 @@ function _finish_def(d::MsgDef, fields::Vector{Any},
     # Stable sort by field number: the slots decode into are field-number
     # ordered, like the C core's table.
     sort!(fields; by = f -> (f::Field).number)
+    # The C core rejects duplicate numbers at add time (schema.c); two fields
+    # sharing a number would otherwise decode into whichever slot the dense
+    # map kept last and silently lose the other.
+    for i in 2:length(fields)
+        if (fields[i - 1]::Field).number == (fields[i]::Field).number
+            throw(CoreError(
+                "duplicate field number $((fields[i]::Field).number) in $(d.full_name)"))
+        end
+    end
     max_number = 0
     has_required = false
     for f in fields
@@ -1007,9 +1024,27 @@ function _finish_def(d::MsgDef, fields::Vector{Any},
     else
         d.slot_by_fnum = nothing
     end
+    # Regular fields keep the C core's duplicate-name check. Extensions may
+    # share a short name across distinct numbers (MessageSet holders do); they
+    # are told apart by their declaring-message full_name, and the extendee
+    # keys them by number.
+    seen_names = Set{String}()
+    for f in fields
+        f = f::Field
+        f.full_name === nothing || continue
+        if f.name in seen_names
+            throw(CoreError("duplicate field name $(d.full_name).$(f.name)"))
+        end
+        push!(seen_names, f.name)
+    end
     by_name = Dict{String,Int}()
     for (i, f) in enumerate(fields)
-        by_name[(f::Field).name] = i
+        f = f::Field
+        if f.full_name === nothing
+            by_name[f.name] = i
+        elseif !haskey(by_name, f.name)
+            by_name[f.name] = i
+        end
     end
     d.by_name = by_name
     oneof_by_name = Dict{String,Int}()
@@ -1067,15 +1102,17 @@ end
 function load_schema(bytes_::Vector{UInt8}; limits::Union{Nothing,Limits} = nothing)
     check_bytes(limits, length(bytes_), "descriptor set")
     local files
+    # Build inside the same try: a malformed set must surface as CoreError,
+    # never as a raw BoundsError/InexactError from schema compilation.
     try
         files = parse_set(bytes_)
         _link_files(files)
+        return build(_Builder(), files)
     catch e
         e isa CoreError ||
             throw(CoreError("descriptor set: $(sprint(showerror, e))", 1))
         throw(CoreError("descriptor set: $(e.msg)", 1))
     end
-    return build(_Builder(), files)
 end
 
 """Number of declared fields in a message (descriptor test surface)."""

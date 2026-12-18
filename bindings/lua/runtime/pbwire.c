@@ -88,7 +88,29 @@ typedef struct {
      * descriptor, so per-encode rawgets push a cached string (array access)
      * instead of interning a C string (hash). */
     struct pbwlua_namecache *ncache;
+    /* Bumped at every table encode. A buffer still being filled records
+     * the generation it started in: a reentrant encode of this schema
+     * (only reachable from a __gc finalizer that runs at an allocation
+     * inside the outer encode, e.g. interning a cold descriptor's field
+     * names) replaces/frees the reuse buffer, and the generation check
+     * in reserve() turns that into an error instead of a heap UAF. */
+    unsigned enc_gen;
+    /* Bumped by every reset of ctx (pbwlua_schema_reset). A decode->table
+     * conversion snapshots it: a __gc finalizer that runs at an allocation
+     * during the conversion and reenters this schema resets the arena the
+     * walk is reading, and the snapshot check turns that into an error
+     * instead of reading the reused arena. */
+    unsigned ctx_gen;
 } pbwlua_schema;
+
+/* The one reset path for a schema ctx: every entry point that rewinds the
+ * arena must bump ctx_gen so an outer conversion notices. */
+static void
+pbwlua_schema_reset(pbwlua_schema *s)
+{
+    pbw_ctx_reset(s->ctx);
+    s->ctx_gen++;
+}
 
 /* One prepared field (the Erlang binding's "spot"): every wire fact the
  * encode loop needs, resolved once per descriptor, so a per-encode loop
@@ -99,8 +121,9 @@ struct pbwlua_fentry {
     const void *ptr;           /* interned key pointer, for the key check */
     int ref;                   /* registry ref to the interned key string */
     uint32_t number;
-    unsigned char type;  /* pbw_type */
-    unsigned char wt;    /* wire type for the tag */
+    uint32_t oneof;     /* pbw_field_oneof_index: 0 = not in a oneof */
+    unsigned char type; /* pbw_type */
+    unsigned char wt;   /* wire type for the tag */
     unsigned char repeated;
     unsigned char packed;
 };
@@ -194,11 +217,15 @@ pbwlua_check_schema(lua_State *L, int index)
 }
 
 static const pbw_descriptor *
-pbwlua_find(lua_State *L, pbw_schema *schema, const char *name)
+pbwlua_find(lua_State *L, pbw_schema *schema, int index)
 {
+    size_t len = 0;
+    const char *name = luaL_checklstring(L, index, &len);
     const pbw_descriptor *desc = pbw_schema_find(schema, name);
 
-    if (desc == NULL || pbw_descriptor_is_enum(desc)) {
+    /* Length check: a NUL suffix must not truncate into a match. */
+    if (desc == NULL || pbw_descriptor_is_enum(desc) ||
+        strlen(name) != len) {
         luaL_error(L, "pbwire: no message %s in the schema", name);
     }
     return desc;
@@ -214,6 +241,74 @@ static void pbwlua_fill(lua_State *L, pbw_ctx *ctx,
 static const pbw_limits *pbwlua_limits_opt(lua_State *L, int idx,
                                            pbw_limits *storage);
 
+/* Integer bit pattern for an integer/enum field. On Lua 5.3+ a fractional
+ * or out-of-range float must fail: lua_tointeger would silently give 0
+ * for 1.9 or 1e300. Older Luas (every number is a double there) keep the
+ * cast, approximation documented at the top of this file. */
+static uint64_t
+pbwlua_field_integer(lua_State *L, const pbw_field *field, int index)
+{
+#if LUA_VERSION_NUM >= 503
+    int isint = 0;
+    lua_Integer value = lua_tointegerx(L, index, &isint);
+
+    if (!isint) {
+        luaL_error(L, "pbwire: field %s expects an integer",
+                   pbw_field_name(field));
+    }
+    return (uint64_t)value;
+#else
+    (void)field;
+    return (uint64_t)lua_tointeger(L, index);
+#endif
+}
+
+/* The same for an unsigned/fixed-width field, whose range runs past
+ * LUA_MAXINTEGER: a Lua integer keeps its raw bit pattern (the documented
+ * "u64 max is passed as -1" spelling), and decode itself pushes a uint64
+ * past LUA_MAXINTEGER as the nearest double (see the top of this file), so
+ * an exactly integral float in the unsigned range must stay encodable --
+ * otherwise a decoded table could not be encoded back. A fractional or
+ * out-of-range float is still a caller error. */
+static uint64_t
+pbwlua_field_unsigned(lua_State *L, const pbw_field *field, int index)
+{
+#if LUA_VERSION_NUM >= 503
+    double d;
+
+    if (lua_isinteger(L, index)) {
+        return (uint64_t)lua_tointeger(L, index);
+    }
+    d = lua_tonumber(L, index);
+    if (d >= 0.0) {
+        if (d > 18446744073709551616.0) {
+            luaL_error(L, "pbwire: field %s expects an unsigned integer",
+                       pbw_field_name(field));
+        }
+        if (d == 18446744073709551616.0) {
+            /* 2^64 is the double nearest to UINT64_MAX, and what decode
+             * pushes for it: map it to the closest representable value. */
+            return UINT64_MAX;
+        }
+        if ((double)(uint64_t)d != d) {
+            luaL_error(L, "pbwire: field %s expects an unsigned integer",
+                       pbw_field_name(field));
+        }
+        return (uint64_t)d;
+    }
+    /* A negative integral double keeps the integer spelling's bit pattern
+     * (-1.0 -> UINT64_MAX), so a computed value behaves like the literal. */
+    if (d < -9223372036854775808.0 || (double)(int64_t)d != d) {
+        luaL_error(L, "pbwire: field %s expects an unsigned integer",
+                   pbw_field_name(field));
+    }
+    return (uint64_t)(int64_t)d;
+#else
+    (void)field;
+    return (uint64_t)lua_tointeger(L, index);
+#endif
+}
+
 static pbw_value *
 new_scalar(lua_State *L, pbw_ctx *ctx, const pbw_field *field, int index)
 {
@@ -224,21 +319,39 @@ new_scalar(lua_State *L, pbw_ctx *ctx, const pbw_field *field, int index)
     case PBW_TYPE_STRING:
     case PBW_TYPE_BYTES: {
         size_t len = 0;
-        const char *data = luaL_checklstring(L, index, &len);
+        const char *data;
 
+        /* Strict, like the integer branches: luaL_checklstring would
+         * silently stringify a number. */
+        if (lua_type(L, index) != LUA_TSTRING) {
+            luaL_error(L, "pbwire: field %s expects a string",
+                       pbw_field_name(field));
+        }
+        data = lua_tolstring(L, index, &len);
         return new_bytes_copy(ctx, data, len);
     }
     case PBW_TYPE_FLOAT: {
-        float number = (float)luaL_checknumber(L, index);
+        float number;
+
+        if (lua_type(L, index) != LUA_TNUMBER) {
+            luaL_error(L, "pbwire: field %s expects a number",
+                       pbw_field_name(field));
+        }
+        number = (float)lua_tonumber(L, index);
         uint32_t bits = 0;
 
         memcpy(&bits, &number, sizeof(bits));
         return new_uint_bits(ctx, bits);
     }
     case PBW_TYPE_DOUBLE: {
-        double number = luaL_checknumber(L, index);
+        double number;
         uint64_t bits = 0;
 
+        if (lua_type(L, index) != LUA_TNUMBER) {
+            luaL_error(L, "pbwire: field %s expects a number",
+                       pbw_field_name(field));
+        }
+        number = lua_tonumber(L, index);
         memcpy(&bits, &number, sizeof(bits));
         return new_uint_bits(ctx, bits);
     }
@@ -259,13 +372,13 @@ new_scalar(lua_State *L, pbw_ctx *ctx, const pbw_field *field, int index)
             luaL_error(L, "pbwire: field %s expects a number",
                        pbw_field_name(field));
         }
-        return new_uint_bits(ctx, (uint64_t)lua_tointeger(L, index));
+        return new_uint_bits(ctx, pbwlua_field_integer(L, field, index));
     default: /* unsigned and fixed-width integers: raw bit pattern */
         if (lua_type(L, index) != LUA_TNUMBER) {
             luaL_error(L, "pbwire: field %s expects a number",
                        pbw_field_name(field));
         }
-        return new_uint_bits(ctx, (uint64_t)lua_tointeger(L, index));
+        return new_uint_bits(ctx, pbwlua_field_unsigned(L, field, index));
     }
 }
 
@@ -302,11 +415,14 @@ pbwlua_set_one(lua_State *L, pbw_ctx *ctx, pbw_message *msg,
         /* Numbers round-trip as numbers; names ("COLOR3_GREEN", what
          * lua-protobuf tables carry) resolve through the enum. */
         const pbw_descriptor *enum_desc = pbw_field_message_type(field);
-        const char *name = lua_tostring(L, index);
+        size_t name_len = 0;
+        const char *name = lua_tolstring(L, index, &name_len);
         int32_t number = 0;
         pbw_value *value;
 
-        if (enum_desc == NULL ||
+        /* Length check: a NUL suffix must not truncate into a match. */
+        if (enum_desc == NULL || name == NULL ||
+            strlen(name) != name_len ||
             !pbw_enum_find_value(enum_desc, name, &number)) {
             luaL_error(L, "pbwire: field %s: unknown enum name %s",
                        pbw_field_name(field), name);
@@ -339,6 +455,60 @@ pbwlua_set_one(lua_State *L, pbw_ctx *ctx, pbw_message *msg,
     }
 }
 
+/* Descriptor-order oneof, like pbwlua_encode_table: when several members
+ * of one group are present in the same table, only the last in descriptor
+ * order is set (lua_next order would otherwise pick the winner). Raw
+ * scans only: no Lua allocation, so no finalizer can reenter mid-fill. */
+static int
+pbwlua_later_oneof_present(lua_State *L, int table,
+                           const pbw_descriptor *desc,
+                           const pbw_field *field)
+{
+    uint32_t oneof = pbw_field_oneof_index(field);
+    size_t nfields = pbw_descriptor_field_count(desc);
+    size_t i;
+    size_t j;
+
+    if (oneof == 0) {
+        return 0;
+    }
+    for (i = 0; i < nfields; i++) {
+        if (pbw_descriptor_field_at(desc, i) == field) {
+            break;
+        }
+    }
+    if (i == nfields) {
+        return 0;
+    }
+    for (j = i + 1; j < nfields; j++) {
+        const pbw_field *g = pbw_descriptor_field_at(desc, j);
+        const char *gname;
+        size_t glen;
+
+        if (g == NULL || pbw_field_label(g) == PBW_LABEL_REPEATED ||
+            pbw_field_oneof_index(g) != oneof) {
+            continue;
+        }
+        gname = pbw_field_name(g);
+        glen = strlen(gname);
+        lua_pushnil(L);
+        while (lua_next(L, table) != 0) {
+            if (lua_type(L, -2) == LUA_TSTRING) {
+                size_t klen = 0;
+                const char *kname = lua_tolstring(L, -2, &klen);
+
+                if (kname != NULL && klen == glen &&
+                    memcmp(kname, gname, glen) == 0) {
+                    lua_pop(L, 2); /* inner key/value */
+                    return 1;
+                }
+            }
+            lua_pop(L, 1); /* inner value, keep inner key */
+        }
+    }
+    return 0;
+}
+
 /* One lua_next pass fills and validates: the core emits fields in
  * descriptor order no matter the insertion order, so equal tables encode to
  * equal bytes without a second pass. lua_next is raw (no __index/__pairs
@@ -365,10 +535,23 @@ pbwlua_fill(lua_State *L, pbw_ctx *ctx, const pbw_descriptor *desc,
     while (lua_next(L, table) != 0) {
         const pbw_field *field = NULL;
 
-        /* Key at -2, value at -1. */
-        if (lua_type(L, -2) != LUA_TSTRING ||
-            (field = pbw_descriptor_find_field_name(
-                 desc, lua_tostring(L, -2))) == NULL) {
+        /* Key at -2, value at -1. The length check rejects a key whose
+         * NUL suffix would truncate into a field name. */
+        if (lua_type(L, -2) != LUA_TSTRING) {
+            luaL_error(L, "pbwire: %s has no field %s",
+                       pbw_descriptor_name(desc), "?");
+        }
+        {
+            size_t klen = 0;
+            const char *kname = lua_tolstring(L, -2, &klen);
+
+            field = kname != NULL ? pbw_descriptor_find_field_name(desc, kname)
+                                  : NULL;
+            if (field != NULL && strlen(pbw_field_name(field)) != klen) {
+                field = NULL;
+            }
+        }
+        if (field == NULL) {
             luaL_error(L, "pbwire: %s has no field %s",
                        pbw_descriptor_name(desc),
                        lua_type(L, -2) == LUA_TSTRING
@@ -376,6 +559,10 @@ pbwlua_fill(lua_State *L, pbw_ctx *ctx, const pbw_descriptor *desc,
                            : "?");
         }
         if (pbw_field_label(field) != PBW_LABEL_REPEATED) {
+            if (pbwlua_later_oneof_present(L, table, desc, field)) {
+                lua_pop(L, 1); /* value, keep key for lua_next */
+                continue;
+            }
             pbwlua_set_one(L, ctx, msg, field, lua_gettop(L), depth);
             lua_pop(L, 1); /* value, keep key for lua_next */
             continue;
@@ -425,7 +612,8 @@ pbwlua_fill(lua_State *L, pbw_ctx *ctx, const pbw_descriptor *desc,
 
 static void pbwlua_push_value(lua_State *L, pbwlua_schema *s,
                               const pbw_field *field, const pbw_value *value,
-                              unsigned depth);
+                              unsigned depth, unsigned arena_gen,
+                              int check_arena);
 static struct pbwlua_namecache *pbwlua_name_cache(lua_State *L,
                                                   pbwlua_schema *s,
                                                   const pbw_descriptor *desc,
@@ -491,13 +679,24 @@ pbwlua_push_scalar(lua_State *L, pbw_type type, const pbw_value *value)
     }
 }
 
+/* Arena trees only (schema decode): if a finalizer reentered the schema
+ * and reset its ctx, arena_gen no longer matches and the read must stop. */
+static void
+pbwlua_check_arena(lua_State *L, pbwlua_schema *s, unsigned arena_gen,
+                   int check_arena)
+{
+    if (check_arena && s->ctx_gen != arena_gen) {
+        luaL_error(L, "pbwire: schema reentered during decode");
+    }
+}
+
 /* Wire tree -> Lua table. Walks the descriptor through the same prepared
  * cache the encode side uses, so a decoded table costs no string interning,
  * no descriptor lookup and no hash growth per field: name, type and
  * repetition are already resolved, and presence is one O(1) check. */
 static void
 pbwlua_push_message(lua_State *L, pbwlua_schema *s, const pbw_message *msg,
-                    unsigned depth)
+                    unsigned depth, unsigned arena_gen, int check_arena)
 {
     const pbw_descriptor *desc;
     struct pbwlua_namecache *nc;
@@ -511,9 +710,13 @@ pbwlua_push_message(lua_State *L, pbwlua_schema *s, const pbw_message *msg,
     /* Same guarantee as the fill side: one table plus one value per level
      * with room for the nested call beneath. */
     luaL_checkstack(L, 6, "pbwire: message too deep");
+    pbwlua_check_arena(L, s, arena_gen, check_arena);
     desc = pbw_message_descriptor(msg);
     nfields = pbw_descriptor_field_count(desc);
     nc = nfields > 0 ? pbwlua_name_cache(L, s, desc, nfields) : NULL;
+    /* Interning cold field names allocates and may run a reentrant
+     * finalizer decode: stop before reading the arena tree. */
+    pbwlua_check_arena(L, s, arena_gen, check_arena);
     /* Exact hash part: present fields plus the empty table an absent
      * repeated field still owes. No rehash while filling, no over-
      * allocation either (a sparse message keeps a small hash). */
@@ -526,7 +729,10 @@ pbwlua_push_message(lua_State *L, pbwlua_schema *s, const pbw_message *msg,
     lua_createtable(L, 0, (int)nkeys);
     for (i = 0; i < nfields; i++) {
         const struct pbwlua_fentry *f = &nc->f[i];
-        pbw_value *value = pbw_message_get_field(msg, f->field);
+        pbw_value *value;
+
+        pbwlua_check_arena(L, s, arena_gen, check_arena);
+        value = pbw_message_get_field(msg, f->field);
 
         if (value == NULL) {
             if (!f->repeated) {
@@ -542,14 +748,21 @@ pbwlua_push_message(lua_State *L, pbwlua_schema *s, const pbw_message *msg,
 
             /* Exact array size: no rehash while filling. */
             lua_createtable(L, (int)count, 0);
+            pbwlua_check_arena(L, s, arena_gen, check_arena);
             for (k = 0; k < count; k++) {
+                pbwlua_check_arena(L, s, arena_gen, check_arena);
                 pbwlua_push_value(L, s, f->field, pbw_value_at(value, k),
-                                  depth + 1);
+                                  depth + 1, arena_gen, check_arena);
+                /* The push may have copied from an arena a reentrant
+                 * finalizer already rewound: error, do not store it. */
+                pbwlua_check_arena(L, s, arena_gen, check_arena);
                 lua_rawseti(L, -2, (int)k + 1);
             }
         } else {
-            pbwlua_push_value(L, s, f->field, value, depth + 1);
+            pbwlua_push_value(L, s, f->field, value, depth + 1, arena_gen,
+                              check_arena);
         }
+        pbwlua_check_arena(L, s, arena_gen, check_arena);
         /* Cached key under the value: one rawset, no interning. */
         lua_rawgeti(L, LUA_REGISTRYINDEX, f->ref);
         lua_insert(L, -2);
@@ -559,10 +772,12 @@ pbwlua_push_message(lua_State *L, pbwlua_schema *s, const pbw_message *msg,
 
 static void
 pbwlua_push_value(lua_State *L, pbwlua_schema *s, const pbw_field *field,
-                  const pbw_value *value, unsigned depth)
+                  const pbw_value *value, unsigned depth,
+                  unsigned arena_gen, int check_arena)
 {
     if (pbw_value_get_kind(value) == PBW_VALUE_MESSAGE) {
-        pbwlua_push_message(L, s, pbw_value_get_message(value), depth);
+        pbwlua_push_message(L, s, pbw_value_get_message(value), depth,
+                            arena_gen, check_arena);
     } else {
         pbwlua_push_scalar(L, pbw_field_type(field), value);
     }
@@ -598,6 +813,8 @@ pbwlua_load_bytes(lua_State *L)
     s->wlen = 0;
     s->wcap = 0;
     s->ncache = NULL;
+    s->enc_gen = 0;
+    s->ctx_gen = 0;
     s->ctx = pbw_ctx_new();
     if (s->ctx == NULL) {
         pbw_schema_free(schema);
@@ -611,8 +828,14 @@ pbwlua_load_bytes(lua_State *L)
 static int
 pbwlua_load_file(lua_State *L)
 {
-    const char *path = luaL_checkstring(L, 1);
-    FILE *file = fopen(path, "rb");
+    size_t path_len = 0;
+    const char *path = luaL_checklstring(L, 1, &path_len);
+    FILE *file;
+
+    if (strlen(path) != path_len) {
+        luaL_error(L, "pbwire: cannot open %s", path);
+    }
+    file = fopen(path, "rb");
     uint8_t *data = NULL;
     size_t len = 0;
     size_t cap = 0;
@@ -625,9 +848,16 @@ pbwlua_load_file(lua_State *L)
         size_t got;
 
         if (len == cap) {
-            size_t grown = cap == 0 ? 8192 : cap * 2;
-            uint8_t *next = (uint8_t *)realloc(data, grown);
+            size_t grown;
+            uint8_t *next;
 
+            if (cap > SIZE_MAX / 2) {
+                free(data);
+                fclose(file);
+                luaL_error(L, "pbwire: descriptor file too large");
+            }
+            grown = cap == 0 ? 8192 : cap * 2;
+            next = (uint8_t *)realloc(data, grown);
             if (next == NULL) {
                 free(data);
                 fclose(file);
@@ -671,6 +901,7 @@ typedef struct {
      * userdata, so a luaL_error raised later frees it in the __gc instead of
      * leaking one grown buffer per malformed request. */
     pbwlua_schema *owner;
+    unsigned gen; /* owner->enc_gen when this encode started */
 } pbwlua_buf;
 
 /* Slow path of pbwlua_buf_reserve(): the buffer has to grow, or the request
@@ -735,6 +966,12 @@ pbwlua_buf_grow(lua_State *L, pbwlua_buf *b, size_t extra)
 static inline void
 pbwlua_buf_reserve(lua_State *L, pbwlua_buf *b, size_t extra)
 {
+    /* Checked before every write chunk (no allocation intervenes between
+     * this check and the writes that follow it): a reentrant encode has
+     * bumped the generation and may have freed b->data. */
+    if (b->owner != NULL && b->owner->enc_gen != b->gen) {
+        luaL_error(L, "pbwire: reentrant encode of the same schema");
+    }
     if (b->len <= b->cap && extra <= b->cap - b->len) {
         return;
     }
@@ -924,7 +1161,8 @@ pbwlua_put_scalar(lua_State *L, pbwlua_buf *b, pbw_type type, uint64_t bits)
 }
 
 /* Lua value at index -> 64-bit bit pattern for one scalar. Errors on type
- * mismatch, like new_scalar, including enum names. */
+ * mismatch, like new_scalar, including enum names and unsigned-range
+ * spellings. */
 static uint64_t
 pbwlua_to_bits(lua_State *L, const pbw_field *field, int index)
 {
@@ -932,16 +1170,26 @@ pbwlua_to_bits(lua_State *L, const pbw_field *field, int index)
 
     switch (type) {
     case PBW_TYPE_FLOAT: {
-        float number = (float)luaL_checknumber(L, index);
+        float number;
         uint32_t bits = 0;
 
+        if (lua_type(L, index) != LUA_TNUMBER) {
+            luaL_error(L, "pbwire: field %s expects a number",
+                       pbw_field_name(field));
+        }
+        number = (float)lua_tonumber(L, index);
         memcpy(&bits, &number, sizeof(bits));
         return bits;
     }
     case PBW_TYPE_DOUBLE: {
-        double number = luaL_checknumber(L, index);
+        double number;
         uint64_t bits = 0;
 
+        if (lua_type(L, index) != LUA_TNUMBER) {
+            luaL_error(L, "pbwire: field %s expects a number",
+                       pbw_field_name(field));
+        }
+        number = lua_tonumber(L, index);
         memcpy(&bits, &number, sizeof(bits));
         return bits;
     }
@@ -961,10 +1209,13 @@ pbwlua_to_bits(lua_State *L, const pbw_field *field, int index)
         if (type == PBW_TYPE_ENUM && lua_type(L, index) == LUA_TSTRING) {
             const pbw_descriptor *enum_desc =
                 pbw_field_message_type(field);
+            size_t name_len = 0;
+            const char *ename = lua_tolstring(L, index, &name_len);
             int32_t number = 0;
 
-            if (enum_desc == NULL || !pbw_enum_find_value(
-                    enum_desc, lua_tostring(L, index), &number)) {
+            if (enum_desc == NULL || ename == NULL ||
+                strlen(ename) != name_len ||
+                !pbw_enum_find_value(enum_desc, ename, &number)) {
                 luaL_error(L, "pbwire: field %s: unknown enum name %s",
                            pbw_field_name(field), lua_tostring(L, index));
             }
@@ -974,13 +1225,13 @@ pbwlua_to_bits(lua_State *L, const pbw_field *field, int index)
             luaL_error(L, "pbwire: field %s expects a number",
                        pbw_field_name(field));
         }
-        return (uint64_t)lua_tointeger(L, index);
+        return pbwlua_field_integer(L, field, index);
     default:
         if (lua_type(L, index) != LUA_TNUMBER) {
             luaL_error(L, "pbwire: field %s expects a number",
                        pbw_field_name(field));
         }
-        return (uint64_t)lua_tointeger(L, index);
+        return pbwlua_field_unsigned(L, field, index);
     }
 }
 
@@ -1032,6 +1283,7 @@ pbwlua_name_cache(lua_State *L, pbwlua_schema *s,
                                   pbwlua_is_packable(type)
                               ? 1
                               : 0;
+            f[i].oneof = pbw_field_oneof_index(field);
             done = i + 1;
         }
         {
@@ -1150,12 +1402,43 @@ pbwlua_encode_table(lua_State *L, pbwlua_buf *b, pbwlua_schema *s,
             continue;
         }
         if (!is_repeated) {
+            if (f->oneof != 0) {
+                /* Oneof: only the last present member in descriptor
+                 * order is written, like the tree path (which clears
+                 * the group case on each set). Writing both members
+                 * would diverge from builders and reference parsers. */
+                size_t j;
+
+                for (j = i + 1; j < nfields; j++) {
+                    const struct pbwlua_fentry *g = &nc->f[j];
+                    int present;
+
+                    if (g->field == NULL || g->oneof != f->oneof ||
+                        g->ref == LUA_NOREF) {
+                        continue;
+                    }
+                    lua_rawgeti(L, LUA_REGISTRYINDEX, g->ref);
+                    lua_rawget(L, table);
+                    present = !lua_isnil(L, -1);
+                    lua_pop(L, 1);
+                    if (present) {
+                        lua_pop(L, 1); /* this value: a later member wins */
+                        goto next_field;
+                    }
+                }
+            }
             if (type == PBW_TYPE_MESSAGE || type == PBW_TYPE_GROUP) {
                 pbwlua_write_message(L, b, s, f, lua_gettop(L), depth);
             } else if (type == PBW_TYPE_STRING ||
                        type == PBW_TYPE_BYTES) {
                 size_t len = 0;
-                const char *data = luaL_checklstring(L, -1, &len);
+                const char *data;
+
+                if (lua_type(L, -1) != LUA_TSTRING) {
+                    luaL_error(L, "pbwire: field %s expects a string",
+                               pbw_field_name(field));
+                }
+                data = lua_tolstring(L, -1, &len);
 
                 pbwlua_buf_tag(L, b, f->number, 2);
                 pbwlua_buf_varint(L, b, (uint64_t)len);
@@ -1167,6 +1450,7 @@ pbwlua_encode_table(lua_State *L, pbwlua_buf *b, pbwlua_schema *s,
                 pbwlua_put_scalar(L, b, type, bits);
             }
             lua_pop(L, 1);
+        next_field:
             continue;
         }
         /* Repeated: a table array, empty encodes nothing. */
@@ -1197,7 +1481,11 @@ pbwlua_encode_table(lua_State *L, pbwlua_buf *b, pbwlua_schema *s,
                     const char *data;
 
                     lua_rawgeti(L, -1, (int)k);
-                    data = luaL_checklstring(L, -1, &len);
+                    if (lua_type(L, -1) != LUA_TSTRING) {
+                        luaL_error(L, "pbwire: field %s expects a string",
+                                   pbw_field_name(field));
+                    }
+                    data = lua_tolstring(L, -1, &len);
                     pbwlua_buf_tag(L, b, pbw_field_number(field), 2);
                     pbwlua_buf_varint(L, b, (uint64_t)len);
                     pbwlua_buf_bytes(L, b, data, len);
@@ -1286,11 +1574,18 @@ pbwlua_encode_table(lua_State *L, pbwlua_buf *b, pbwlua_schema *s,
                 /* Lua does not intern strings longer than LUAI_MAXSHORTLEN, so
                  * the pointer probe misses a key that really is a field:
                  * recheck by text (cold path, once per rejected key). */
-                const char *name = lua_tostring(L, -2);
+                size_t klen = 0;
+                const char *name = lua_tolstring(L, -2, &klen);
                 size_t k;
 
                 for (k = 0; name != NULL && k < nc->n; k++) {
-                    if (strcmp(pbw_field_name(nc->f[k].field), name) == 0) {
+                    const char *fname =
+                        nc->f[k].field != NULL
+                            ? pbw_field_name(nc->f[k].field)
+                            : NULL;
+
+                    if (fname != NULL && strlen(fname) == klen &&
+                        memcmp(fname, name, klen) == 0) {
                         known = 1;
                         break;
                     }
@@ -1309,8 +1604,7 @@ static int
 pbwlua_encode(lua_State *L)
 {
     pbwlua_schema *s = pbwlua_check_schema(L, 1);
-    const char *name = luaL_checkstring(L, 2);
-    const pbw_descriptor *desc = pbwlua_find(L, s->schema, name);
+    const pbw_descriptor *desc = pbwlua_find(L, s->schema, 2);
     pbwlua_buf b;
 
     b.data = s->wdata;
@@ -1320,6 +1614,7 @@ pbwlua_encode(lua_State *L)
     b.cap = s->wdata != NULL ? s->wcap : 0;
     b.borrowed = s->wdata != NULL;
     b.owner = s;
+    b.gen = ++s->enc_gen;
     luaL_checktype(L, 3, LUA_TTABLE);
     pbwlua_encode_table(L, &b, s, desc, 3, 0);
     if (b.borrowed) {
@@ -1334,8 +1629,47 @@ pbwlua_encode(lua_State *L)
         s->wcap = b.cap;
         s->wlen = b.len;
     }
-    lua_pushlstring(L, b.data != NULL ? (const char *)b.data : "", b.len);
+    /* Detach the buffer before allocating the result string: an
+     * allocation-triggered finalizer reentering encode() then allocates
+     * its own buffer instead of freeing the one copied from here. */
+    if (s->wdata == b.data && b.data != NULL) {
+        uint8_t *data = b.data;
+        size_t cap = b.cap;
+
+        s->wdata = NULL;
+        s->wcap = 0;
+        lua_pushlstring(L, (const char *)data, b.len);
+        if (s->wdata == NULL) {
+            s->wdata = data;
+            s->wcap = cap;
+        } else {
+            free(data); /* the reentrant encode kept this slot for itself */
+        }
+    } else {
+        lua_pushlstring(L, b.data != NULL ? (const char *)b.data : "", b.len);
+    }
     return 1;
+}
+
+/* Copy a ctx-owned encode buffer into a Lua string. The allocation inside
+ * pushlstring could run a pending __gc finalizer that reenters an encode
+ * on the same ctx and reallocs/frees the buffer being copied from, so GC
+ * (and with it finalizers) stays stopped across the copy. */
+static void
+pbwlua_push_ctx_bytes(lua_State *L, const uint8_t *out, size_t len)
+{
+    /* Restart only a GC that was running: a host that stopped it
+     * deliberately keeps its state (where the query exists). */
+    int running = 1;
+
+#ifdef LUA_GCISRUNNING
+    running = lua_gc(L, LUA_GCISRUNNING, 0);
+#endif
+    lua_gc(L, LUA_GCSTOP, 0);
+    lua_pushlstring(L, (const char *)out, len);
+    if (running) {
+        lua_gc(L, LUA_GCRESTART, 0);
+    }
 }
 
 /* Gateway passthrough (and the conformance binary path): decode and
@@ -1348,7 +1682,7 @@ pbwlua_roundtrip(lua_State *L)
 {
     pbwlua_schema *s = pbwlua_check_schema(L, 1);
     const char *name = luaL_checkstring(L, 2);
-    const pbw_descriptor *desc = pbwlua_find(L, s->schema, name);
+    const pbw_descriptor *desc = pbwlua_find(L, s->schema, 2);
     size_t len = 0;
     const char *data = luaL_checklstring(L, 3, &len);
     pbw_message *msg = NULL;
@@ -1356,7 +1690,7 @@ pbwlua_roundtrip(lua_State *L)
     size_t outlen = 0;
     pbw_status status;
 
-    pbw_ctx_reset(s->ctx);
+    pbwlua_schema_reset(s);
     status = pbw_decode_ctx(s->ctx, desc, data, len, &msg);
     if (status != PBW_OK) {
         luaL_error(L, "pbwire: decode %s: %s", name, pbw_strerror(status));
@@ -1365,7 +1699,7 @@ pbwlua_roundtrip(lua_State *L)
     if (status != PBW_OK) {
         luaL_error(L, "pbwire: encode %s: %s", name, pbw_strerror(status));
     }
-    lua_pushlstring(L, (const char *)out, outlen);
+    pbwlua_push_ctx_bytes(L, out, outlen);
     return 1;
 }
 
@@ -1374,7 +1708,7 @@ pbwlua_decode(lua_State *L)
 {
     pbwlua_schema *s = pbwlua_check_schema(L, 1);
     const char *name = luaL_checkstring(L, 2);
-    const pbw_descriptor *desc = pbwlua_find(L, s->schema, name);
+    const pbw_descriptor *desc = pbwlua_find(L, s->schema, 2);
     size_t len = 0;
     const char *data = luaL_checklstring(L, 3, &len);
     pbw_message *msg = NULL;
@@ -1385,12 +1719,14 @@ pbwlua_decode(lua_State *L)
 
     /* Arena decode: one bump allocator, no per-value malloc. The tree is
      * read-only and dies with the next reset; conversion below only reads. */
-    pbw_ctx_reset(s->ctx);
+    pbwlua_schema_reset(s);
     status = pbw_decode_ctx_limits(s->ctx, desc, data, len, limits, &msg);
     if (status != PBW_OK) {
         luaL_error(L, "pbwire: decode %s: %s", name, pbw_strerror(status));
     }
-    pbwlua_push_message(L, s, msg, 0);
+    /* Snapshot after the parse: conversions allocate, and a finalizer
+     * reentering this schema would reset the arena under the walk. */
+    pbwlua_push_message(L, s, msg, 0, s->ctx_gen, 1);
     return 1;
 }
 
@@ -1400,13 +1736,13 @@ pbwlua_to_json(lua_State *L)
 {
     pbwlua_schema *s = pbwlua_check_schema(L, 1);
     const char *name = luaL_checkstring(L, 2);
-    const pbw_descriptor *desc = pbwlua_find(L, s->schema, name);
+    const pbw_descriptor *desc = pbwlua_find(L, s->schema, 2);
     pbw_message *msg;
     char *text = NULL;
     size_t len = 0;
     pbw_status status;
 
-    pbw_ctx_reset(s->ctx);
+    pbwlua_schema_reset(s);
     msg = pbw_message_new_ctx(s->ctx, desc);
     if (msg == NULL) {
         luaL_error(L, "pbwire: out of memory");
@@ -1430,7 +1766,7 @@ pbwlua_from_json(lua_State *L)
 {
     pbwlua_schema *s = pbwlua_check_schema(L, 1);
     const char *name = luaL_checkstring(L, 2);
-    const pbw_descriptor *desc = pbwlua_find(L, s->schema, name);
+    const pbw_descriptor *desc = pbwlua_find(L, s->schema, 2);
     size_t len = 0;
     const char *data = luaL_checklstring(L, 3, &len);
     pbw_message *msg = NULL;
@@ -1443,7 +1779,7 @@ pbwlua_from_json(lua_State *L)
     if (status != PBW_OK) {
         luaL_error(L, "pbwire: from_json %s: %s", name, pbw_strerror(status));
     }
-    pbwlua_push_message(L, s, msg, 0);
+    pbwlua_push_message(L, s, msg, 0, 0, 0);
     pbw_message_free(msg);
     return 1;
 }
@@ -1454,13 +1790,13 @@ pbwlua_to_text(lua_State *L)
 {
     pbwlua_schema *s = pbwlua_check_schema(L, 1);
     const char *name = luaL_checkstring(L, 2);
-    const pbw_descriptor *desc = pbwlua_find(L, s->schema, name);
+    const pbw_descriptor *desc = pbwlua_find(L, s->schema, 2);
     pbw_message *msg;
     char *text = NULL;
     size_t len = 0;
     pbw_status status;
 
-    pbw_ctx_reset(s->ctx);
+    pbwlua_schema_reset(s);
     msg = pbw_message_new_ctx(s->ctx, desc);
     if (msg == NULL) {
         luaL_error(L, "pbwire: out of memory");
@@ -1482,7 +1818,7 @@ pbwlua_from_text(lua_State *L)
 {
     pbwlua_schema *s = pbwlua_check_schema(L, 1);
     const char *name = luaL_checkstring(L, 2);
-    const pbw_descriptor *desc = pbwlua_find(L, s->schema, name);
+    const pbw_descriptor *desc = pbwlua_find(L, s->schema, 2);
     size_t len = 0;
     const char *data = luaL_checklstring(L, 3, &len);
     pbw_message *msg = NULL;
@@ -1493,7 +1829,7 @@ pbwlua_from_text(lua_State *L)
     if (status != PBW_OK) {
         luaL_error(L, "pbwire: from_text %s: %s", name, pbw_strerror(status));
     }
-    pbwlua_push_message(L, s, msg, 0);
+    pbwlua_push_message(L, s, msg, 0, 0, 0);
     pbw_message_free(msg);
     return 1;
 }
@@ -1504,13 +1840,13 @@ pbwlua_encode_deterministic(lua_State *L)
 {
     pbwlua_schema *s = pbwlua_check_schema(L, 1);
     const char *name = luaL_checkstring(L, 2);
-    const pbw_descriptor *desc = pbwlua_find(L, s->schema, name);
+    const pbw_descriptor *desc = pbwlua_find(L, s->schema, 2);
     pbw_message *msg;
     uint8_t *out = NULL;
     size_t len = 0;
     pbw_status status;
 
-    pbw_ctx_reset(s->ctx);
+    pbwlua_schema_reset(s);
     msg = pbw_message_new_ctx(s->ctx, desc);
     if (msg == NULL) {
         luaL_error(L, "pbwire: out of memory");
@@ -1533,13 +1869,13 @@ pbwlua_encode_delimited(lua_State *L)
 {
     pbwlua_schema *s = pbwlua_check_schema(L, 1);
     const char *name = luaL_checkstring(L, 2);
-    const pbw_descriptor *desc = pbwlua_find(L, s->schema, name);
+    const pbw_descriptor *desc = pbwlua_find(L, s->schema, 2);
     pbw_message *msg;
     uint8_t *out = NULL;
     size_t len = 0;
     pbw_status status;
 
-    pbw_ctx_reset(s->ctx);
+    pbwlua_schema_reset(s);
     msg = pbw_message_new_ctx(s->ctx, desc);
     if (msg == NULL) {
         luaL_error(L, "pbwire: out of memory");
@@ -1563,7 +1899,7 @@ pbwlua_decode_delimited(lua_State *L)
 {
     pbwlua_schema *s = pbwlua_check_schema(L, 1);
     const char *name = luaL_checkstring(L, 2);
-    const pbw_descriptor *desc = pbwlua_find(L, s->schema, name);
+    const pbw_descriptor *desc = pbwlua_find(L, s->schema, 2);
     size_t len = 0;
     const char *data = luaL_checklstring(L, 3, &len);
     pbw_message *msg = NULL;
@@ -1577,7 +1913,7 @@ pbwlua_decode_delimited(lua_State *L)
         luaL_error(L, "pbwire: decode_delimited %s: %s", name,
                    pbw_strerror(status));
     }
-    pbwlua_push_message(L, s, msg, 0);
+    pbwlua_push_message(L, s, msg, 0, 0, 0);
     pbw_message_free(msg);
     lua_pushinteger(L, (lua_Integer)consumed);
     return 2;
@@ -1613,8 +1949,7 @@ static int
 pbwlua_message_new(lua_State *L)
 {
     pbwlua_schema *s = pbwlua_check_schema(L, 1);
-    const char *name = luaL_checkstring(L, 2);
-    const pbw_descriptor *desc = pbwlua_find(L, s->schema, name);
+    const pbw_descriptor *desc = pbwlua_find(L, s->schema, 2);
     pbw_message *tree = pbw_message_new(desc);
 
     if (tree == NULL) {
@@ -1630,7 +1965,7 @@ pbwlua_parse_json(lua_State *L)
 {
     pbwlua_schema *s = pbwlua_check_schema(L, 1);
     const char *name = luaL_checkstring(L, 2);
-    const pbw_descriptor *desc = pbwlua_find(L, s->schema, name);
+    const pbw_descriptor *desc = pbwlua_find(L, s->schema, 2);
     size_t len = 0;
     const char *data = luaL_checklstring(L, 3, &len);
     pbw_message *msg = NULL;
@@ -1653,7 +1988,7 @@ pbwlua_parse_text(lua_State *L)
 {
     pbwlua_schema *s = pbwlua_check_schema(L, 1);
     const char *name = luaL_checkstring(L, 2);
-    const pbw_descriptor *desc = pbwlua_find(L, s->schema, name);
+    const pbw_descriptor *desc = pbwlua_find(L, s->schema, 2);
     size_t len = 0;
     const char *data = luaL_checklstring(L, 3, &len);
     pbw_message *msg = NULL;
@@ -1673,7 +2008,7 @@ pbwlua_parse_binary(lua_State *L)
 {
     pbwlua_schema *s = pbwlua_check_schema(L, 1);
     const char *name = luaL_checkstring(L, 2);
-    const pbw_descriptor *desc = pbwlua_find(L, s->schema, name);
+    const pbw_descriptor *desc = pbwlua_find(L, s->schema, 2);
     size_t len = 0;
     const char *data = luaL_checklstring(L, 3, &len);
     pbw_message *msg = NULL;
@@ -1751,7 +2086,7 @@ pbwlua_message_encode(lua_State *L)
     size_t len = 0;
 
     /* Same reused encode buffer as the table path: no malloc per send. */
-    pbw_ctx_reset(m->s->ctx);
+    pbwlua_schema_reset(m->s);
     {
         pbw_status status = pbw_encode_ctx(m->s->ctx, m->tree, &out, &len);
 
@@ -1759,7 +2094,7 @@ pbwlua_message_encode(lua_State *L)
             luaL_error(L, "pbwire: encode: %s", pbw_strerror(status));
         }
     }
-    lua_pushlstring(L, (const char *)out, len);
+    pbwlua_push_ctx_bytes(L, out, len);
     return 1;
 }
 
@@ -1829,7 +2164,7 @@ pbwlua_build_table(lua_State *L, pbwlua_schema *s, const pbw_descriptor *desc,
 {
     pbw_message *msg;
 
-    pbw_ctx_reset(s->ctx);
+    pbwlua_schema_reset(s);
     msg = pbw_message_new_ctx(s->ctx, desc);
     if (msg == NULL) {
         luaL_error(L, "pbwire: out of memory");
@@ -1846,7 +2181,7 @@ pbwlua_encoded_size(lua_State *L)
 {
     pbwlua_schema *s = pbwlua_check_schema(L, 1);
     const char *name = luaL_checkstring(L, 2);
-    const pbw_descriptor *desc = pbwlua_find(L, s->schema, name);
+    const pbw_descriptor *desc = pbwlua_find(L, s->schema, 2);
     pbw_message *msg = pbwlua_build_table(L, s, desc, 3);
     size_t n = 0;
     pbw_status status = pbw_message_encoded_size(msg, &n);
@@ -1865,7 +2200,7 @@ pbwlua_encode_cap(lua_State *L, int delimited)
 {
     pbwlua_schema *s = pbwlua_check_schema(L, 1);
     const char *name = luaL_checkstring(L, 2);
-    const pbw_descriptor *desc = pbwlua_find(L, s->schema, name);
+    const pbw_descriptor *desc = pbwlua_find(L, s->schema, 2);
     lua_Integer cap = luaL_checkinteger(L, 4);
     pbw_message *msg = pbwlua_build_table(L, s, desc, 3);
     uint8_t *out = NULL;
@@ -1916,7 +2251,7 @@ pbwlua_encode_sink(lua_State *L)
 {
     pbwlua_schema *s = pbwlua_check_schema(L, 1);
     const char *name = luaL_checkstring(L, 2);
-    const pbw_descriptor *desc = pbwlua_find(L, s->schema, name);
+    const pbw_descriptor *desc = pbwlua_find(L, s->schema, 2);
     lua_Integer chunk = luaL_optinteger(L, 5, 8192);
     pbw_message *msg;
     uint8_t *out = NULL;
@@ -2016,7 +2351,7 @@ pbwlua_visit(lua_State *L)
 {
     pbwlua_schema *s = pbwlua_check_schema(L, 1);
     const char *name = luaL_checkstring(L, 2);
-    const pbw_descriptor *desc = pbwlua_find(L, s->schema, name);
+    const pbw_descriptor *desc = pbwlua_find(L, s->schema, 2);
     size_t len = 0;
     const char *data = luaL_checklstring(L, 3, &len);
     pbw_limits storage;
@@ -2094,12 +2429,13 @@ static int
 pbwlua_service(lua_State *L)
 {
     pbwlua_schema *s = pbwlua_check_schema(L, 1);
-    const char *name = luaL_checkstring(L, 2);
+    size_t name_len = 0;
+    const char *name = luaL_checklstring(L, 2, &name_len);
     const pbw_service *svc = pbw_schema_service_find(s->schema, name);
     size_t n;
     size_t i;
 
-    if (svc == NULL) {
+    if (svc == NULL || strlen(name) != name_len) {
         luaL_error(L, "pbwire: no service %s in the schema", name);
     }
     n = pbw_service_method_count(svc);
@@ -2120,12 +2456,19 @@ static int
 pbwlua_resolve(lua_State *L)
 {
     pbwlua_schema *s = pbwlua_check_schema(L, 1);
-    const char *svc = luaL_checkstring(L, 2);
-    const char *method = luaL_checkstring(L, 3);
+    size_t svc_len = 0;
+    size_t method_len = 0;
+    const char *svc = luaL_checklstring(L, 2, &svc_len);
+    const char *method = luaL_checklstring(L, 3, &method_len);
     const pbw_descriptor *in_desc = NULL;
     const pbw_descriptor *out_desc = NULL;
-    pbw_status status =
-        pbw_service_resolve(s->schema, svc, method, &in_desc, &out_desc);
+    pbw_status status;
+
+    if (strlen(svc) != svc_len || strlen(method) != method_len) {
+        luaL_error(L, "pbwire: resolve %s/%s: name has embedded NUL", svc,
+                   method);
+    }
+    status = pbw_service_resolve(s->schema, svc, method, &in_desc, &out_desc);
 
     if (status != PBW_OK) {
         luaL_error(L, "pbwire: resolve %s/%s: %s", svc, method,
@@ -2145,7 +2488,7 @@ pbwlua_any_pack(lua_State *L)
 {
     pbwlua_schema *s = pbwlua_check_schema(L, 1);
     const char *name = luaL_checkstring(L, 2);
-    const pbw_descriptor *desc = pbwlua_find(L, s->schema, name);
+    const pbw_descriptor *desc = pbwlua_find(L, s->schema, 2);
     size_t url_len = 0;
     size_t pay_len = 0;
     const char *type_url = luaL_checklstring(L, 3, &url_len);
@@ -2175,7 +2518,7 @@ pbwlua_time_from_millis(lua_State *L, int duration)
 {
     pbwlua_schema *s = pbwlua_check_schema(L, 1);
     const char *name = luaL_checkstring(L, 2);
-    const pbw_descriptor *desc = pbwlua_find(L, s->schema, name);
+    const pbw_descriptor *desc = pbwlua_find(L, s->schema, 2);
     int64_t ms = (int64_t)luaL_checkinteger(L, 3);
     pbw_message *msg = NULL;
     pbw_status status = duration
@@ -2316,11 +2659,20 @@ pbwlua_check_context(lua_State *L, int index)
 static int
 pbwlua_new_pool(lua_State *L)
 {
-    size_t max_idle = (size_t)luaL_optinteger(L, 1, 0);
-    size_t retain_cap = (size_t)luaL_optinteger(L, 2, 0);
-    pbwlua_pool *p =
-        (pbwlua_pool *)lua_newuserdata(L, sizeof(*p));
+    lua_Integer max_idle_i = luaL_optinteger(L, 1, 0);
+    lua_Integer retain_cap_i = luaL_optinteger(L, 2, 0);
+    size_t max_idle;
+    size_t retain_cap;
+    pbwlua_pool *p;
 
+    /* A negative would wrap to a huge size_t (unbounded idle retention)
+     * instead of bounding the pool. */
+    if (max_idle_i < 0 || retain_cap_i < 0) {
+        luaL_error(L, "pbwire: new_pool: arguments must not be negative");
+    }
+    max_idle = (size_t)max_idle_i;
+    retain_cap = (size_t)retain_cap_i;
+    p = (pbwlua_pool *)lua_newuserdata(L, sizeof(*p));
     p->pool = pbw_pool_new(max_idle, retain_cap);
     if (p->pool == NULL) {
         luaL_error(L, "pbwire: out of memory");
@@ -2478,7 +2830,12 @@ pbwlua_context_retain_cap(lua_State *L)
     pbwlua_context *c = pbwlua_check_context(L, 1);
 
     if (lua_gettop(L) >= 2) {
-        c->retain_cap = (size_t)luaL_checkinteger(L, 2);
+        lua_Integer cap = luaL_checkinteger(L, 2);
+
+        if (cap < 0) {
+            luaL_error(L, "pbwire: retain_cap must not be negative");
+        }
+        c->retain_cap = (size_t)cap;
         pbw_ctx_set_retain_cap(c->ctx, c->retain_cap);
         return 0;
     }
@@ -2494,7 +2851,7 @@ pbwlua_context_decode(lua_State *L)
     pbwlua_context *c = pbwlua_check_context(L, 1);
     pbwlua_schema *s = pbwlua_check_schema(L, 2);
     const char *name = luaL_checkstring(L, 3);
-    const pbw_descriptor *desc = pbwlua_find(L, s->schema, name);
+    const pbw_descriptor *desc = pbwlua_find(L, s->schema, 3);
     size_t len = 0;
     const char *data = luaL_checklstring(L, 4, &len);
     pbw_limits storage;
@@ -2502,11 +2859,21 @@ pbwlua_context_decode(lua_State *L)
     pbw_message *msg = NULL;
     pbwlua_message *m;
     pbw_status status;
+    unsigned gen;
 
+    /* A decode into a sealed arena resets it inside the core, and a
+     * failed decode resets it too: either way an outstanding borrow's
+     * tree dies. Reset and bump the generation here first, so borrows
+     * raise on next use instead of reading the reused arena. */
+    pbw_ctx_reset(c->ctx);
+    c->gen++;
     status = pbw_decode_ctx_limits(c->ctx, desc, data, len, limits, &msg);
     if (status != PBW_OK) {
         luaL_error(L, "pbwire: decode %s: %s", name, pbw_strerror(status));
     }
+    /* Capture before allocating the userdata: a finalizer running at
+     * that allocation and resetting the context must not be adopted. */
+    gen = c->gen;
     m = (pbwlua_message *)lua_newuserdata(L, sizeof(*m));
     m->desc = desc;
     m->tree = msg;
@@ -2514,7 +2881,7 @@ pbwlua_context_decode(lua_State *L)
     m->schema_ref = LUA_NOREF;
     m->ctx_ref = LUA_NOREF;
     m->c = c;
-    m->gen = c->gen;
+    m->gen = gen;
     m->readonly = 1;
     lua_pushvalue(L, 2);
     m->schema_ref = luaL_ref(L, LUA_REGISTRYINDEX);
@@ -2532,13 +2899,18 @@ pbwlua_context_encode(lua_State *L)
     pbwlua_context *c = pbwlua_check_context(L, 1);
     pbwlua_schema *s = pbwlua_check_schema(L, 2);
     const char *name = luaL_checkstring(L, 3);
-    const pbw_descriptor *desc = pbwlua_find(L, s->schema, name);
+    const pbw_descriptor *desc = pbwlua_find(L, s->schema, 3);
     pbw_message *msg;
     const uint8_t *out = NULL;
     size_t len = 0;
     pbw_status status;
 
     luaL_checktype(L, 4, LUA_TTABLE);
+    /* Same reset as decode: a sealed (decoded) arena would make
+     * pbw_message_new_ctx fail, and a dirty one would grow the arena
+     * by one tree per encode. Outstanding borrows die with it. */
+    pbw_ctx_reset(c->ctx);
+    c->gen++;
     msg = pbw_message_new_ctx(c->ctx, desc);
     if (msg == NULL) {
         luaL_error(L, "pbwire: out of memory");
@@ -2548,7 +2920,7 @@ pbwlua_context_encode(lua_State *L)
     if (status != PBW_OK) {
         luaL_error(L, "pbwire: encode %s: %s", name, pbw_strerror(status));
     }
-    lua_pushlstring(L, (const char *)out, len);
+    pbwlua_push_ctx_bytes(L, out, len);
     return 1;
 }
 

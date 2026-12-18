@@ -392,6 +392,113 @@ final class CodecTests: XCTestCase {
         XCTAssertNoThrow(try node.decode(ld(1, []), limits: shallow))
     }
 
+    /// A proto2 (closed) enum diverts unknown numbers to the unknown fields
+    /// on decode -- singular, unpacked repeated and packed alike -- like the
+    /// C core (tests/test_pbwire.c `test_closed_enum`); known values stay.
+    func testClosedEnumUnknownDivertsToUnknown() throws {
+        let ty = try closedEnumType()
+        // Singular: 99 is not declared, so the field stays absent and the
+        // raw bytes round-trip as an unknown field.
+        let singular = vint(1, 99)
+        let m1 = try ty.decode(singular)
+        XCTAssertFalse(try m1.has("e"), "unknown closed-enum value must not set the field")
+        XCTAssertEqual(m1.unknown, [singular])
+        XCTAssertEqual(try ty.encode(m1), singular)
+        XCTAssertEqual(try ty.decode(vint(1, 1)).getI64("e"), 1, "declared values stay")
+        // Packed mixed run: known items land in the field (proto2 unpacked on
+        // encode), the unknown item becomes one unpacked unknown field.
+        var payload = varint(0)
+        payload.append(contentsOf: varint(99))
+        payload.append(contentsOf: varint(1))
+        let m2 = try ty.decode(ld(2, payload))
+        XCTAssertEqual(try m2.items("rep").map(\.asI64), [0, 1])
+        XCTAssertEqual(m2.unknown, [vint(2, 99)])
+        XCTAssertEqual(try ty.encode(m2), vint(2, 0) + vint(2, 1) + vint(2, 99))
+        // Unpacked unknown: no list is created, bytes round-trip as unknown.
+        let unpacked = vint(2, 99)
+        let m3 = try ty.decode(unpacked)
+        XCTAssertFalse(try m3.has("rep"))
+        XCTAssertEqual(m3.unknown, [unpacked])
+        XCTAssertEqual(try ty.encode(m3), unpacked)
+    }
+
+    func testDecodeSliceBoundsAreValidated() throws {
+        let ty = try type("matrix3.desc", "structtest.Scalars3")
+        let wire = vint(1, 5)
+        XCTAssertEqual(try ty.decodeSlice(wire, offset: 0, length: wire.count).getI64("i32"), 5)
+        // Negative offset/length and an overflowing end must throw, not trap
+        // or index before the buffer.
+        XCTAssertThrowsError(try ty.decodeSlice(wire, offset: -1, length: 1))
+        XCTAssertThrowsError(try ty.decodeSlice(wire, offset: 0, length: -1))
+        XCTAssertThrowsError(try ty.decodeSlice(wire, offset: Int.max, length: 1))
+        XCTAssertThrowsError(try ty.decodeSlice(wire, offset: 0, length: wire.count + 1))
+        // A negative byte cap is rejected, not silently uncapped.
+        XCTAssertEqual(status { _ = try ty.decode(wire, limits: Limits(maxBytes: -1)) }, 5)
+    }
+
+    /// `syntax = "proto2"; package t; enum E { ZERO = 0; ONE = 1; }
+    /// message M { optional E e = 1; repeated E rep = 2; }`
+    private func closedEnumType() throws -> MessageType {
+        func field(_ name: String, _ number: UInt32, _ label: UInt32) -> [UInt8] {
+            var f = ld(1, Array(name.utf8))
+            f.append(contentsOf: vint(3, UInt64(number)))
+            f.append(contentsOf: vint(4, UInt64(label)))
+            f.append(contentsOf: vint(5, 14))  // TYPE_ENUM
+            f.append(contentsOf: ld(6, Array(".t.E".utf8)))
+            return f
+        }
+        func enumValue(_ name: String, _ number: UInt32) -> [UInt8] {
+            ld(1, Array(name.utf8)) + vint(2, UInt64(number))
+        }
+        var enumProto = ld(1, Array("E".utf8))
+        enumProto.append(contentsOf: ld(2, enumValue("ZERO", 0)))
+        enumProto.append(contentsOf: ld(2, enumValue("ONE", 1)))
+        var msg = ld(1, Array("M".utf8))
+        msg.append(contentsOf: ld(2, field("e", 1, 1)))
+        msg.append(contentsOf: ld(2, field("rep", 2, 3)))
+        var file = ld(1, Array("t.proto".utf8))
+        file.append(contentsOf: ld(2, Array("t".utf8)))
+        file.append(contentsOf: ld(4, msg))
+        file.append(contentsOf: ld(5, enumProto))
+        file.append(contentsOf: ld(12, Array("proto2".utf8)))
+        return try Schema(bytes: ld(1, file)).message("t.M")
+    }
+
+    /// The tree API rejects shape mismatches instead of storing a value the
+    /// encoder would silently drop or zero: `set` on a repeated field
+    /// appends (the Rust twin's rule), `push` needs a repeated field,
+    /// `setMessage`/`pushMessage` need singular/repeated respectively, and
+    /// a string or message field refuses a value of the wrong shape/type.
+    func testTreeApiRejectsShapeMismatches() throws {
+        let ty = try type("matrix3.desc", "structtest.Scalars3")
+        let m = ty.newMessage()
+        try m.setI64("nums", 1)
+        try m.setI64("nums", 2)
+        XCTAssertEqual(try m.count("nums"), 2, "set on a repeated field appends")
+        XCTAssertEqual(try m.items("nums").map(\.asI64), [1, 2])
+        XCTAssertThrowsError(try m.push("i32", .i64(1)), "push on a singular field")
+        XCTAssertThrowsError(try m.setMessage("inners"), "setMessage on a repeated field")
+        XCTAssertThrowsError(try m.pushMessage("inner"), "pushMessage on a singular field")
+        XCTAssertThrowsError(try m.set("str", .i64(1)), "non-bytes value for a string field")
+        XCTAssertThrowsError(try m.set("inner", .bytes([1])), "non-message value for a message field")
+        XCTAssertThrowsError(
+            try m.set("inner", .message(ty.newMessage())),
+            "sub-message of the wrong type")
+        // A sub-message of the declared type is accepted.
+        let inner = try ty.schema.message("structtest.Inner3").newMessage()
+        XCTAssertNoThrow(try m.set("inner", .message(inner)))
+    }
+
+    /// `utf8Valid` is public: an out-of-range window is invalid input, not
+    /// an index trap.
+    func testUtf8ValidBoundsAreChecked() {
+        XCTAssertTrue(utf8Valid([0x61], from: 0, count: 1))
+        XCTAssertFalse(utf8Valid([0x61], from: 0, count: 5))
+        XCTAssertFalse(utf8Valid([0x61], from: -1, count: 1))
+        XCTAssertFalse(utf8Valid([0x61], from: 0, count: -1))
+        XCTAssertFalse(utf8Valid([0x61], from: 10, count: 0))
+    }
+
     func testEveryKindHasAStorageForm() throws {
         let ty = try type("matrix3.desc", "structtest.Scalars3")
         let expected: [(String, Kind)] = [

@@ -56,6 +56,7 @@ typedef struct {
     char extendee[DS_MAX_NAME];
     char type_name[DS_MAX_NAME];
     char default_value[DS_MAX_DEFAULT];
+    char json_name[DS_MAX_NAME];
     uint32_t number;
     uint32_t type;
     uint32_t label;
@@ -64,6 +65,7 @@ typedef struct {
     int has_type;
     int has_oneof;
     int has_default;
+    int has_json_name;
     int proto3_optional; /* FieldDescriptorProto.proto3_optional: explicit presence */
     int packed;          /* -1 when the options do not say */
     ds_features feat;    /* per-field FeatureSet override, zeros when absent */
@@ -236,7 +238,7 @@ ds_next(const uint8_t **pp, const uint8_t *end, ds_field *f)
 /* Copies a length-delimited string out of the wire. An empty string is not an
  * error: `package` and `type_name` are legitimately absent. */
 static pbw_status
-ds_str(char *buf, size_t cap, const ds_field *f)
+ds_str_impl(char *buf, size_t cap, const ds_field *f, int allow_nul)
 {
     if (buf == NULL || cap == 0 || f == NULL) {
         return PBW_ERR_INVALID;
@@ -251,12 +253,34 @@ ds_str(char *buf, size_t cap, const ds_field *f)
         buf[0] = '\0';
         return PBW_OK;
     }
+    /* A name with an embedded NUL would compare equal to its prefix once
+     * stored as a C string, so an artifact could impersonate Any/WKT names.
+     * A literal value is not compared: a proto2 string default carries the
+     * raw value and may hold an escaped \0, which only ends the C-string
+     * view. */
+    if (!allow_nul && memchr(f->data, 0, f->len) != NULL) {
+        return PBW_ERR_INVALID;
+    }
     if (f->len >= cap) {
         return PBW_ERR_LIMIT;
     }
     memcpy(buf, f->data, f->len);
     buf[f->len] = '\0';
     return PBW_OK;
+}
+
+/* One name: type/field/enum/package/reserved identifiers and json_name. */
+static pbw_status
+ds_str(char *buf, size_t cap, const ds_field *f)
+{
+    return ds_str_impl(buf, cap, f, 0);
+}
+
+/* One literal value (FieldDescriptorProto.default_value). */
+static pbw_status
+ds_str_literal(char *buf, size_t cap, const ds_field *f)
+{
+    return ds_str_impl(buf, cap, f, 1);
 }
 
 /* Field 1 of a DescriptorProto / EnumDescriptorProto. */
@@ -382,8 +406,8 @@ ds_field_options(const uint8_t *p, const uint8_t *end, int *packed,
 }
 
 /* Parses one FieldDescriptorProto. Field 2 (`extendee`) is only set on
- * extensions; field 7 is the proto2 default; field 10 (`json_name`) carries no
- * runtime semantics yet. */
+ * extensions; field 7 is the proto2 default; field 10 is the explicit JSON
+ * name, which overrides the camelized spelling in the JSON mapping. */
 static pbw_status
 ds_parse_field(ds_field_info *out, const uint8_t *p, const uint8_t *end)
 {
@@ -441,11 +465,19 @@ ds_parse_field(ds_field_info *out, const uint8_t *p, const uint8_t *end)
             }
             break;
         case 7: /* default_value, the raw .proto literal */
-            if ((status = ds_str(out->default_value,
-                                 sizeof(out->default_value), &f)) != PBW_OK) {
+            if ((status = ds_str_literal(out->default_value,
+                                         sizeof(out->default_value), &f)) !=
+                PBW_OK) {
                 return status;
             }
             out->has_default = 1;
+            break;
+        case 10: /* json_name */
+            if ((status = ds_str(out->json_name,
+                                 sizeof(out->json_name), &f)) != PBW_OK) {
+                return status;
+            }
+            out->has_json_name = 1;
             break;
         case 8: /* options */
             if (f.wire != PBW_WIRE_LEN) {
@@ -477,24 +509,24 @@ ds_parse_field(ds_field_info *out, const uint8_t *p, const uint8_t *end)
     return PBW_OK;
 }
 
-/* Stores a parsed default literal on the field; OOM is the only failure. */
+/* Stores a parsed string on the field; OOM is the only failure. */
 static pbw_status
-ds_set_default(pbw_schema *schema, pbw_field *field, const char *def)
+ds_set_field_str(pbw_schema *schema, char **dst, const char *text)
 {
     size_t len;
     char *copy;
 
-    if (def == NULL) {
+    if (text == NULL) {
         return PBW_OK;
     }
-    len = strlen(def) + 1;
+    len = strlen(text) + 1;
     copy = (char *)malloc(len);
     if (copy == NULL) {
         ds_error(schema, "out of memory");
         return PBW_ERR_NOMEM;
     }
-    memcpy(copy, def, len);
-    field->default_value = copy;
+    memcpy(copy, text, len);
+    *dst = copy;
     return PBW_OK;
 }
 
@@ -558,8 +590,14 @@ ds_add_field(pbw_schema *schema, pbw_descriptor *msg,
                                            : info->type_name);
     }
     if (info->has_default) {
-        if ((status = ds_set_default(schema, field, info->default_value)) !=
-            PBW_OK) {
+        if ((status = ds_set_field_str(schema, &field->default_value,
+                                       info->default_value)) != PBW_OK) {
+            return status;
+        }
+    }
+    if (info->has_json_name && info->json_name[0] != '\0') {
+        if ((status = ds_set_field_str(schema, &field->json_name,
+                                       info->json_name)) != PBW_OK) {
             return status;
         }
     }
