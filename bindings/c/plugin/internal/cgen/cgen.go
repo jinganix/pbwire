@@ -787,6 +787,12 @@ func (g *generator) writeTables(b *strings.Builder) error {
 		fmt.Fprintf(b, "\n")
 		return nil
 	}
+	/* MSVC C4132 warns on a const object declared without an initializer.
+	 * These C declarations are tentative; each table is defined below. */
+	fmt.Fprintf(b, "#if defined(_MSC_VER) && !defined(__cplusplus)\n")
+	fmt.Fprintf(b, "#pragma warning(push)\n")
+	fmt.Fprintf(b, "#pragma warning(disable: 4132)\n")
+	fmt.Fprintf(b, "#endif\n")
 	for _, m := range g.messages {
 		sz := g.tableLen(m)
 		if sz == 0 {
@@ -798,6 +804,9 @@ func (g *generator) writeTables(b *strings.Builder) error {
 		fmt.Fprintf(b, "static const pbw_struct_field_t %s_fields[%d];\n", cname(m), sz)
 		fmt.Fprintf(b, "#endif\n")
 	}
+	fmt.Fprintf(b, "#if defined(_MSC_VER) && !defined(__cplusplus)\n")
+	fmt.Fprintf(b, "#pragma warning(pop)\n")
+	fmt.Fprintf(b, "#endif\n")
 	if len(g.messages) > 0 {
 		fmt.Fprintf(b, "\n")
 	}

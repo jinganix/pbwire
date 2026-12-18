@@ -60,6 +60,10 @@ struct structtest_scalars3 {
     size_t n_flags;
 };
 
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#pragma warning(push)
+#pragma warning(disable: 4132)
+#endif
 #ifdef __cplusplus
 extern inline const pbw_struct_field_t structtest_inner3_fields[2];
 #else
@@ -69,6 +73,9 @@ static const pbw_struct_field_t structtest_inner3_fields[2];
 extern inline const pbw_struct_field_t structtest_scalars3_fields[22];
 #else
 static const pbw_struct_field_t structtest_scalars3_fields[22];
+#endif
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#pragma warning(pop)
 #endif
 
 #ifdef __cplusplus

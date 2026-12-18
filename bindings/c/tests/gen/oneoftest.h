@@ -35,6 +35,10 @@ struct structtest_one_of_test {
     int32_t id; /* optional */
 };
 
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#pragma warning(push)
+#pragma warning(disable: 4132)
+#endif
 #ifdef __cplusplus
 extern inline const pbw_struct_field_t structtest_sub_fields[1];
 #else
@@ -44,6 +48,9 @@ static const pbw_struct_field_t structtest_sub_fields[1];
 extern inline const pbw_struct_field_t structtest_one_of_test_fields[5];
 #else
 static const pbw_struct_field_t structtest_one_of_test_fields[5];
+#endif
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#pragma warning(pop)
 #endif
 
 #ifdef __cplusplus

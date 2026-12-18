@@ -33,6 +33,10 @@ struct exttest_has_ext {
     exttest_inner_t *ext_inner; /* extension exttest.ext_inner */
 };
 
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#pragma warning(push)
+#pragma warning(disable: 4132)
+#endif
 #ifdef __cplusplus
 extern inline const pbw_struct_field_t exttest_inner_fields[1];
 #else
@@ -42,6 +46,9 @@ static const pbw_struct_field_t exttest_inner_fields[1];
 extern inline const pbw_struct_field_t exttest_has_ext_fields[5];
 #else
 static const pbw_struct_field_t exttest_has_ext_fields[5];
+#endif
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#pragma warning(pop)
 #endif
 
 #ifdef __cplusplus

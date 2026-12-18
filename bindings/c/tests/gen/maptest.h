@@ -53,6 +53,10 @@ struct structtest_maps {
     size_t n_by_msg;
 };
 
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#pragma warning(push)
+#pragma warning(disable: 4132)
+#endif
 #ifdef __cplusplus
 extern inline const pbw_struct_field_t structtest_map_value_fields[2];
 #else
@@ -77,6 +81,9 @@ static const pbw_struct_field_t structtest_maps_by_msg_entry_fields[2];
 extern inline const pbw_struct_field_t structtest_maps_fields[3];
 #else
 static const pbw_struct_field_t structtest_maps_fields[3];
+#endif
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#pragma warning(pop)
 #endif
 
 #ifdef __cplusplus

@@ -39,6 +39,10 @@ struct structtest_group_test {
     int has_id;
 };
 
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#pragma warning(push)
+#pragma warning(disable: 4132)
+#endif
 #ifdef __cplusplus
 extern inline const pbw_struct_field_t structtest_group_test_inner_fields[2];
 #else
@@ -53,6 +57,9 @@ static const pbw_struct_field_t structtest_group_test_item_fields[1];
 extern inline const pbw_struct_field_t structtest_group_test_fields[3];
 #else
 static const pbw_struct_field_t structtest_group_test_fields[3];
+#endif
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#pragma warning(pop)
 #endif
 
 #ifdef __cplusplus

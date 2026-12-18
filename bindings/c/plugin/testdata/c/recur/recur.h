@@ -35,6 +35,10 @@ struct recur_beta {
     dep_base_t *base; /* optional, dep.Base */
 };
 
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#pragma warning(push)
+#pragma warning(disable: 4132)
+#endif
 #ifdef __cplusplus
 extern inline const pbw_struct_field_t recur_node_fields[2];
 #else
@@ -49,6 +53,9 @@ static const pbw_struct_field_t recur_alpha_fields[1];
 extern inline const pbw_struct_field_t recur_beta_fields[2];
 #else
 static const pbw_struct_field_t recur_beta_fields[2];
+#endif
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#pragma warning(pop)
 #endif
 
 #ifdef __cplusplus

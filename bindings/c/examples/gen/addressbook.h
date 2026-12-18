@@ -47,6 +47,10 @@ struct tutorial_address_book {
     size_t n_people;
 };
 
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#pragma warning(push)
+#pragma warning(disable: 4132)
+#endif
 #ifdef __cplusplus
 extern inline const pbw_struct_field_t tutorial_person_phone_number_fields[2];
 #else
@@ -61,6 +65,9 @@ static const pbw_struct_field_t tutorial_person_fields[4];
 extern inline const pbw_struct_field_t tutorial_address_book_fields[1];
 #else
 static const pbw_struct_field_t tutorial_address_book_fields[1];
+#endif
+#if defined(_MSC_VER) && !defined(__cplusplus)
+#pragma warning(pop)
 #endif
 
 #ifdef __cplusplus
